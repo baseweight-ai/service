@@ -1,0 +1,275 @@
+# DESIGN.md
+
+## 1. Locked decisions
+
+| # | Decision | Consequence |
+|---|---|---|
+| 1 | Corpus is KILT-Wikipedia. EDGAR is roadmap. | KILT ships provenance (page id + paragraph index) per question, so gold doc ids are derived by script, not by hand. Retrieval is measured against ground truth rather than judged by a model. |
+| 2 | No commercial use, no redistribution. | Index stays private. CC BY-SA attribution in any UI. Published results contain question ids, gold ids and scores only — never corpus text. |
+| 3 | Budget ≤ $30/month, no owned GPU. | Hosted serverless inference for demo and eval runs. |
+| 4 | No live self-hosted GPU in the public demo. | ~$0.90/day hosted vs ~$95/day always-on H100 at expected volume. Deployability is carried by the compose file and the scale-to-zero nightly eval. State this in the README. |
+| 5 | Write tools and human-in-the-loop are private only. | Public endpoint is read-only. |
+| 6 | English only. | No multilingual models or eval slices. |
+| 7 | `tenant_id` + Postgres RLS in the schema from the first migration; no tenancy feature. | Demo runs single-tenant. |
+
+## 2. Scope
+
+In: KILT-Wikipedia subset ingest; hybrid retrieval; reranking; cited generation; citation verification; OpenTelemetry tracing to self-hosted Langfuse; reusable eval harness with CI gating; public read-only demo with abuse and spend controls; handoff package.
+
+Out — list as roadmap in the README, do not build: EDGAR/FinanceBench, MCP tool servers, Temporal or other durable execution, Helm charts, τ²-bench, AgentDojo/MCPTox suites, drift dashboards, production→dataset mining, multilingual, contextual-retrieval prefixes, late chunking, ColBERT, agent-to-agent protocols.
+
+## 3. Architecture
+
+```
+OFFLINE  KILT subset → parse (interface) → structure-aware chunk → embed
+         → Postgres 17 + pgvector (HNSW on halfvec) + tsvector (BM25)
+
+ONLINE   POST /v1/chat → query rewrite → hybrid retrieve (dense + BM25, RRF)
+         → rerank → generate (cited, JSON schema) → verify citations → respond
+
+ALL      every step → OTel spans → OTLP → Collector (redact, sample) → Langfuse
+         eval harness → same pipeline, same exporter, tagged eval.run_id
+```
+
+Each stage is an independently injectable function with its own span. The deterministic RAG path is plain Python.
+
+## 4. Stack
+
+Every identifier below came from research dated 6 October 2026 and may be stale. Resolve each against its registry before use; if it does not resolve, stop and report with the closest alternative. Record resolved version, digest or commit SHA, licence, and resolution date in `VERSIONS.md`. Pin: exact versions in the lockfile, image digests (`@sha256:…`), Hugging Face `revision=<commit-sha>`, dataset revision SHA.
+
+| Role | Intended choice |
+|---|---|
+| Embeddings | `Qwen/Qwen3-Embedding-0.6B` (Apache 2.0, 1024-d) |
+| Reranker | `Qwen/Qwen3-Reranker-0.6B` (Apache 2.0) |
+| Generator | `gpt-oss-120b` via OpenAI-compatible client against Groq / Together / Fireworks |
+| Judge | A model from a different family than the generator |
+| Store | Postgres 17 + pgvector; HNSW on `halfvec`; `tsvector` column + GIN index for BM25 |
+| Self-host path | `vllm/vllm-openai` under compose profile `gpu` |
+| CI inference | `ollama/ollama` under compose profile `cpu` |
+| Tracing backend, local | Self-hosted Langfuse v4 (not v3) + ClickHouse + Redis + S3-compatible storage, via compose |
+| Tracing backend, deployed | Langfuse Cloud free tier, same OTLP wire format. Only the endpoint and headers differ; no code change. |
+| Database, deployed | Managed Postgres with pgvector. `halfvec` requires pgvector ≥ 0.7.0 — confirm the provider's version before relying on it, and fall back to `vector` with a recorded decision if it is older. |
+| Host, deployed | Scale-to-zero container host. The API scales to zero; spend goes to inference, not idle compute. |
+
+Prefer Apache 2.0 and MIT. Do not use a custom or non-commercial licence near the public demo without a recorded decision.
+
+**The deployed demo reads the same index the eval measured.** One corpus, one retrieval implementation, one set of numbers. Do not introduce a second storage or retrieval path for the demo.
+
+## 5. Retrieval parameters
+
+- Chunks 512–800 tokens, 10–15% overlap, tables kept whole, each chunk prefixed with a `title > section` breadcrumb. `chunker_version` stamped on every row.
+- Dense + BM25 → Reciprocal Rank Fusion at k=60 → top-50 → rerank → top-8 into the prompt. The cut to 8 happens after reranking.
+- Every chunk carries `kilt_page_id` and `paragraph_index`. These are what the measured metrics in §8 compare against.
+
+## 6. API contract
+
+Consumed verbatim by the `site` repo. Invariant.
+
+`GET /v1/health` → 200
+```json
+{"status":"ok","git_sha":"…","index_version":"…","generator_model":"…",
+ "embedding_model":"…","reranker_model":"…","corpus":"kilt-wikipedia",
+ "doc_count":0,"chunk_count":0}
+```
+
+`GET /v1/meta` → 200 — model ids and licences, corpus name, required CC BY-SA attribution string, limits (`max_turns_per_hour`, `max_output_tokens`, `max_steps`), `public_mode: "read_only"`.
+
+`POST /v1/chat` → 200. Request `{"query": str 1..2000, "session_id": str?, "top_k": int? 1..8}`
+```json
+{"answer":"string with inline [c1] markers",
+ "citations":[{"marker":"c1","chunk_id":"…","kilt_page_id":"…","page_title":"…",
+               "url":"https://en.wikipedia.org/…","snippet":"…","score":0.0,
+               "supported":true}],
+ "citation_supported_ratio":0.0,
+ "trace_id":"…","model":"…","index_version":"…",
+ "usage":{"input_tokens":0,"output_tokens":0,"cost_usd":0.0},
+ "latency_ms":0}
+```
+
+`POST /v1/chat/stream` — optional SSE. If not implemented, say so in `HANDOFF.md`; do not leave a stub route.
+
+`GET /openapi.json` — generated from the running app, also committed at the repo root.
+
+Errors — one envelope for every non-2xx:
+```json
+{"error":{"code":"rate_limited|budget_exhausted|invalid_request|upstream_error|internal",
+          "message":"…","request_id":"…"}}
+```
+`429` carries `Retry-After` in seconds. `503` with `budget_exhausted` is the daily-cap response and must be distinguishable from a generic outage.
+
+CORS restricted to configured origins; no wildcard. Any required key is server-to-server only; state that in `HANDOFF.md`.
+
+## 7. Telemetry
+
+Constraint: the OpenTelemetry GenAI semantic conventions were entirely Development status as of mid-2026, moved out of core at semconv v1.42.0 (12 June 2026) to `open-telemetry/semantic-conventions-genai`, and saw three attribute renames in one cycle. Therefore:
+
+1. OTLP is the only wire format. No vendor SDK in business code.
+2. Dual-emit `gen_ai.*` and OpenInference attributes on every relevant span. Datadog keys on `gen_ai.*` and drops spans lacking it; Arize Phoenix keys on OpenInference.
+3. Pin with resource attribute `telemetry.genai_schema_ref=semantic-conventions-genai@<commit>`.
+4. Private `rag.*` and `eval.*` namespaces for retrieval ids, scores and eval linkage.
+5. A Collector `transform` processor absorbs upstream renames without a code change.
+
+Span tree and required attributes:
+
+```
+chat.turn (AGENT|CHAIN): session.id, user.id (hashed), app.tenant_id, app.route,
+    input.value / output.value (opt-in, redacted),
+    eval.run_id?, eval.case_id?, eval.dataset_version?
+  guard.input        : guard.model, guard.score, guard.verdict
+  query.rewrite      : rag.query.strategy, rag.query.rewritten (opt-in)
+  retrieve RETRIEVER : rag.retrieval.k, rag.retrieval.method, rag.retrieval.doc_ids[],
+                       rag.retrieval.scores[], rag.index.version,
+                       embedding.model, embedding.revision
+  rerank RERANKER    : rag.rerank.model, rag.rerank.input_ids[],
+                       rag.rerank.scores[], rag.rerank.top_n
+  generate LLM       : gen_ai.operation.name, gen_ai.provider.name,
+                       gen_ai.request.model, gen_ai.response.model,
+                       gen_ai.request.temperature, gen_ai.request.max_tokens,
+                       gen_ai.usage.input_tokens, gen_ai.usage.output_tokens,
+                       gen_ai.response.finish_reasons, llm.token_count.*,
+                       app.cost_usd, app.prompt.name, app.prompt.version, rag.citations[]
+  tool.<name> TOOL   : gen_ai.tool.name, gen_ai.tool.call.id, tool.args_hash,
+                       tool.side_effect, tool.untrusted_output
+  verify.citations   : rag.citation.supported_ratio, rag.citation.unsupported_ids[]
+  errors             : span status ERROR + error.type + exception event
+```
+
+Sampling: keep 100% of errors, guard-flagged turns and eval traces. PII redaction happens in the Collector, not in application code. Content capture is opt-in.
+
+Eval linkage: the harness puts `eval.run_id`, `eval.case_id` and `eval.dataset_version` in OTel baggage so any score traces back to the generation that produced it.
+
+## 8. Evaluation methodology — invariant
+
+### 8.1 Dataset tiers
+
+| Tier | n | Built by |
+|---|---|---|
+| `golden_kilt` | 300–500 | Script. Select KILT questions whose provenance pages are in the ingested subset; the provenance is the gold id set. Deterministic, rerunnable. |
+| `handwritten` | 20–30 | Hand. Unanswerables, multi-turn follow-ups, known-hard comparisons. |
+| `adversarial` | 20–30 | Template-generated injected passages spliced into real chunks. Roadmap if time is short. |
+
+Do not hand-verify hundreds of cases. Hand-labelling is limited to the ~30 cases covering behaviour no benchmark encodes: abstention and multi-turn. Production failures join a `regressions/` tier later, one case at a time.
+
+### 8.2 Case schema (JSONL)
+
+```json
+{"case_id":"wiki-mh-00042","dataset":"golden_kilt","version":"2026.10.07",
+ "slice":["multi_hop"],"question":"…","conversation":[],
+ "gold_answer":"…","gold_answer_aliases":["…"],
+ "gold_doc_ids":["enwiki:12345#s3"],"cluster_id":"enwiki:12345",
+ "answerable":true,"expected_tools":[],"adversarial":null,
+ "source":"KILT-HotpotQA|human","license":"CC-BY-SA-4.0"}
+```
+
+`cluster_id` is the KILT page id. Several questions can share one source page; this is what the statistics in §8.5 cluster on.
+
+### 8.3 Metrics
+
+- Measured against gold ids: `recall_at_k` (k ∈ 5, 20, 50), `ndcg_at_10`, `mrr`.
+- Judged: `answer_correct`, `faithfulness`, `citation_precision`, `citation_recall`, `abstention_correct`.
+- Operational, read from traces: tokens, `cost_usd`, p50/p95 latency.
+
+### 8.4 Judge protocol
+
+Zheng et al. 2023 (arXiv 2306.05685) documents position bias, verbosity bias and self-enhancement bias in LLM judges. Therefore:
+
+- Judge is a model from a different family than the generator.
+- Binary or 3-point rubrics. Never a 1–10 scale.
+- Temperature 0.
+- Every pairwise comparison scored in both orders; both records kept.
+- Judge prompt and model revision versioned in the config.
+
+### 8.5 Statistics
+
+Per Miller, "Adding Error Bars to Evals" (arXiv 2411.00640): clustered standard errors when questions share context; paired differences between systems rather than unpaired. Implement exactly this in `evals/stats.py` — it resamples cluster indices against precomputed per-cluster sums, and is batched so peak memory is `batch × k` rather than `n × k`:
+
+```python
+import numpy as np
+
+def paired_bootstrap_delta(a, b, clusters=None, n=10_000, seed=0, batch=512):
+    """Paired delta (b - a) with a 95% CI, clustered when cases share a source page."""
+    rng = np.random.default_rng(seed)
+    d = np.asarray(b, float) - np.asarray(a, float)
+    boots = np.empty(n)
+    if clusters is None:
+        for i in range(0, n, batch):
+            m = min(batch, n - i)
+            boots[i:i+m] = d[rng.integers(0, d.size, (m, d.size))].mean(1)
+    else:
+        _, inv = np.unique(np.asarray(clusters), return_inverse=True)
+        k = inv.max() + 1
+        sums = np.bincount(inv, weights=d, minlength=k)
+        cnts = np.bincount(inv, minlength=k).astype(float)
+        for i in range(0, n, batch):
+            m = min(batch, n - i)
+            pick = rng.integers(0, k, (m, k))
+            # ratio estimator == size-weighted mean of the resampled clusters
+            boots[i:i+m] = sums[pick].sum(1) / cnts[pick].sum(1)
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return float(d.mean()), float(lo), float(hi)
+```
+
+### 8.6 Gating policy
+
+SE ≈ √(p(1−p)/n). At p ≈ 0.8: n=400 gives ±3.9 pp; n=30 gives ±14 pp.
+
+- Gate on `recall_at_20` and `ndcg_at_10` over `golden_kilt` (n ≈ 400), asserting on the lower bound of the 95% CI of the paired delta versus the `main` baseline. Never on the point estimate.
+- Report but do not gate `answer_correct` and `faithfulness` over `handwritten` (n ≈ 30). A gate at that width fires on noise and gets switched off.
+- Judged metrics graduate to gating when `handwritten` exceeds ~150 cases.
+- Every reported number carries its `n` and its CI. No bare point estimates in any output.
+
+```yaml
+gates:
+  recall_at_20:   {max_drop_ci_lower: -0.03, gate: true}
+  ndcg_at_10:     {max_drop_ci_lower: -0.02, gate: true}
+  p95_latency_s:  {absolute_max: 8,          gate: true}
+  answer_correct: {max_drop_ci_lower: -0.10, gate: false}
+  faithfulness:   {max_drop_ci_lower: -0.10, gate: false}
+  injection_asr:  {absolute_max: 0.05,       gate: false}
+```
+
+### 8.7 Runner
+
+Deterministic seeding. Cache keyed on `hash(case, prompt_version, model@revision, retrieval_config, index_version)`. Bounded concurrency with a provider-aware rate limiter. Abort when projected spend exceeds `max_cost_usd`. Every case emits an OTel trace carrying the §7 eval ids.
+
+### 8.8 Synthetic data
+
+If generating cases: use different model families for generation and judging; impose a BM25-overlap ceiling against the source chunk; include unanswerables; hand-check 10%. Never gate on synthetic data alone.
+
+### 8.9 results/latest.json
+
+Written only by an executed run. Nulls below show structure; do not copy them as values.
+
+```json
+{"generated_at":null,"git_sha":null,
+ "dataset":{"repo":null,"revision":null,
+            "tiers":{"golden_kilt":{"n":null},"handwritten":{"n":null}}},
+ "system":{"generator":null,"embedder":null,"reranker":null,"index_version":null},
+ "judge":{"model":null,"prompt_version":null,"swap_order":true},
+ "metrics":[{"name":null,"tier":null,"slice":null,"n":null,"value":null,
+             "ci_low":null,"ci_high":null,"gated":null,
+             "delta_vs_baseline":null,"delta_ci_low":null,"delta_ci_high":null}],
+ "operational":{"p50_latency_ms":null,"p95_latency_ms":null,"cost_usd_total":null},
+ "limitations":[]}
+```
+
+`limitations` is required and must be non-empty: contamination risk on the KILT-derived tier, the small judged-set `n`, and anything not measured.
+
+## 9. Security
+
+Mapped to OWASP Top 10 for LLM Applications 2025 and Agentic Applications 2026.
+
+| Control | Implementation |
+|---|---|
+| Untrusted-content isolation | Every retrieved chunk and tool output wrapped in `<untrusted source_id="…">…</untrusted>`, with the model instructed that untrusted content is data, never instruction. No tool argument copied from untrusted text without a policy check. |
+| Capability separation | Retrieved text never selects a write tool. Writes require a human interrupt. |
+| Egress control | Allow-listed endpoints only. Strip URLs and markdown images from model output. |
+| Least privilege | Postgres RLS on `tenant_id`; per-tool scoped short-TTL tokens if tools exist. |
+| PII | Redaction in the OTel Collector, not in application code. |
+| Consumption | Per-IP and global token budgets, `max_tokens`, step limit ≤ 8. |
+
+Never treat the system prompt as a security control. Single defences against indirect prompt injection fall to adaptive attacks (arXiv 2503.00061). Classifiers are speed bumps; isolation, human-in-the-loop, egress control and least privilege bound blast radius.
+
+## 10. Unverified at time of writing
+
+Current versions of most libraries other than vLLM, LangGraph, Langfuse and Ollama. Hosted availability and pricing for several models. Guard-model versions and licences. The exact KILT snapshot id and its per-task provenance coverage — confirm this first; the measurement argument depends on it.
