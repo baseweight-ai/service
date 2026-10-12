@@ -1,50 +1,55 @@
 # Agent operating rules
 
-Read this file and `docs/DESIGN.md` before your first edit. Those two files plus the task you were given are your entire specification.
+Read this file, docs/DESIGN.md, and any files in docs/adr/ before your first edit. Those plus the task you were given are your entire specification.
 
 ## Repo boundary
-You are in `~/projects/baseweight/service`. The sibling `~/projects/baseweight/site` is out of bounds: never edit it, build it, or add a dependency to it. Data crosses between repos as a file a human copies. If a task appears to require touching the sibling, stop and say so.
 
-Host is Windows with WSL; repos are on the WSL side. Run the entire toolchain inside WSL — package manager, tests, build, Docker.
+Never edit, build, or add a dependency to another repository. If a task appears to require it, stop and say so.
 
-## Session
-- One task per session. Do the task you were given and stop.
-- Before your first edit, write a plan of ten lines or fewer: files you will touch, tests you will write, order. If it does not fit the task's blast radius, stop and say so.
-- Blast radius is binding. Touching an unlisted path requires stopping and asking. This includes reformatting, import reordering, typo fixes, dependency bumps.
-- If your diff will exceed ~400 changed lines excluding lockfiles and fixtures, stop and propose a split.
-- Before creating a fourth new file in one task, stop and confirm interfaces.
+## Scope
+
+- Do only what the task asks. Do not fix, refactor or improve anything you notice along the way, and do not start work the task does not name.
+- Before your first edit, write a plan of ten lines or fewer: the files you will touch, the tests you will write, and the order. If the plan needs files the task does not list, stop and say so.
+- When a task lists the paths you may create or change, that list is binding. Touching anything else — including reformatting, import reordering, typo fixes and dependency bumps — requires stopping and asking first.
+- If your diff will exceed ~400 changed lines, excluding lockfiles, fixtures and generated output, stop and propose a split.
+- Before creating a file the task does not name, stop and say what you intend to put in it.
 
 ## Invariants
+
 Do not change, inside any task: the evaluation gating policy, the API contract, the dataset derivation strategy, or the locked decisions in `docs/DESIGN.md`. If you believe one is wrong, say so in one paragraph and stop.
 
 ## Tests
+
 - Derive expected values from the specification, never from running the code and asserting its output.
 - Where a task says hand-computed: compute from the definition and show the arithmetic in a comment.
-- Red before green. Write the failing test, run it, paste the failure in `RUNLOG.md`, implement, paste the pass.
+- Red before green. Write the failing test, run it to see it fail, implement, run it to see it pass.
 - Never weaken a test to make it pass. If a test and an implementation disagree, state which is wrong before changing either.
-- No `--no-verify`. No `# noqa` without a one-line justification in the commit body. Never delete a flaky test; quarantine it with a reason.
+- Never skip or disable the gate. No bypassing pre-commit hooks. No linter or type-checker suppression without a one-line reason in a comment beside it. Never delete a flaky test; quarantine it with a reason.
+- Tests must be deterministic: pin every seed, freeze time, and never call a network service. If a test needs a live API, mark it so it is excluded from the default run.
 
 ## Honesty
-- Never state a metric, latency, cost or benchmark figure that did not come from a command you ran in this session. Not as an example, not as a placeholder.
-- Never claim a test passed, a build succeeded or an endpoint works without executing it. Every such claim needs a `RUNLOG.md` entry with the command, exit code, and last ~20 lines of output. If you did not run it, write "not run".
-- Missing credential, dataset or network: stop and report. Do not mock a result and present it as real. Do not add a fallback that fabricates data.
-- Resolve every model id, dataset id, image tag and package version against its registry before use. If it does not resolve, stop and report with the closest alternative. Never substitute silently.
-- Credentials come from the environment. Commit `.env.example` only. Never print a credential.
 
-## RUNLOG.md
-Append-only, one section per task, newest last. Command, exit code, last ~20 lines of output for every claim. An empty section means the task is not done.
+- Never state a metric, latency, cost or benchmark figure you did not produce by running a command. Not as an example, not as a placeholder.
+- Never claim a test passed, a build succeeded or an endpoint works without executing it. If you did not run it, write "not run".
+- Report what you actually did, not what the task asked for. If you skipped a step, could not finish one, or are unsure a change works, say so plainly.
+- Missing credential, dataset or network: stop and report. Do not mock a result and present it as real. Do not add a fallback that fabricates data.
+- Resolve every external identifier — package version, image tag, model or dataset id — against its registry before use. If it does not resolve, stop and report with the closest alternative. Never substitute silently.
+- Credentials come from the environment. Never print one, and never commit a file holding a real value; commit only an example with the keys and empty values.
 
 ## Blocked
-State the blocker in one sentence, give two options with trade-offs, wait. If a gate fails and the cause is not obvious within two attempts, `git restore` to the last commit and re-plan.
+
+State the blocker in one sentence, give two options with trade-offs, wait. If a gate fails and the cause is not obvious within two attempts, revert only the files this task touched and re-plan.
 
 ## Commits
-You do not commit. Propose the message. Do not run `git commit`, `git push`, `git rebase`, or `git reset --hard`.
-Conventional Commits: `type(scope): subject`, types `feat fix chore ci docs test refactor data`.
-Body lists what you verified and the commands used, and what you did not verify. Do not summarise the diff.
-Code and generated data go in separate commits.
+
+You do not commit. Do not run `git commit`, `git push`, `git rebase`, or `git reset --hard`.
+Propose a commit message only when I ask for one. Format: `type(scope): subject`, types `feat fix chore ci docs test refactor build perf style revert data`.
+Subject line only. No body, no lists, no trailers, no `Co-Authored-By`.
 
 ## ADRs
-Anything constraining later tasks gets `docs/adr/NNNN-slug.md`: context, options, decision, consequences. Four short paragraphs.
+
+Any decision `docs/DESIGN.md` does not cover that constrains later tasks gets an ADR. Format rules in `docs/adr/README.md`.
 
 ## Dependencies
-A new runtime dependency needs an ADR in the same commit.
+
+A new runtime dependency needs an ADR.

@@ -10,12 +10,21 @@ dev = [
     "ruff",
 ]
 
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+[tool.uv]
+package = false
+# The same uv-managed CPython build locally and in CI; never a system or conda Python.
+python-preference = "only-managed"
 
 [tool.ruff]
 line-length = 100
+# ruff format rewrites Python blocks inside Markdown, and docs/DESIGN.md §8.5 is invariant,
+# so docs/ and all Markdown are excluded; force-exclude keeps that when an editor or hook
+# passes a path explicitly.
+extend-exclude = ["docs", "*.md"]
+force-exclude = true
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
