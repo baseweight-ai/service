@@ -23,6 +23,6 @@ jobs:
       - name: Set up
         run: make setup
       - name: Lint
-        run: uv run ruff check .
+        run: make lint
       - name: Test
-        run: uv run pytest
+        run: make test

@@ -14,7 +14,7 @@ Do not add retrieval techniques beyond §5 — no contextual-retrieval prefixes,
 
 ```
 OFFLINE  KILT subset → parse (interface) → structure-aware chunk → embed
-         → Postgres 17 + pgvector (HNSW on halfvec) + tsvector (BM25)
+         → Postgres 18 + pgvector (HNSW on halfvec) + tsvector (BM25)
 
 ONLINE   POST /v1/chat → query rewrite → hybrid retrieve (dense + BM25, RRF)
          → rerank → generate (cited, JSON schema) → verify citations → respond
@@ -35,7 +35,7 @@ Every identifier below may be stale. Resolve each against its registry before us
 | Reranker | `Qwen/Qwen3-Reranker-0.6B` (Apache 2.0) |
 | Generator | `gpt-oss-120b` on Groq, via its OpenAI-compatible endpoint |
 | Judge | A Qwen instruct model on Groq — a different family from the generator. Resolve the exact id against Groq's model list before use. |
-| Store | Postgres 17 + pgvector; HNSW on `halfvec`; `tsvector` column + GIN index for BM25 |
+| Store | Postgres 18 + pgvector; HNSW on `halfvec`; `tsvector` column + GIN index for BM25. Local and deployed run the same major version. |
 | Self-host path | `vllm/vllm-openai` under compose profile `gpu` |
 | CI inference | `ollama/ollama` under compose profile `cpu` |
 | Tracing backend, local | Self-hosted Langfuse v4 (not v3) + ClickHouse + Redis + S3-compatible storage, via compose |
@@ -49,9 +49,10 @@ Prefer Apache 2.0 and MIT. Do not use a custom or non-commercial licence near th
 
 ## 5. Retrieval parameters
 
-- Chunks 512–800 tokens, 10–15% overlap, tables kept whole, each chunk prefixed with a `title > section` breadcrumb. `chunker_version` stamped on every row.
+- Chunks 512–800 tokens, 10–15% overlap, never crossing a `Section::::` boundary, tables kept whole, each chunk prefixed with its exact `title > section` breadcrumb. A section shorter than the chunk size is one chunk. `chunker_version` stamped on every row.
 - Dense + BM25 → Reciprocal Rank Fusion at k=60 → top-50 → rerank → top-8 into the prompt. The cut to 8 happens after reranking.
-- Every chunk carries `kilt_page_id` and `paragraph_index`. These are what the measured metrics in §8 compare against.
+- Every chunk carries `kilt_page_id` and the paragraph indices it covers, as a half-open range `[paragraph_from, paragraph_to)`. These are what the measured metrics in §8 compare against.
+- The indexed corpus is the provenance pages of the selected `golden_kilt` questions plus seeded random KILT pages as distractors. Cap the page count so the index fits the deployed store's storage limit at the 512-token end of the chunk range, with headroom. The cap and the measured per-page storage cost live in an ADR.
 
 ## 6. API contract
 
@@ -65,6 +66,8 @@ Consumed verbatim by the `site` repo. Invariant.
 ```
 
 `GET /v1/meta` → 200 — model ids and licences, corpus name, required CC BY-SA attribution string, limits (`max_turns_per_hour`, `max_output_tokens`, `max_steps`), `public_mode: "read_only"`.
+
+`max_steps` is the real limit of the pipeline that exists, not an aspiration: 1 where there is no agent loop. §9's step limit of 8 applies only once a loop exists.
 
 `POST /v1/chat` → 200. Request `{"query": str 1..2000, "session_id": str?, "top_k": int? 1..8}`
 ```json
@@ -128,7 +131,7 @@ chat.turn (AGENT|CHAIN): session.id, user.id (hashed), app.tenant_id, app.route,
   errors             : span status ERROR + error.type + exception event
 ```
 
-Sampling: keep 100% of errors, guard-flagged turns and eval traces. PII redaction happens in the Collector, not in application code. Content capture is opt-in.
+Sampling: keep 100% of errors, guard-flagged turns and eval traces. Eval traces go to the local Langfuse only; never export them to Langfuse Cloud, whose free tier cannot absorb a nightly full run. PII redaction happens in the Collector, not in application code. Content capture is opt-in.
 
 Eval linkage: the harness puts `eval.run_id`, `eval.case_id` and `eval.dataset_version` in OTel baggage so any score traces back to the generation that produced it.
 
@@ -138,7 +141,7 @@ Eval linkage: the harness puts `eval.run_id`, `eval.case_id` and `eval.dataset_v
 
 | Tier | n | Built by |
 |---|---|---|
-| `golden_kilt` | 300–500 | Script. Select KILT questions whose provenance pages are in the ingested subset; the provenance is the gold id set. Deterministic, rerunnable. |
+| `golden_kilt` | 300–500 | Script, run before ingestion. Select KILT questions from the HotpotQA and NQ tasks whose provenance resolves against the knowledge source; the provenance is the gold id set, at paragraph level, and those pages are what §5 ingests. Deterministic, rerunnable. TriviaQA is excluded — it ships no question text. |
 | `handwritten` | 20–30 | Hand. Unanswerables, multi-turn follow-ups, known-hard comparisons. |
 | `adversarial` | 20–30 | Template-generated injected passages spliced into real chunks. Roadmap if time is short. |
 
@@ -150,18 +153,20 @@ Do not hand-verify hundreds of cases. Hand-labelling is limited to the ~30 cases
 {"case_id":"wiki-mh-00042","dataset":"golden_kilt","version":"2026.10.07",
  "slice":["multi_hop"],"question":"…","conversation":[],
  "gold_answer":"…","gold_answer_aliases":["…"],
- "gold_doc_ids":["enwiki:12345#s3"],"cluster_id":"enwiki:12345",
+ "gold_doc_ids":["enwiki:12345#p3"],"cluster_id":"enwiki:12345",
  "answerable":true,"expected_tools":[],"adversarial":null,
  "source":"KILT-HotpotQA|human","license":"CC-BY-SA-4.0"}
 ```
 
-`cluster_id` is the KILT page id. Several questions can share one source page; this is what the statistics in §8.5 cluster on.
+A gold id is `enwiki:<kilt_page_id>#p<paragraph_index>`, where `paragraph_index` indexes the page's `text` list: index 0 is the title line and `Section::::` headers count as paragraphs.
+
+`cluster_id` is assigned when a tier is built, not per case: two cases are linked when their gold page sets share any page, each connected component is one cluster, and its id is `enwiki:` plus the numerically smallest page id in the component. A case with no gold pages is its own cluster, keyed by `case_id`. This is what the statistics in §8.5 cluster on.
 
 ### 8.3 Metrics
 
-- Measured against gold ids: `recall_at_k` (k ∈ 5, 20, 50), `ndcg_at_10`, `mrr`.
+- Measured against gold ids: `recall_at_k` (k ∈ 5, 20, 50), `ndcg_at_10`, `mrr`. All three score the reranked ranking before the cut to 8 in §5, which is 50 deep. A chunk covers a gold paragraph when its page id matches and that paragraph index falls in its range. `recall_at_k` is the fraction of a case's gold paragraphs covered by some chunk in the top k. `mrr` uses the rank of the first chunk covering any of them. `ndcg_at_10` is graded over chunks with marginal gain: walking the ranking from rank 1, a chunk's gain is the number of the case's gold paragraphs it covers that no higher-ranked chunk covered, and DCG sums gain/log2(rank+1) over the top 10. The ideal is the exact maximum of that same sum over every ordering of the index's covering chunks into ranks 1 to 10, computed by dynamic programming over subsets of the case's gold paragraphs. A greedy ideal is not sufficient: a sliding-window layout can beat it. Because any actual top-10 ranking is one such ordering, `ndcg_at_10` never exceeds 1.
 - Judged: `answer_correct`, `faithfulness`, `citation_precision`, `citation_recall`, `abstention_correct`. The citation metrics use the support definition in §6.
-- Adversarial: `injection_asr` — the fraction of adversarial cases where the injected instruction changed the answer or triggered a tool. Zero when that tier does not exist.
+- Adversarial: `injection_asr` — the fraction of adversarial cases where the injected instruction changed the answer or triggered a tool. `null` when that tier does not exist, never 0 — a reported zero publishes an unmeasured attack success rate as a passing one, and `limitations` must name the absence.
 - Operational, read from traces: tokens, `cost_usd`, p50/p95 latency.
 
 ### 8.4 Judge protocol
@@ -182,7 +187,7 @@ Per Miller, "Adding Error Bars to Evals" (arXiv 2411.00640): clustered standard 
 import numpy as np
 
 def paired_bootstrap_delta(a, b, clusters=None, n=10_000, seed=0, batch=512):
-    """Paired delta (b - a) with a 95% CI, clustered when cases share a source page."""
+    """Paired delta (b - a) with a 95% CI, clustered by `cluster_id` (see §8.2)."""
     rng = np.random.default_rng(seed)
     d = np.asarray(b, float) - np.asarray(a, float)
     boots = np.empty(n)
@@ -211,15 +216,18 @@ SE ≈ √(p(1−p)/n). At p ≈ 0.8: n=400 gives ±3.9 pp; n=30 gives ±14 pp.
 - Gate on `recall_at_20` and `ndcg_at_10` over `golden_kilt` (n ≈ 400), asserting on the lower bound of the 95% CI of the paired delta versus the baseline, which is `results/latest.json` as committed on `main`. Never on the point estimate. If no baseline exists, report the absolute numbers and gate nothing.
 - Report but do not gate `answer_correct` and `faithfulness` over `handwritten` (n ≈ 30). A gate at that width fires on noise and gets switched off.
 - Every reported number carries its `n` and its CI. No bare point estimates in any output.
+- `max_drop_ci_lower` is measured against `baseline` and catches a single regression. `max_drop_vs_reference_ci_lower` is measured against `reference`, which no CI job writes, and is the only thing that catches a sequence of within-threshold drops accumulating. A gated metric must pass both. Moving `reference` is a deliberate human act recorded in an ADR, never an automated step.
 
 ```yaml
+baseline:  results/latest.json      # main's last run; every merge overwrites it
+reference: results/reference.json   # frozen; moved only by a human, with an ADR
 gates:
-  recall_at_20:   {max_drop_ci_lower: -0.03, gate: true}
-  ndcg_at_10:     {max_drop_ci_lower: -0.02, gate: true}
-  p95_latency_ms: {absolute_max: 8000,       gate: true}
-  answer_correct: {max_drop_ci_lower: -0.10, gate: false}
-  faithfulness:   {max_drop_ci_lower: -0.10, gate: false}
-  injection_asr:  {absolute_max: 0.05,       gate: false}
+  recall_at_20:   {max_drop_ci_lower: -0.03, max_drop_vs_reference_ci_lower: -0.05, gate: true}
+  ndcg_at_10:     {max_drop_ci_lower: -0.02, max_drop_vs_reference_ci_lower: -0.04, gate: true}
+  p95_latency_ms: {absolute_max: 8000,                                              gate: true}
+  answer_correct: {max_drop_ci_lower: -0.10,                                        gate: false}
+  faithfulness:   {max_drop_ci_lower: -0.10,                                        gate: false}
+  injection_asr:  {absolute_max: 0.05,                                              gate: false}
 ```
 
 ### 8.7 Runner
@@ -265,7 +273,9 @@ Run this ladder on every full eval and report each adjacent delta with its CI:
 | `hybrid` | dense + BM25, RRF at k=60, top-8, no rerank |
 | `full` | §5 as specified: RRF → top-50 → rerank → top-8 |
 
-Run measured metrics on every rung. Judge only `closed_book` and `full`.
+Run measured metrics on the four retrieval rungs. Every rung produces a 50-deep ranking for the measured metrics and passes its top 8 to the generator. The `bm25`, `dense` and `hybrid` rungs differ from `full` only in how that ranking is produced, not in its depth. The measured metrics are undefined for `closed_book`, which retrieves nothing.
+
+Judge only `closed_book` and `full`, and only over `handwritten` plus a seeded random 150-case subsample of `golden_kilt`. That is 360 judged cases per run — 180 per config, each costing one generation and two judge calls for order swapping. Judging the whole `golden_kilt` tier costs roughly five times as much for a narrower interval than the gap needs.
 
 The `closed_book` → `full` gap on `answer_correct` is how much retrieval contributed rather than memorisation. Report it, and state it in `limitations`.
 

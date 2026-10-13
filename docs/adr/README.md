@@ -5,7 +5,7 @@
 File: `docs/adr/NNNN-slug.md`. `NNNN` is the next unused number, zero-padded to four digits
 and starting at `0001`; `slug` is a short lowercase kebab-case title.
 
-Content: four short paragraphs, one per heading.
+Content: four short sections, one per heading. The Decision section may hold one short paragraph per decision.
 
 ~~~markdown
 # NNNN. Title
