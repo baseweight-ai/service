@@ -1,0 +1,199 @@
+name: baseweight-service
+
+x-healthcheck: &healthcheck
+  interval: 30s
+  timeout: 5s
+  retries: 2
+  start_interval: 1s
+
+x-langfuse-env: &langfuse-env
+  DATABASE_HOST: postgres
+  DATABASE_USERNAME: postgres
+  DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?see .env.example} 
+  DATABASE_NAME: langfuse
+  SALT: ${LANGFUSE_SALT:?see .env.example}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:?see .env.example}
+  NEXTAUTH_URL: http://localhost:3000
+  HOSTNAME: 0.0.0.0
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?see .env.example}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_HOST: redis
+  REDIS_AUTH: ${REDIS_PASSWORD:?see .env.example}
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?see .env.example}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+
+x-langfuse-depends-on: &langfuse-depends-on
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  clickhouse:
+    condition: service_healthy
+  minio:
+    condition: service_healthy
+
+services:
+  postgres:
+    image: pgvector/pgvector@sha256:2ba9ca5f2e7daa0f0e7723cba1ee9167bab54efd3640516a44ac1a928dd67e7a  # 0.8.6-pg18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?see .env.example}
+      POSTGRES_DB: baseweight
+    ports:
+      - 127.0.0.1:5432:5432
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "baseweight"]
+      start_period: 60s
+
+  redis:
+    image: redis@sha256:29e8589c3f9ba699b5f7aa4b3c7733c58852a3626439e619aa0ee78de08c6ca0  # 7.2.16-alpine
+    command:
+      - sh
+      - -c
+      - exec docker-entrypoint.sh redis-server --requirepass "$$REDISCLI_AUTH" --maxmemory-policy noeviction
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?see .env.example}  # redis-cli reads it in the healthcheck
+    volumes:
+      - redis:/data
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      start_period: 30s
+
+  clickhouse:
+    image: clickhouse/clickhouse-server@sha256:c7796a1335d14385c052f10061cf719f4a368a908432ec25980860b1333e9ccd  # 26.4.5.143
+    environment:
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?see .env.example}
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8123/ping"]
+      start_period: 60s
+
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:dc455cdd4db6e390b1b26514f15ff37681a777bf8dab41aac445a0259f751e56  # latest (MinIO RELEASE.2026-09-22T19-25-18Z)
+    entrypoint:
+      - sh
+      - -c
+      - mkdir -p /data/langfuse && exec minio server /data
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?see .env.example}
+    volumes:
+      - minio:/data
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "mc", "ready", "local"]
+      start_period: 30s
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker@sha256:5f0e9e0da70b0c5d91ad9158941ca042c25c936d371524a1454226ebc5f12093  # 4.58.0
+    depends_on: *langfuse-depends-on
+    environment: *langfuse-env
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3030/api/health"]
+      start_period: 120s
+
+  langfuse-web:
+    image: langfuse/langfuse@sha256:b5f4306480d844b2bce43ecd82960cefc0b219e5164ea588ea45ed806a41a4c9  # 4.58.0
+    depends_on: *langfuse-depends-on
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:?see .env.example}
+      LANGFUSE_INIT_ORG_ID: baseweight
+      LANGFUSE_INIT_ORG_NAME: Baseweight
+      LANGFUSE_INIT_PROJECT_ID: service-local
+      LANGFUSE_INIT_PROJECT_NAME: service (local)
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:?see .env.example}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:?see .env.example}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:?see .env.example}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:?see .env.example}
+    ports:
+      - 127.0.0.1:3000:3000
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/public/health?failIfDatabaseUnavailable=true"]
+      start_period: 300s
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib@sha256:39923a8e431bd1f57be82411999d389fcfe40857492e4365456d97a4c1f74be6  # 0.162.0
+    depends_on:
+      langfuse-web:
+        condition: service_healthy
+    environment:
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:?see .env.example}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:?see .env.example}
+    ports:
+      - 127.0.0.1:4317:4317  # OTLP gRPC
+      - 127.0.0.1:4318:4318  # OTLP HTTP
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - type: image
+        source: busybox@sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092  # 1.37.0-musl
+        target: /opt/busybox
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/opt/busybox/bin/wget", "-q", "-O", "/dev/null", "http://127.0.0.1:13133/"]
+      start_period: 30s
+
+  ollama:
+    profiles: [cpu]
+    image: ollama/ollama@sha256:adca95a12c2b386a8f9a995e7fa0600e187e3323b5e5522f5a6c3b1ec73eff99  # 0.40.3
+    ports:
+      - 127.0.0.1:11434:11434
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "ollama", "list"]
+      start_period: 30s
+
+  vllm:
+    profiles: [gpu]
+    image: vllm/vllm-openai@sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3  # v0.31.0
+    entrypoint:
+      - sh
+      - -c
+      - exec vllm serve "$${VLLM_MODEL:?set VLLM_MODEL in .env}" --revision "$${VLLM_MODEL_REVISION:?set VLLM_MODEL_REVISION in .env}"
+    environment:
+      VLLM_MODEL: ${VLLM_MODEL:-}
+      VLLM_MODEL_REVISION: ${VLLM_MODEL_REVISION:-}
+    ipc: host
+    ports:
+      - 127.0.0.1:8000:8000
+    volumes:
+      - vllm:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8000/health"]
+      start_period: 1800s
+
+volumes:
+  postgres:
+  redis:
+  clickhouse:
+  minio:
+  ollama:
+  vllm:
