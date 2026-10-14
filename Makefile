@@ -6,7 +6,7 @@ PSQL := $(PG_EXEC) psql -X -q -v ON_ERROR_STOP=1 -U postgres -d baseweight
 
 CORPUS ?= kilt
 
-.PHONY: setup lint test up down clean migrate questions $(STUBS)
+.PHONY: setup lint test up down clean migrate questions fetch $(STUBS)
 
 setup:
 	uv sync
@@ -53,6 +53,9 @@ migrate:
 
 questions:
 	uv run python -m corpora.$(CORPUS).select
+
+fetch:
+	uv run python -m corpora.$(CORPUS).pipeline
 
 $(STUBS):
 	@echo "make $@: not implemented" >&2; exit 1
