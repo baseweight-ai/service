@@ -43,7 +43,7 @@ State the blocker in one sentence, give two options with trade-offs, wait. If a 
 ## Commits
 
 You do not commit. Do not run `git commit`, `git push`, `git rebase`, or `git reset --hard`.
-Propose a commit message only when I ask for one. Format: `type(scope): subject`, types `feat fix chore ci docs test refactor build perf style revert data`.
+Propose a commit message only when I ask for one. Format: `type: subject`, no scope, types `feat fix chore ci docs test refactor build perf style revert data`.
 Subject line only. No body, no lists, no trailers, no `Co-Authored-By`.
 
 ## ADRs
