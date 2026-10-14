@@ -4,12 +4,14 @@ import json
 import re
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from corpora.kilt import page_id
 from corpora.kilt.parse import parse
-from ingest.chunk import chunk_page
+from ingest.chunk import CHUNKER_VERSION, chunk_page
 from ingest.fetch import SUBSET, fetch
+from ingest.run_ingest import connect, run_ingest
 from tests.unit.test_boundaries import DATASET_NAMES
 from tests.unit.test_chunk import tokenize
 from tests.unit.test_select_questions import committed
@@ -182,3 +184,116 @@ def test_a_dropped_connection_resumes_from_the_byte_it_reached(tmp_path):
     assert server.offsets == [0, *drops]
     assert resumed == whole
     assert kept(tmp_path / "resumed") == kept(tmp_path / "whole")
+
+
+@pytest.fixture
+def owner():
+    """A connection as the owner role whose writes are all rolled back when the test ends."""
+    with connect() as conn, conn.transaction(force_rollback=True):
+        yield conn
+
+
+def counts(conn, ids):
+    query = (
+        "SELECT (SELECT count(*) FROM documents WHERE source_doc_id = ANY(%(ids)s)),"
+        " (SELECT count(*) FROM chunks WHERE source_doc_id = ANY(%(ids)s))"
+    )
+    return conn.execute(query, {"ids": list(ids)}).fetchone()
+
+
+@pytest.mark.db
+def test_provenance_ids_round_trip_from_source_record_to_database_row(owner):
+    records = {page_id(line): line for line in SOURCE.read_bytes().splitlines()}
+    run_ingest(SOURCE, parse, tokenize, gold={}, conn=owner)
+    documents = owner.execute(
+        "SELECT source_doc_id, title FROM documents WHERE source_doc_id = ANY(%s)"
+        " ORDER BY source_doc_id",
+        (list(records),),
+    ).fetchall()
+    assert documents == [(i, json.loads(records[i])["wikipedia_title"]) for i in sorted(records)]
+    chunks = owner.execute(
+        "SELECT source_doc_id, paragraph_from, paragraph_to, text, chunker_version, source_sha256,"
+        " tsv = to_tsvector('english', text) FROM chunks WHERE source_doc_id = ANY(%s)"
+        " ORDER BY source_doc_id, chunk_index",
+        (list(records),),
+    ).fetchall()
+    # Larkmoor: each section is one chunk from its header up to the next header, headers in the
+    # breadcrumb and bullet markers gone: [0, 2), [2, 4), [4, 7), [7, 9), [9, 11). Every other
+    # page is a title line and one sentence, one lead-section chunk over [0, 2).
+    ranges = {
+        "9001": [
+            (0, 2, "Larkmoor\nLarkmoor is an invented hamlet on a chalk stream."),
+            (2, 4, "Larkmoor > History.\nThe hamlet grew up around a ford."),
+            (
+                4,
+                7,
+                "Larkmoor > History.:Mills.\n"
+                "- Upper mill, built of flint.\n- Lower mill, built of timber.",
+            ),
+            (7, 9, "Larkmoor > Geography.\n- The stream rises two miles north."),
+            (9, 11, "Larkmoor > Geography.:Climate.\nSummers are mild."),
+        ],
+        **{
+            str(i): [(0, 2, f"Fixture page {i}\nFixture page {i} is a short synthetic page.")]
+            for i in range(9002, 9013)
+        },
+    }
+    assert chunks == [
+        (i, a, b, text, CHUNKER_VERSION, hashlib.sha256(records[i]).hexdigest(), True)
+        for i in sorted(ranges)
+        for a, b, text in ranges[i]
+    ]
+
+
+@pytest.mark.db
+def test_every_gold_paragraph_falls_inside_some_chunk_range(owner):
+    lines = SOURCE.read_bytes().splitlines()
+    gold = {page_id(line): range(len(json.loads(line)["text"])) for line in lines}
+    ingested = run_ingest(SOURCE, parse, tokenize, gold=gold, conn=owner)
+    # Every paragraph is gold: 11 on Larkmoor and 2 on each of the other 11 pages, 11 + 11 * 2 =
+    # 33, so all 12 pages are gold pages and none is a distractor.
+    assert (ingested.gold_pages, ingested.distractor_pages, ingested.gold_paragraphs) == (12, 0, 33)
+    pairs = [(page, i) for page, paragraphs in gold.items() for i in paragraphs]
+    uncovered = owner.execute(
+        "SELECT g.page, g.paragraph FROM unnest(%s::text[], %s::int[]) AS g(page, paragraph)"
+        " WHERE NOT EXISTS (SELECT FROM chunks c WHERE c.source_doc_id = g.page"
+        " AND c.paragraph_from <= g.paragraph AND g.paragraph < c.paragraph_to)",
+        ([page for page, _ in pairs], [i for _, i in pairs]),
+    ).fetchall()
+    assert uncovered == []
+
+
+@pytest.mark.db
+def test_a_gold_paragraph_no_chunk_covers_is_refused_before_anything_is_written(owner, tmp_path):
+    template = json.loads(SOURCE.read_bytes().splitlines()[-1])
+    # The History header at 2 is followed directly by the Mills header at 3, so History has no
+    # text and makes no chunk: the chunks are [0, 2) and [3, 5), and paragraph 2 is in neither.
+    record = {
+        **template,
+        "_id": "9100",
+        "wikipedia_id": "9100",
+        "wikipedia_title": "Mills",
+        "text": [
+            "Mills\n",
+            "Mills grind grain.\n",
+            "Section::::History.\n",
+            "Section::::History.:Mills.\n",
+            "The upper mill is built of flint.\n",
+        ],
+    }
+    subset = tmp_path / SUBSET
+    subset.write_bytes(json.dumps(record).encode() + b"\n")
+    with pytest.raises(ValueError, match="paragraph 2 of page 9100"):
+        run_ingest(subset, parse, tokenize, gold={"9100": {2, 4}}, conn=owner)
+    assert counts(owner, ["9100"]) == (0, 0)
+
+
+@pytest.mark.db
+def test_ingesting_the_same_fixture_twice_fails_and_leaves_the_chunk_count_unchanged(owner):
+    ids = [page_id(line) for line in SOURCE.read_bytes().splitlines()]
+    run_ingest(SOURCE, parse, tokenize, gold={}, conn=owner)
+    # 12 pages; Larkmoor makes 5 chunks and each of the other 11 pages 1: 5 + 11 = 16.
+    assert counts(owner, ids) == (12, 16)
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        run_ingest(SOURCE, parse, tokenize, gold={}, conn=owner)
+    assert counts(owner, ids) == (12, 16)

@@ -1,12 +1,13 @@
-STUBS := up-gpu ingest index serve smoke eval eval-nightly report handoff demo
+STUBS := up-gpu index serve smoke eval eval-nightly report handoff demo
 
-COMPOSE := docker compose -f ops/compose.yaml $(if $(wildcard .env),--env-file .env)
-PG_EXEC := $(COMPOSE) exec -T -e APP_DB_PASSWORD postgres
-PSQL := $(PG_EXEC) psql -X -q -v ON_ERROR_STOP=1 -U postgres -d baseweight
+ENV_FILE := $(if $(wildcard .env),--env-file .env)
+COMPOSE := docker compose -f ops/compose.yaml $(ENV_FILE)
+PG_EXEC := $(COMPOSE) exec -T -e APP_DB_PASSWORD -e OWNER_DATABASE_URL postgres
+PSQL := $(PG_EXEC) sh -c 'exec psql -d "$$OWNER_DATABASE_URL" "$$@"' psql -X -q -v ON_ERROR_STOP=1
 
 CORPUS ?= kilt
 
-.PHONY: setup lint test up down clean migrate questions fetch $(STUBS)
+.PHONY: setup lint test up down clean migrate questions fetch ingest $(STUBS)
 
 setup:
 	uv sync
@@ -34,6 +35,8 @@ migrate:
 	$(COMPOSE) up --wait postgres
 	@$(PG_EXEC) sh -c 'test -n "$$APP_DB_PASSWORD"' \
 		|| { echo 'make migrate: set APP_DB_PASSWORD in .env (see .env.example)' >&2; exit 1; }
+	@$(PG_EXEC) sh -c 'test -n "$$OWNER_DATABASE_URL"' \
+		|| { echo 'make migrate: set OWNER_DATABASE_URL in .env (see .env.example)' >&2; exit 1; }
 	@echo 'SET client_min_messages = warning; CREATE SCHEMA IF NOT EXISTS migrations; CREATE TABLE IF NOT EXISTS migrations.applied (name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now());' \
 		| $(PSQL)
 	@for f in ops/migrations/*.sql; do \
@@ -56,6 +59,9 @@ questions:
 
 fetch:
 	uv run python -m corpora.$(CORPUS).pipeline
+
+ingest:
+	uv run $(ENV_FILE) python -m corpora.$(CORPUS).pipeline ingest
 
 $(STUBS):
 	@echo "make $@: not implemented" >&2; exit 1
