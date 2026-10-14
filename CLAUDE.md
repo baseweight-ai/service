@@ -27,6 +27,10 @@ Do not change, inside any task: the evaluation gating policy, the API contract, 
 - Never skip or disable the gate. No bypassing pre-commit hooks. No linter or type-checker suppression without a one-line reason in a comment beside it. Never delete a flaky test; quarantine it with a reason.
 - Tests must be deterministic: pin every seed, freeze time, and never call a network service. If a test needs a live API, mark it so it is excluded from the default run.
 
+## Comments
+
+Docstrings and comments state what the code does and why, in their own words. They never cite a document, a section number or an ADR: the documents may be removed, and the code must still explain itself.
+
 ## Honesty
 
 - Never state a metric, latency, cost or benchmark figure you did not produce by running a command. Not as an example, not as a placeholder.

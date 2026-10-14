@@ -1,7 +1,9 @@
 import json
 from collections import Counter
 
-from evals.select_questions import OUT, SEED, question, select
+import pytest
+
+from corpora.kilt.select import OUT, SEED, main, question, select
 
 
 def cite(page, i):
@@ -66,3 +68,10 @@ def test_every_selected_question_has_a_provenance_page_and_paragraph_id():
             assert page["page_id"].isdigit(), q["kilt_id"]
             assert page["paragraph_ids"], q["kilt_id"]
             assert all(isinstance(i, int) and i >= 0 for i in page["paragraph_ids"]), q["kilt_id"]
+
+
+@pytest.mark.network
+def test_the_selection_rewrites_the_committed_question_set_byte_for_byte(tmp_path):
+    out = tmp_path / OUT.name
+    main(out)
+    assert out.read_bytes() == OUT.read_bytes()

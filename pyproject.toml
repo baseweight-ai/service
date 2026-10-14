@@ -28,4 +28,5 @@ select = ["E", "F", "I"]
 pythonpath = ["."]
 markers = [
     "db: needs the migrated local Postgres at DATABASE_URL; make test deselects it",
+    "network: fetches from the network; make test deselects it",
 ]

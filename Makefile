@@ -4,7 +4,9 @@ COMPOSE := docker compose -f ops/compose.yaml $(if $(wildcard .env),--env-file .
 PG_EXEC := $(COMPOSE) exec -T -e APP_DB_PASSWORD postgres
 PSQL := $(PG_EXEC) psql -X -q -v ON_ERROR_STOP=1 -U postgres -d baseweight
 
-.PHONY: setup lint test up down clean migrate $(STUBS)
+CORPUS ?= kilt
+
+.PHONY: setup lint test up down clean migrate questions $(STUBS)
 
 setup:
 	uv sync
@@ -13,7 +15,7 @@ lint:
 	uv run ruff check .
 
 test:
-	uv run pytest -m 'not db'
+	uv run pytest -m 'not db and not network'
 
 up:
 	chmod a+r ops/otel-collector.yaml
@@ -48,6 +50,9 @@ migrate:
 	done
 	@printf '%s\n' '\getenv app_password APP_DB_PASSWORD' "ALTER ROLE app PASSWORD :'app_password';" \
 		| $(PSQL)
+
+questions:
+	uv run python -m corpora.$(CORPUS).select
 
 $(STUBS):
 	@echo "make $@: not implemented" >&2; exit 1
