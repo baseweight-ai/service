@@ -49,9 +49,9 @@ Prefer Apache 2.0 and MIT. Do not use a custom or non-commercial licence near th
 
 ## 5. Retrieval parameters
 
-- Chunks 512–800 tokens, 10–15% overlap, never crossing a `Section::::` boundary, tables kept whole, each chunk prefixed with its exact `title > section` breadcrumb. A section shorter than the chunk size is one chunk. `chunker_version` stamped on every row.
+- Chunks 512–800 tokens, 10–15% overlap, never crossing a section boundary, tables kept whole, each chunk prefixed with its exact `title > section` breadcrumb. A section shorter than the chunk size is one chunk. `chunker_version` stamped on every row.
 - Dense + BM25 → Reciprocal Rank Fusion at k=60 → top-50 → rerank → top-8 into the prompt. The cut to 8 happens after reranking.
-- Every chunk carries `kilt_page_id` and the paragraph indices it covers, as a half-open range `[paragraph_from, paragraph_to)`. These are what the measured metrics in §8 compare against.
+- Every chunk carries `source_doc_id` and the paragraph indices it covers, as a half-open range `[paragraph_from, paragraph_to)`. These are what the measured metrics in §8 compare against.
 - The indexed corpus is the provenance pages of the selected `golden_kilt` questions plus seeded random KILT pages as distractors. Cap the page count so the index fits the deployed store's storage limit at the 512-token end of the chunk range, with headroom. The cap and the measured per-page storage cost live in an ADR.
 
 ## 6. API contract
@@ -72,7 +72,7 @@ Consumed verbatim by the `site` repo. Invariant.
 `POST /v1/chat` → 200. Request `{"query": str 1..2000, "session_id": str?, "top_k": int? 1..8}`
 ```json
 {"answer":"string with inline [c1] markers",
- "citations":[{"marker":"c1","chunk_id":"…","kilt_page_id":"…","page_title":"…",
+ "citations":[{"marker":"c1","chunk_id":"…","source_doc_id":"…","page_title":"…",
                "url":"https://en.wikipedia.org/…","snippet":"…","score":0.0,
                "supported":true}],
  "citation_supported_ratio":0.0,
@@ -80,6 +80,8 @@ Consumed verbatim by the `site` repo. Invariant.
  "usage":{"input_tokens":0,"output_tokens":0,"cost_usd":0.0},
  "latency_ms":0}
 ```
+
+`trace_id` identifies the trace but is not viewable by an unauthenticated visitor, so the deployed service must also return a shareable trace URL, or `HANDOFF.md` must record that trace links are not public and the site must not offer them.
 
 A citation is `supported` when the cited chunk entails the sentence citing it. Decide this in two stages: a lexical pre-filter, where token overlap between sentence and chunk below a configured floor marks the citation unsupported outright; then the §8.4 judge on a binary rubric for everything above the floor. `citation_supported_ratio` is supported citations over total citations. The floor and the judge prompt version live in config, not code. Use this one definition everywhere — the API response, `citation_precision` and `citation_recall`.
 
@@ -112,7 +114,6 @@ Span tree and required attributes:
 chat.turn (AGENT|CHAIN): session.id, user.id (hashed), app.tenant_id, app.route,
     input.value / output.value (opt-in, redacted),
     eval.run_id?, eval.case_id?, eval.dataset_version?
-  guard.input        : guard.model, guard.score, guard.verdict
   query.rewrite      : rag.query.strategy, rag.query.rewritten (opt-in)
   retrieve RETRIEVER : rag.retrieval.k, rag.retrieval.method, rag.retrieval.doc_ids[],
                        rag.retrieval.scores[], rag.index.version,
@@ -131,7 +132,7 @@ chat.turn (AGENT|CHAIN): session.id, user.id (hashed), app.tenant_id, app.route,
   errors             : span status ERROR + error.type + exception event
 ```
 
-Sampling: keep 100% of errors, guard-flagged turns and eval traces. Eval traces go to the local Langfuse only; never export them to Langfuse Cloud, whose free tier cannot absorb a nightly full run. PII redaction happens in the Collector, not in application code. Content capture is opt-in.
+Sampling: keep 100% of errors and eval traces. Eval traces go to the local Langfuse only; never export them to Langfuse Cloud, whose free tier cannot absorb a nightly full run. PII redaction happens in the Collector, not in application code. Content capture is opt-in.
 
 Eval linkage: the harness puts `eval.run_id`, `eval.case_id` and `eval.dataset_version` in OTel baggage so any score traces back to the generation that produced it.
 
@@ -158,7 +159,7 @@ Do not hand-verify hundreds of cases. Hand-labelling is limited to the ~30 cases
  "source":"KILT-HotpotQA|human","license":"CC-BY-SA-4.0"}
 ```
 
-A gold id is `enwiki:<kilt_page_id>#p<paragraph_index>`, where `paragraph_index` indexes the page's `text` list: index 0 is the title line and `Section::::` headers count as paragraphs.
+A gold id is `enwiki:<source_doc_id>#p<paragraph_index>`, where `paragraph_index` indexes the page's `text` list: index 0 is the title line and `Section::::` headers count as paragraphs.
 
 `cluster_id` is assigned when a tier is built, not per case: two cases are linked when their gold page sets share any page, each connected component is one cluster, and its id is `enwiki:` plus the numerically smallest page id in the component. A case with no gold pages is its own cluster, keyed by `case_id`. This is what the statistics in §8.5 cluster on.
 

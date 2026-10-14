@@ -79,6 +79,13 @@ def test_app_only_reads_corpus_tables(sessions):
     assert set(rows) == {(t, True, False) for t in CORPUS_TABLES}
 
 
+def test_chunks_name_their_document_source_doc_id(sessions):
+    cursor = sessions[TENANTS[0]].execute("SELECT * FROM chunks LIMIT 0")
+    columns = {column.name for column in cursor.description}
+    assert "source_doc_id" in columns
+    assert "kilt_page_id" not in columns
+
+
 def test_tenant_transaction_refuses_a_connection_in_a_transaction(sessions):
     conn = sessions[TENANTS[0]]
     with db.tenant_transaction(conn, TENANTS[0]):
