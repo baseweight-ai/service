@@ -1,8 +1,10 @@
-STUBS := up-gpu migrate ingest index serve smoke eval eval-nightly report handoff demo
+STUBS := up-gpu ingest index serve smoke eval eval-nightly report handoff demo
 
 COMPOSE := docker compose -f ops/compose.yaml $(if $(wildcard .env),--env-file .env)
+PG_EXEC := $(COMPOSE) exec -T -e APP_DB_PASSWORD postgres
+PSQL := $(PG_EXEC) psql -X -q -v ON_ERROR_STOP=1 -U postgres -d baseweight
 
-.PHONY: setup lint test up down clean $(STUBS)
+.PHONY: setup lint test up down clean migrate $(STUBS)
 
 setup:
 	uv sync
@@ -11,7 +13,7 @@ lint:
 	uv run ruff check .
 
 test:
-	uv run pytest
+	uv run pytest -m 'not db'
 
 up:
 	chmod a+r ops/otel-collector.yaml
@@ -25,6 +27,27 @@ clean:
 	@echo "make clean: deleting the containers, the network and these volumes:"
 	@$(COMPOSE) --profile '*' volumes
 	$(COMPOSE) --profile '*' down --volumes --remove-orphans
+
+migrate:
+	$(COMPOSE) up --wait postgres
+	@$(PG_EXEC) sh -c 'test -n "$$APP_DB_PASSWORD"' \
+		|| { echo 'make migrate: set APP_DB_PASSWORD in .env (see .env.example)' >&2; exit 1; }
+	@echo 'SET client_min_messages = warning; CREATE SCHEMA IF NOT EXISTS migrations; CREATE TABLE IF NOT EXISTS migrations.applied (name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now());' \
+		| $(PSQL)
+	@for f in ops/migrations/*.sql; do \
+		name=$$(basename "$$f"); sum=$$(sha256sum "$$f" | cut -d ' ' -f 1); \
+		ran=$$(echo "SELECT sha256 FROM migrations.applied WHERE name = :'migration_name'" \
+			| $(PSQL) -tA -v migration_name="$$name") || exit 1; \
+		if [ -z "$$ran" ]; then \
+			echo "make migrate: applying $$name"; \
+			{ cat "$$f"; echo "INSERT INTO migrations.applied (name, sha256) VALUES (:'migration_name', :'migration_sha256');"; } \
+				| $(PSQL) -1 -f - -v migration_name="$$name" -v migration_sha256="$$sum" || exit 1; \
+		elif [ "$$ran" != "$$sum" ]; then \
+			echo "make migrate: $$name changed after it was applied; put the change in a new migration" >&2; exit 1; \
+		fi; \
+	done
+	@printf '%s\n' '\getenv app_password APP_DB_PASSWORD' "ALTER ROLE app PASSWORD :'app_password';" \
+		| $(PSQL)
 
 $(STUBS):
 	@echo "make $@: not implemented" >&2; exit 1
