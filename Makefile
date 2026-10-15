@@ -7,7 +7,7 @@ PSQL := $(PG_EXEC) sh -c 'exec psql -d "$$OWNER_DATABASE_URL" "$$@"' psql -X -q 
 
 CORPUS ?= kilt
 
-.PHONY: setup lint test up down clean migrate questions fetch ingest reingest index $(STUBS)
+.PHONY: setup lint test up down clean psql migrate questions fetch ingest reingest index $(STUBS)
 
 setup:
 	uv sync
@@ -30,6 +30,11 @@ clean:
 	@echo "make clean: deleting the containers, the network and these volumes:"
 	@$(COMPOSE) --profile '*' volumes
 	$(COMPOSE) --profile '*' down --volumes --remove-orphans
+
+psql:
+	$(COMPOSE) up --wait postgres
+	@$(COMPOSE) exec -e OWNER_DATABASE_URL postgres \
+		sh -c 'exec psql -d "$$OWNER_DATABASE_URL"'
 
 migrate:
 	$(COMPOSE) up --wait postgres
