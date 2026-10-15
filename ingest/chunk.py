@@ -1,14 +1,8 @@
 """Structure-aware chunking of a document's paragraph list.
 
-The caller gives the structure by paragraph index. Each index in `sections` starts a section, and
-its paragraph holds the section's name with any marker already stripped; index 0 always starts the
-lead section, whose breadcrumb is the title alone. Opening paragraphs add no body text. Each index
-in `tables` is a table, which is never split.
-
-A section of at most MAX_TOKENS tokens is one chunk. A longer one is cut at boundaries ranked by
-the smallest chunk they lead to (capped at MIN_TOKENS), then by strength (paragraph, sentence,
-token), then latest first. Each next chunk starts at the strongest boundary 10-15% of the previous
-chunk back from its end, earliest first. Token counts are per paragraph and exclude the breadcrumb.
+The caller gives the structure by paragraph index, with any marker already stripped from the
+paragraph that names a section. Paragraph 0 always opens the lead section, and no section's opening
+paragraph adds body text. Token counts are per paragraph and exclude the breadcrumb.
 """
 
 import re

@@ -148,8 +148,10 @@ def test_a_text_longer_than_the_budget_runs_alone_and_ties_keep_their_order():
 
 @pytest.fixture
 def scratch():
-    """An owner connection on which `documents` and `chunks` are temporary copies holding only
-    the ingested fixture, so the real corpus is neither read nor changed."""
+    """An owner connection whose `documents` and `chunks` are temporary tables holding the fixture.
+
+    The real corpus is neither read nor changed.
+    """
     with connect() as conn, conn.transaction(force_rollback=True):
         for table in ("documents", "chunks"):
             conn.execute(

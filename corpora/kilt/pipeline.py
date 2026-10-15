@@ -1,15 +1,6 @@
 """Fetch the KILT subset that ingest indexes, with the arguments that produced it, and ingest it.
 
-The subset keeps every page the committed question set cites as provenance and fills the rest of
-CAP with distractors sampled under SEED. It is written to OUT with its manifest.
-
-Ingest is given KILT's parse step, the embedding model's tokenizer at its pinned revision, the
-paragraphs the question set cites as gold, and BUDGET, the share of the deployed store's
-STORAGE_LIMIT that CAP was sized to fill. Index embeds with the same model at the same revision,
-and times the first question of the question set as its sample query.
-
-Run a step with `make <step>` or `uv run python -m corpora.kilt.pipeline <step>`; fetch is the
-default.
+BUDGET is the share of the deployed store's STORAGE_LIMIT that CAP was sized to fill.
 """
 
 import json

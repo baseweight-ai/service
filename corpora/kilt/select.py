@@ -1,12 +1,7 @@
 """Select the golden_kilt question set from KILT's HotpotQA and NQ validation tasks.
 
-Each task file is fetched from its pinned URL and refused unless its sha256 matches the pin. A
-question is a candidate when its outputs cite at least one paragraph; every candidate's provenance
-was found in the pinned knowledge source when it was checked, so the corpus is not read here.
-Within each task, candidates are ranked by the sha256 of seed, task and KILT id, and the first
-PER_TASK are kept. TriviaQA is not in TASKS and is never read.
-
-Run with `make questions` or `uv run python -m corpora.kilt.select`.
+Every candidate's provenance was found in the pinned knowledge source when it was checked, so the
+corpus is not read here.
 """
 
 import hashlib

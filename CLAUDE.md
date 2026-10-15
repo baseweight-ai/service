@@ -31,6 +31,8 @@ Do not change, inside any task: the evaluation gating policy, the API contract, 
 
 Docstrings and comments state what the code does and why, in their own words. They never cite a document, a section number or an ADR: the documents may be removed, and the code must still explain itself.
 
+A docstring is one line, in the PEP 257 form — quotes on the same line, ending in a period, no blank line inside. It becomes multi-line only when it carries something a reader cannot get from the signature and the code: a decision, a constraint, a failure mode, a unit. Then it is a summary line, a blank line, the body, and the closing quotes on their own line. Length is not a measure of care; a docstring that restates the signature is noise.
+
 ## Honesty
 
 - Never state a metric, latency, cost or benchmark figure you did not produce by running a command. Not as an example, not as a placeholder.

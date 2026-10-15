@@ -188,7 +188,7 @@ Per Miller, "Adding Error Bars to Evals" (arXiv 2411.00640): clustered standard 
 import numpy as np
 
 def paired_bootstrap_delta(a, b, clusters=None, n=10_000, seed=0, batch=512):
-    """Paired delta (b - a) with a 95% CI, clustered by `cluster_id` (see §8.2)."""
+    """Paired delta (b - a) with a 95% CI, clustered by `cluster_id`."""
     rng = np.random.default_rng(seed)
     d = np.asarray(b, float) - np.asarray(a, float)
     boots = np.empty(n)

@@ -1,6 +1,4 @@
-"""Embed documents and queries with a sentence-transformers model at a pinned revision.
-
-"""
+"""Embed documents and queries with a sentence-transformers model at a pinned revision."""
 
 from collections.abc import Iterator, Sequence
 
@@ -25,8 +23,7 @@ def batches(lengths: Sequence[int], budget: int) -> list[list[int]]:
 
 
 class Embedder:
-    """`model` at `revision` with its weights at `precision`, embedding with the prompts its files
-    name."""
+    """`model` at `revision`, weights at `precision`, embedding with the prompts its files name."""
 
     precision = "float32"
 
@@ -45,8 +42,7 @@ class Embedder:
         )
 
     def lengths(self, texts: Sequence[str]) -> list[int]:
-        """Tokens each text takes as a document, prompt and special tokens included, counted
-        COUNT_TEXTS texts at a time."""
+        """Tokens each text takes as a document, prompt and special tokens included."""
         counts = []
         for start in range(0, len(texts), COUNT_TEXTS):
             part = [self._prompt + text for text in texts[start : start + COUNT_TEXTS]]

@@ -1,5 +1,4 @@
-"""Embed and stamp every chunk, then build the HNSW index on `embedding` and the GIN index on `tsv`.
-"""
+"""Embed and stamp every chunk, then build the HNSW index on `embedding` and GIN on `tsv`."""
 
 import hashlib
 import json
@@ -77,8 +76,7 @@ def index_version(
     precision: str,
     parameters: Mapping[str, Any] = PARAMETERS,
 ) -> str:
-    """The sha256 of the chunker version, model, revision, precision and `parameters` as sorted
-    JSON."""
+    """The sha256 of the chunker version, model, revision, precision and `parameters`."""
     inputs = {
         "chunker_version": chunker_version,
         "embedding_model": model,

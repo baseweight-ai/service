@@ -1,6 +1,4 @@
-"""One streaming pass over a source of one page per line, keeping gold pages and sampling the rest.
-
-"""
+"""One streaming pass over a one-page-per-line source, keeping gold pages and sampling the rest."""
 
 import hashlib
 import heapq

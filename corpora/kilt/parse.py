@@ -1,12 +1,8 @@
 """One raw knowledge source line as the arguments `ingest.chunk.chunk_page` takes.
 
 Every entry of the page's `text` list stays a paragraph at its own index, title line and section
-headers included, because gold ids index that list. A paragraph starting with SECTION starts a
-section and loses the marker; the rest of the line, nested names joined as the source joins them,
-is the section's name. A paragraph starting with BULLET is a list item and loses the marker,
-keeping the dash or number after it. Nothing else is changed, HTML entities included. The title
-comes from the record's title field, not from the title line. The source marks no tables, so
-`tables` is always empty.
+headers included, because gold ids index that list. HTML entities are left as written. The source
+marks no tables, so `tables` is always empty.
 """
 
 import json

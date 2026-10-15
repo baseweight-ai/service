@@ -1,6 +1,4 @@
-"""Parse a fetched subset, chunk each page, and write the pages to `documents` and `chunks`.
-
-"""
+"""Parse a fetched subset, chunk each page, and write the pages to `documents` and `chunks`."""
 
 import hashlib
 import os

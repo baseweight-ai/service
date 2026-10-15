@@ -1,9 +1,8 @@
 """Where KILT's files are fetched from, the pins that identify them, and how a page is identified.
 
-The knowledge source at URL is one JSON page per line and too large to hash on every fetch, so it
-is pinned by the response headers in PINNED_HEADERS: a response whose headers differ is a different
-file. Each task file in TASKS is pinned by the sha256 of its bytes. Gold ids and cluster ids name a
-page as ID_PREFIX followed by its page id.
+The knowledge source at URL is too large to hash on every fetch, so it is pinned by the response
+headers in PINNED_HEADERS: a response whose headers differ is a different file. Gold ids and
+cluster ids name a page as ID_PREFIX followed by its page id.
 """
 
 import json
