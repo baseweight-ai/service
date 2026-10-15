@@ -5,6 +5,7 @@ BUDGET is the share of the deployed store's STORAGE_LIMIT that CAP was sized to 
 
 import json
 import sys
+from functools import partial
 from pathlib import Path
 
 from ingest.build_index import build_index, sample_query
@@ -33,11 +34,11 @@ def main(out: Path = OUT) -> None:
     )
 
 
-def ingest() -> None:
+def ingest(replace: bool = False) -> None:
     gold = _cited()
     with connect() as conn:
         tokenize = pretrained(EMBEDDING_MODEL, EMBEDDING_REVISION)
-        ingested = run_ingest(OUT / SUBSET, parse, tokenize, gold=gold, conn=conn)
+        ingested = run_ingest(OUT / SUBSET, parse, tokenize, gold=gold, conn=conn, replace=replace)
         size = on_disk(conn)
     print(report(ingested, size, budget=BUDGET, limit=STORAGE_LIMIT))
 
@@ -66,7 +67,7 @@ def _cited() -> dict[str, set[int]]:
     return cited
 
 
-STEPS = {"fetch": main, "ingest": ingest, "index": index}
+STEPS = {"fetch": main, "ingest": ingest, "reingest": partial(ingest, replace=True), "index": index}
 
 if __name__ == "__main__":
     STEPS[sys.argv[1] if sys.argv[1:] else "fetch"]()

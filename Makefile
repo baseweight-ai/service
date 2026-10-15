@@ -60,19 +60,8 @@ questions:
 fetch:
 	uv run python -m corpora.$(CORPUS).pipeline
 
-ingest:
-	uv run $(ENV_FILE) python -m corpora.$(CORPUS).pipeline ingest
-
-reingest:
-	$(COMPOSE) up --wait postgres
-	@$(PG_EXEC) sh -c 'test -n "$$OWNER_DATABASE_URL"' \
-		|| { echo 'make reingest: set OWNER_DATABASE_URL in .env (see .env.example)' >&2; exit 1; }
-	@echo 'make reingest: emptying documents and chunks'
-	@echo 'TRUNCATE chunks, documents;' | $(PSQL)
-	$(MAKE) ingest
-
-index:
-	uv run $(ENV_FILE) python -m corpora.$(CORPUS).pipeline index
+ingest reingest index:
+	uv run $(ENV_FILE) python -m corpora.$(CORPUS).pipeline $@
 
 $(STUBS):
 	@echo "make $@: not implemented" >&2; exit 1

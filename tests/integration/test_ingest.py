@@ -297,3 +297,46 @@ def test_ingesting_the_same_fixture_twice_fails_and_leaves_the_chunk_count_uncha
     with pytest.raises(psycopg.errors.UniqueViolation):
         run_ingest(SOURCE, parse, tokenize, gold={}, conn=owner)
     assert counts(owner, ids) == (12, 16)
+
+
+@pytest.fixture
+def ingested(owner):
+    """`owner` with `documents` and `chunks` as temporary copies, unique keys kept, of the fixture.
+
+    The real corpus is neither read nor changed.
+    """
+    for table in ("documents", "chunks"):
+        owner.execute(f"CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL)")
+    run_ingest(SOURCE, parse, tokenize, gold={}, conn=owner)
+    return owner
+
+
+def totals(conn):
+    return conn.execute(
+        "SELECT (SELECT count(*) FROM documents), (SELECT count(*) FROM chunks)"
+    ).fetchone()
+
+
+@pytest.mark.db
+def test_a_reingest_replaces_every_page_with_the_subset(ingested, tmp_path):
+    # 12 pages; Larkmoor makes 5 chunks and each of the other 11 pages 1: 5 + 11 = 16.
+    assert totals(ingested) == (12, 16)
+    subset = tmp_path / SUBSET
+    subset.write_bytes(b"".join(line + b"\n" for line in SOURCE.read_bytes().splitlines()[1:]))
+    run_ingest(subset, parse, tokenize, gold={}, conn=ingested, replace=True)
+    # Without Larkmoor, the first line: 11 pages of 1 chunk each, none of them doubled.
+    assert totals(ingested) == (11, 11)
+    assert counts(ingested, ["9001"]) == (0, 0)
+
+
+@pytest.mark.db
+def test_a_reingest_whose_write_fails_leaves_the_row_counts_unchanged(ingested, tmp_path):
+    lines = SOURCE.read_bytes().splitlines()
+    subset = tmp_path / SUBSET
+    # The last page twice: the tables are emptied, then its second insert fails on
+    # documents_source_doc_id_key.
+    subset.write_bytes(b"".join(line + b"\n" for line in [*lines, lines[-1]]))
+    with pytest.raises(psycopg.errors.UniqueViolation, match="documents_source_doc_id_key"):
+        run_ingest(subset, parse, tokenize, gold={}, conn=ingested, replace=True)
+    # The fixture's 12 pages and 5 + 11 = 16 chunks, not the 0 and 0 the emptying left.
+    assert totals(ingested) == (12, 16)

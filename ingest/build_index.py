@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import psycopg
 from psycopg import sql
 
-from .chunk import CHUNKER_VERSION, MAX_OVERLAP_PERCENT, MAX_TOKENS, MIN_OVERLAP_PERCENT, MIN_TOKENS
+from .chunk import CHUNKER_VERSION
 from .run_ingest import MIB
 
 if TYPE_CHECKING:
@@ -19,34 +19,29 @@ if TYPE_CHECKING:
 RRF_K = 60
 RERANK_CANDIDATES = 50
 PROMPT_CHUNKS = 8
-HNSW_M = 16
-HNSW_EF_CONSTRUCTION = 64
 HNSW_EF_SEARCH = 100
-PARAMETERS = {
-    "chunk_tokens": [MIN_TOKENS, MAX_TOKENS],
-    "chunk_overlap_percent": [MIN_OVERLAP_PERCENT, MAX_OVERLAP_PERCENT],
-    "rrf_k": RRF_K,
-    "rerank_candidates": RERANK_CANDIDATES,
-    "prompt_chunks": PROMPT_CHUNKS,
-    "hnsw_m": HNSW_M,
-    "hnsw_ef_construction": HNSW_EF_CONSTRUCTION,
-    "hnsw_ef_search": HNSW_EF_SEARCH,
-}
+HNSW = {"hnsw_m": 16, "hnsw_ef_construction": 64, "hnsw_ef_search": HNSW_EF_SEARCH}
 HNSW_INDEX = "chunks_embedding_hnsw"
 GIN_INDEX = "chunks_tsv_gin"
 PROGRESS_SECONDS = 60
 
 PENDING = (
-    "SELECT id, text FROM chunks WHERE chunker_version = %(chunker_version)s"
-    " AND (embedding IS NULL OR index_version IS DISTINCT FROM %(version)s) ORDER BY id"
+    "SELECT id, text FROM chunks WHERE chunker_version = %(chunker_version)s AND"
+    " (embedding IS NULL OR embedding_version IS DISTINCT FROM %(embedding_version)s) ORDER BY id"
 )
 EMBED = (
     "UPDATE chunks SET embedding = %(embedding)s::halfvec, embedding_model = %(model)s,"
-    " embedding_revision = %(revision)s, index_version = %(version)s WHERE id = %(id)s"
+    " embedding_revision = %(revision)s, embedding_version = %(embedding_version)s,"
+    " index_version = NULL WHERE id = %(id)s"
 )
-UNSTAMPED = (
-    "SELECT count(*) FILTER (WHERE embedding IS NULL OR index_version IS DISTINCT FROM"
-    " %(version)s), count(*) FROM chunks"
+STALE = (
+    "SELECT count(*) FILTER (WHERE embedding IS NULL OR embedding_version IS DISTINCT FROM"
+    " %(embedding_version)s), count(*) FILTER (WHERE index_version IS DISTINCT FROM"
+    " %(index_version)s), count(*) FROM chunks"
+)
+RESTAMP = (
+    "UPDATE chunks SET index_version = %(index_version)s"
+    " WHERE index_version IS DISTINCT FROM %(index_version)s"
 )
 NEAREST = (
     "SELECT source_doc_id, paragraph_from, paragraph_to FROM chunks"
@@ -56,8 +51,10 @@ NEAREST = (
 
 @dataclass(frozen=True)
 class Built:
+    embedding_version: str
     index_version: str
     embedded: int
+    restamped: int
     embed_seconds: float
     index_seconds: float
 
@@ -69,42 +66,53 @@ class Sample:
     search_ms: float
 
 
-def index_version(
-    chunker_version: str,
-    model: str,
-    revision: str,
-    precision: str,
-    parameters: Mapping[str, Any] = PARAMETERS,
-) -> str:
-    """The sha256 of the chunker version, model, revision, precision and `parameters`."""
-    inputs = {
-        "chunker_version": chunker_version,
-        "embedding_model": model,
-        "embedding_revision": revision,
-        "embedding_precision": precision,
-        **parameters,
-    }
+def _digest(inputs: Mapping[str, Any]) -> str:
+    """The sha256, in hex, of `inputs` as compact JSON with sorted keys."""
     canonical = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def embedding_version(chunker_version: str, model: str, revision: str, precision: str) -> str:
+    """The sha256 of everything that determines a chunk's vector, and nothing else."""
+    return _digest(
+        {
+            "chunker_version": chunker_version,
+            "embedding_model": model,
+            "embedding_revision": revision,
+            "embedding_precision": precision,
+        }
+    )
+
+
+def index_version(embedding_version: str, hnsw: Mapping[str, int] = HNSW) -> str:
+    """The sha256 of `embedding_version` and the HNSW build and search parameters."""
+    return _digest({"embedding_version": embedding_version, **hnsw})
+
+
 def build_index(conn: psycopg.Connection, embedder: "Embedder") -> Built:
-    """Embed and stamp the chunks that need it, then check every chunk and rebuild the indexes."""
+    """Embed the chunks whose vectors are stale, then restamp and rebuild if the graph is.
+
+    Each embedded batch commits with its embedding version and no index version, so a stopped
+    build resumes without embedding a chunk twice and still rebuilds afterwards. The restamp and
+    the rebuild commit together, so a row's index version means the graph was built under it;
+    when every row already carries the current one, the indexes are left as they are.
+    """
     model, revision = embedder.model, embedder.revision
-    version = index_version(CHUNKER_VERSION, model, revision, embedder.precision)
+    vectors = embedding_version(CHUNKER_VERSION, model, revision, embedder.precision)
     stamp = {
         "chunker_version": CHUNKER_VERSION,
         "model": model,
         "revision": revision,
-        "version": version,
+        "embedding_version": vectors,
+        "index_version": index_version(vectors),
     }
     pending = conn.execute(PENDING, stamp).fetchall()
     start = shown = time.monotonic()
     done = 0
-    for batch, vectors in embedder.documents([text for _, text in pending]):
+    for batch, embeddings in embedder.documents([text for _, text in pending]):
         rows = [
             {**stamp, "id": pending[i][0], "embedding": vector.tolist()}
-            for i, vector in zip(batch, vectors, strict=True)
+            for i, vector in zip(batch, embeddings, strict=True)
         ]
         with conn.transaction(), conn.cursor() as cursor:
             cursor.executemany(EMBED, rows)
@@ -118,14 +126,22 @@ def build_index(conn: psycopg.Connection, embedder: "Embedder") -> Built:
     embedded = time.monotonic()
     with conn.transaction():
         conn.execute("LOCK TABLE chunks IN SHARE MODE")
-        unstamped, total = conn.execute(UNSTAMPED, stamp).fetchone()
-        if unstamped:
+        unembedded, restamped, total = conn.execute(STALE, stamp).fetchone()
+        if unembedded:
             raise RuntimeError(
-                f"{unstamped:,} of {total:,} chunks lack an embedding or the stamp of index"
-                f" version {version}"
+                f"{unembedded:,} of {total:,} chunks lack an embedding or the stamp of embedding"
+                f" version {vectors}"
             )
-        _rebuild(conn)
-    return Built(version, done, embedded - start, time.monotonic() - embedded)
+        if restamped:
+            _rebuild(conn, stamp)
+    return Built(
+        vectors,
+        stamp["index_version"],
+        done,
+        restamped,
+        embedded - start,
+        time.monotonic() - embedded,
+    )
 
 
 def sample_query(conn: psycopg.Connection, embedder: "Embedder", query: str) -> Sample:
@@ -155,13 +171,20 @@ def report(
         for rank, (page, first, end) in enumerate(sample.chunks, 1)
         if any(first <= i < end for i in gold.get(page, ()))
     ]
+    graph = (
+        f"restamped {built.restamped:,} chunks with the index version; HNSW (m = {HNSW['hnsw_m']},"
+        f" ef_construction = {HNSW['hnsw_ef_construction']}) and GIN indexes rebuilt in"
+        f" {built.index_seconds:,.1f} s"
+        if built.restamped
+        else "every chunk already carries the index version; indexes left as they were"
+    )
     return "\n".join(
         [
+            f"embedding version: {built.embedding_version}",
             f"index version: {built.index_version}",
             f"embedded {built.embedded:,} chunks in {built.embed_seconds:,.0f} s;"
-            " every chunk is embedded and stamped",
-            f"HNSW (m = {HNSW_M}, ef_construction = {HNSW_EF_CONSTRUCTION}) and GIN indexes"
-            f" rebuilt in {built.index_seconds:,.1f} s",
+            " every chunk is embedded at the embedding version",
+            graph,
             f"sample query: embedded in {sample.embed_ms:,.0f} ms, {len(sample.chunks)} chunks"
             f" found in {sample.search_ms:,.1f} ms at ef_search {HNSW_EF_SEARCH}; chunks covering"
             f" a gold paragraph at ranks {', '.join(ranks) or 'none'}",
@@ -172,18 +195,19 @@ def report(
     )
 
 
-def _rebuild(conn: psycopg.Connection) -> None:
-    """Drop and recreate both indexes beside `chunks`, then refresh its statistics."""
+def _rebuild(conn: psycopg.Connection, stamp: Mapping[str, str]) -> None:
+    """Drop both indexes beside `chunks`, restamp it, recreate them and refresh its statistics."""
     schema = conn.execute(
         "SELECT relnamespace::regnamespace::text FROM pg_class WHERE oid = 'chunks'::regclass"
     ).fetchone()[0]
     for name in (HNSW_INDEX, GIN_INDEX):
         conn.execute(sql.SQL("DROP INDEX IF EXISTS {}").format(sql.Identifier(schema, name)))
+    conn.execute(RESTAMP, stamp)
     conn.execute(
         sql.SQL(
             "CREATE INDEX {} ON chunks USING hnsw (embedding halfvec_cosine_ops)"
             " WITH (m = {}, ef_construction = {})"
-        ).format(sql.Identifier(HNSW_INDEX), HNSW_M, HNSW_EF_CONSTRUCTION)
+        ).format(sql.Identifier(HNSW_INDEX), HNSW["hnsw_m"], HNSW["hnsw_ef_construction"])
     )
     conn.execute(
         sql.SQL("CREATE INDEX {} ON chunks USING gin (tsv)").format(sql.Identifier(GIN_INDEX))

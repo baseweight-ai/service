@@ -18,6 +18,7 @@ MIB = 1 << 20
 
 Parser = Callable[[bytes], Mapping[str, Any]]
 
+EMPTY = "TRUNCATE chunks, documents"
 INSERT_DOCUMENT = "INSERT INTO documents (source_doc_id, title) VALUES (%s, %s)"
 INSERT_CHUNK = (
     "INSERT INTO chunks (source_doc_id, paragraph_from, paragraph_to, chunk_index, text, tsv,"
@@ -56,8 +57,13 @@ def run_ingest(
     *,
     gold: Mapping[str, Collection[int]],
     conn: psycopg.Connection,
+    replace: bool = False,
 ) -> Ingested:
-    """Write every page in `subset` and its chunks; `tokens` counts each chunk's whole text."""
+    """Write every page in `subset` and its chunks; `tokens` counts each chunk's whole text.
+
+    With `replace`, both tables are emptied in the transaction that refills them, so a run that
+    fails leaves them as they were rather than empty.
+    """
     documents, rows = [], []
     for record in subset.read_bytes().splitlines():
         page = parse(record)
@@ -80,6 +86,8 @@ def run_ingest(
             f" such as paragraph {i} of page {page}"
         )
     with conn.transaction(), conn.cursor() as cursor:
+        if replace:
+            cursor.execute(EMPTY)
         cursor.executemany(INSERT_DOCUMENT, documents)
         cursor.executemany(INSERT_CHUNK, rows)
     pages = {source_doc_id for source_doc_id, _ in documents}

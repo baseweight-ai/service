@@ -6,7 +6,14 @@ import pytest
 
 from app import db
 from corpora.kilt.parse import parse
-from ingest.build_index import NEAREST, build_index, index_version, sample_query
+from ingest.build_index import (
+    HNSW,
+    NEAREST,
+    build_index,
+    embedding_version,
+    index_version,
+    sample_query,
+)
 from ingest.chunk import CHUNKER_VERSION
 from ingest.embed import batches
 from ingest.run_ingest import INSERT_CHUNK, connect, run_ingest
@@ -15,17 +22,35 @@ from tests.unit.test_chunk import tokenize
 
 MODEL = "Qwen/Qwen3-Embedding-0.6B"
 REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
-# Chunker version 1; chunks of 512 to 800 tokens overlapping by 10 to 15%; the model's weights in
-# float32; RRF at k = 60; the top 50 reranked and the top 8 into the prompt; HNSW built with
-# m = 16 and ef_construction = 64 and searched with ef_search = 100. Keys sorted, no spaces.
-RECIPE = (
-    '{"chunk_overlap_percent":[10,15],"chunk_tokens":[512,800],"chunker_version":"1",'
-    '"embedding_model":"Qwen/Qwen3-Embedding-0.6B","embedding_precision":"float32",'
-    '"embedding_revision":"97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",'
-    '"hnsw_ef_construction":64,"hnsw_ef_search":100,"hnsw_m":16,"prompt_chunks":8,'
-    '"rerank_candidates":50,"rrf_k":60}'
-)
-VERSION = hashlib.sha256(RECIPE.encode()).hexdigest()
+CORPUS_CHUNKS = 29_907
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def embedding_recipe(chunker_version="1", model=MODEL, revision=REVISION, precision="float32"):
+    """Everything that determines a vector, as compact JSON with its keys sorted."""
+    return (
+        f'{{"chunker_version":"{chunker_version}","embedding_model":"{model}",'
+        f'"embedding_precision":"{precision}","embedding_revision":"{revision}"}}'
+    )
+
+
+def index_recipe(embedding_version, hnsw_m=16, hnsw_ef_construction=64, hnsw_ef_search=100):
+    """An embedding version and the graph's parameters, as compact JSON with its keys sorted."""
+    return (
+        f'{{"embedding_version":"{embedding_version}",'
+        f'"hnsw_ef_construction":{hnsw_ef_construction},"hnsw_ef_search":{hnsw_ef_search},'
+        f'"hnsw_m":{hnsw_m}}}'
+    )
+
+
+# Chunker version 1, the pinned model and revision and the weights in float32; then that
+# embedding version and HNSW built with m = 16 and ef_construction = 64 and searched with
+# ef_search = 100.
+EMBEDDING_VERSION = sha(embedding_recipe())
+INDEX_VERSION = sha(index_recipe(EMBEDDING_VERSION))
 INDEXES = {
     "chunks_embedding_hnsw": (
         "hnsw",
@@ -44,18 +69,6 @@ DEFINITION = (
 )
 
 
-def hashed(**changes):
-    inputs = {**json.loads(RECIPE), **changes}
-    canonical = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
-
-
-def fake_version(precision):
-    return hashed(
-        embedding_model=Fake.model, embedding_revision=Fake.revision, embedding_precision=precision
-    )
-
-
 def late(conn, chunker_version):
     """Write one chunk outside the fixture, as ingest would."""
     late = {"source_doc_id": "late", "paragraph_from": 0, "paragraph_to": 1, "chunk_index": 0}
@@ -72,17 +85,17 @@ def unit(text):
 
 
 class Fake:
-    """Embeds a text as a unit vector seeded by its digest, calling `during` before the first."""
+    """Embeds a text as a unit vector seeded by its digest, counts texts, calls `during` first."""
 
-    model, revision = "fake/embedder", "f" * 40
-
-    def __init__(self, during=None, precision="float64"):
-        self.during, self.precision = during, precision
+    def __init__(self, model=MODEL, revision=REVISION, precision="float32", during=None):
+        self.model, self.revision, self.precision = model, revision, precision
+        self.during, self.embedded = during, 0
 
     def documents(self, texts):
         if self.during:
             self.during()
         for i, text in enumerate(texts):
+            self.embedded += 1
             yield [i], unit(text)[None]
 
     def query(self, text):
@@ -91,6 +104,20 @@ class Fake:
 
 def definitions(conn):
     return {name: conn.execute(DEFINITION, (name,)).fetchone() for name in INDEXES}
+
+
+def oids(conn):
+    """The OID of each index, which a rebuild replaces."""
+    return [conn.execute("SELECT to_regclass(%s)::oid", (name,)).fetchone()[0] for name in INDEXES]
+
+
+def vectors(conn):
+    """Each chunk's stored vector, by chunk id."""
+    return dict(conn.execute("SELECT id, embedding::text FROM chunks").fetchall())
+
+
+def stamps(conn):
+    return set(conn.execute("SELECT embedding_version, index_version FROM chunks").fetchall())
 
 
 def plan(conn, query, params=()):
@@ -104,34 +131,38 @@ def plan(conn, query, params=()):
     return nodes
 
 
-def test_index_version_is_the_sha256_of_its_inputs_as_sorted_compact_json():
-    assert index_version("1", MODEL, REVISION, "float32") == VERSION
+VECTOR_CHANGES = [
+    ("chunker_version", "2"),
+    ("model", "Qwen/Qwen3-Embedding-4B"),
+    ("revision", "0" * 40),
+    ("precision", "bfloat16"),
+]
+GRAPH_CHANGES = [("hnsw_m", 32), ("hnsw_ef_construction", 128), ("hnsw_ef_search", 40)]
 
 
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [
-        ("chunker_version", "2"),
-        ("embedding_model", "Qwen/Qwen3-Embedding-4B"),
-        ("embedding_revision", "0" * 40),
-        ("embedding_precision", "bfloat16"),
-        ("chunk_tokens", [512, 801]),
-        ("chunk_overlap_percent", [10, 16]),
-        ("rrf_k", 61),
-        ("rerank_candidates", 51),
-        ("prompt_chunks", 9),
-        ("hnsw_m", 32),
-        ("hnsw_ef_construction", 128),
-        ("hnsw_ef_search", 40),
-    ],
-)
-def test_a_change_to_any_input_gives_a_new_index_version(key, value):
-    inputs = {**json.loads(RECIPE), key: value}
-    named = ("chunker_version", "embedding_model", "embedding_revision", "embedding_precision")
-    parameters = {k: v for k, v in inputs.items() if k not in named}
-    changed = index_version(*(inputs[k] for k in named), parameters)
-    assert changed == hashed(**{key: value})
-    assert changed != VERSION
+def test_the_embedding_version_is_the_sha256_of_what_determines_a_vector():
+    assert embedding_version("1", MODEL, REVISION, "float32") == EMBEDDING_VERSION
+
+
+def test_the_index_version_is_the_sha256_of_the_embedding_version_and_the_graph_parameters():
+    assert index_version(EMBEDDING_VERSION) == INDEX_VERSION
+
+
+@pytest.mark.parametrize(("key", "value"), VECTOR_CHANGES)
+def test_a_change_to_what_determines_a_vector_gives_new_versions(key, value):
+    inputs = {"chunker_version": "1", "model": MODEL, "revision": REVISION, "precision": "float32"}
+    changed = embedding_version(**{**inputs, key: value})
+    assert changed == sha(embedding_recipe(**{key: value}))
+    assert changed != EMBEDDING_VERSION
+    assert index_version(changed) == sha(index_recipe(changed))
+    assert index_version(changed) != INDEX_VERSION
+
+
+@pytest.mark.parametrize(("key", "value"), GRAPH_CHANGES)
+def test_a_change_to_a_graph_parameter_gives_a_new_index_version_only(key, value):
+    changed = index_version(EMBEDDING_VERSION, {**HNSW, key: value})
+    assert changed == sha(index_recipe(EMBEDDING_VERSION, **{key: value}))
+    assert changed != INDEX_VERSION
 
 
 def test_batches_take_the_longest_texts_first_up_to_the_token_budget():
@@ -163,16 +194,18 @@ def scratch():
 
 @pytest.mark.db
 def test_the_fixture_is_embedded_stamped_indexed_and_searchable(scratch):
-    built = build_index(scratch, Fake())
-    version = fake_version("float64")
+    fake = Fake()
+    built = build_index(scratch, fake)
+    assert (built.embedding_version, built.index_version) == (EMBEDDING_VERSION, INDEX_VERSION)
     rows = scratch.execute(
-        "SELECT text, embedding::text, embedding_model, embedding_revision, index_version"
-        " FROM chunks"
+        "SELECT text, embedding::text, embedding_model, embedding_revision, embedding_version,"
+        " index_version FROM chunks"
     ).fetchall()
-    # Larkmoor makes 5 chunks and each of the other 11 fixture pages 1: 5 + 11 = 16.
-    assert built.embedded == len(rows) == 16
-    for text, embedding, *stamps in rows:
-        assert stamps == [Fake.model, Fake.revision, version]
+    # Larkmoor makes 5 chunks and each of the other 11 fixture pages 1: 5 + 11 = 16, all new, so
+    # all 16 are embedded and stamped.
+    assert fake.embedded == built.embedded == built.restamped == len(rows) == 16
+    for text, embedding, *stamped in rows:
+        assert stamped == [MODEL, REVISION, EMBEDDING_VERSION, INDEX_VERSION]
         stored = np.array(json.loads(embedding), np.float16)
         assert np.array_equal(stored, unit(text).astype(np.float16))
     assert definitions(scratch) == INDEXES
@@ -184,13 +217,51 @@ def test_the_fixture_is_embedded_stamped_indexed_and_searchable(scratch):
 
 
 @pytest.mark.db
-def test_a_change_of_precision_embeds_every_chunk_again(scratch):
-    build_index(scratch, Fake(precision="float64"))
-    rebuilt = build_index(scratch, Fake(precision="bfloat16"))
-    # All 16 fixture chunks carry the float64 version, so at bfloat16 all 16 are embedded again.
-    assert rebuilt.embedded == 16
-    stamps = scratch.execute("SELECT DISTINCT index_version FROM chunks").fetchall()
-    assert stamps == [(fake_version("bfloat16"),)]
+def test_a_second_build_with_nothing_changed_embeds_restamps_and_rebuilds_nothing(scratch):
+    build_index(scratch, Fake())
+    before, indexes = vectors(scratch), oids(scratch)
+    again = Fake()
+    built = build_index(scratch, again)
+    assert (again.embedded, built.embedded, built.restamped) == (0, 0, 0)
+    assert vectors(scratch) == before
+    assert stamps(scratch) == {(EMBEDDING_VERSION, INDEX_VERSION)}
+    assert oids(scratch) == indexes
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(("key", "value"), GRAPH_CHANGES)
+def test_a_graph_parameter_change_restamps_and_rebuilds_but_embeds_nothing(
+    scratch, monkeypatch, key, value
+):
+    build_index(scratch, Fake())
+    before, indexes = vectors(scratch), oids(scratch)
+    monkeypatch.setitem(HNSW, key, value)
+    again = Fake()
+    built = build_index(scratch, again)
+    # Every one of the 16 fixture chunks keeps its vector and its embedding version, and takes
+    # the index version of the new graph parameters.
+    assert (again.embedded, built.embedded, built.restamped) == (0, 0, 16)
+    assert vectors(scratch) == before
+    assert stamps(scratch) == {
+        (EMBEDDING_VERSION, sha(index_recipe(EMBEDDING_VERSION, **{key: value})))
+    }
+    built_with = [f"m={HNSW['hnsw_m']}", f"ef_construction={HNSW['hnsw_ef_construction']}"]
+    hnsw_index = INDEXES["chunks_embedding_hnsw"][:3]
+    assert definitions(scratch)["chunks_embedding_hnsw"] == (*hnsw_index, built_with)
+    assert all(new != old for new, old in zip(oids(scratch), indexes, strict=True))
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(("key", "value"), VECTOR_CHANGES[1:])
+def test_a_change_of_model_revision_or_precision_embeds_every_chunk_again(scratch, key, value):
+    build_index(scratch, Fake())
+    changed = Fake(**{key: value})
+    built = build_index(scratch, changed)
+    # All 16 fixture chunks carry the first build's embedding version, so all 16 are embedded
+    # again and stamped with the versions of the changed input.
+    assert (changed.embedded, built.embedded, built.restamped) == (16, 16, 16)
+    version = sha(embedding_recipe(**{key: value}))
+    assert stamps(scratch) == {(version, sha(index_recipe(version)))}
 
 
 @pytest.mark.db
@@ -208,14 +279,29 @@ def test_a_chunk_from_another_chunker_version_fails_the_build(scratch):
 
 
 @pytest.mark.db
-def test_every_chunk_is_embedded_and_stamped_with_the_pinned_model_and_index_version():
+def test_every_chunk_is_embedded_and_stamped_with_the_pinned_model_and_both_versions():
     with db.connect() as conn:
         rows = conn.execute(
-            "SELECT embedding IS NOT NULL, embedding_model, embedding_revision, index_version,"
-            " count(*) FROM chunks GROUP BY 1, 2, 3, 4"
+            "SELECT embedding IS NOT NULL, embedding_model, embedding_revision, embedding_version,"
+            " index_version, count(*) FROM chunks GROUP BY 1, 2, 3, 4, 5"
         ).fetchall()
-    assert [row[:4] for row in rows] == [(True, MODEL, REVISION, VERSION)]
-    assert rows[0][4] > 0
+    assert [row[:5] for row in rows] == [(True, MODEL, REVISION, EMBEDDING_VERSION, INDEX_VERSION)]
+    assert rows[0][5] > 0
+
+
+@pytest.mark.db
+def test_the_backfilled_corpus_keeps_all_its_embeddings_and_a_build_embeds_none():
+    with connect() as conn, conn.transaction(force_rollback=True):
+        rows = conn.execute(
+            "SELECT embedding IS NOT NULL, embedding_version, index_version, count(*) FROM chunks"
+            " GROUP BY 1, 2, 3"
+        ).fetchall()
+        fake = Fake()
+        built = build_index(conn, fake)
+    # All 29,907 chunks carry the versions of chunker 1, the pinned model and revision, float32
+    # and HNSW at 16, 64 and 100, so a build with those inputs embeds and restamps none.
+    assert rows == [(True, EMBEDDING_VERSION, INDEX_VERSION, CORPUS_CHUNKS)]
+    assert (fake.embedded, built.embedded, built.restamped) == (0, 0, 0)
 
 
 @pytest.mark.db
