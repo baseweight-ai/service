@@ -1,16 +1,5 @@
 """Parse a fetched subset, chunk each page, and write the pages to `documents` and `chunks`.
 
-The subset holds one source record per line. The caller supplies `parse`, which turns a record into
-`chunk_page`'s arguments short of the tokenizer, and `tokenize`, the tokenizer chunk sizes are
-counted in; `pretrained` loads a Hugging Face tokenizer in that form. Each chunk is stamped with
-the chunker's version and the sha256 of the record it came from, so a changed record shows which
-document to rebuild. `tsv` is the chunk's text, breadcrumb included, under the english text search
-configuration.
-
-Nothing is written unless every gold paragraph falls inside some chunk's range, because a paragraph
-no chunk covers can never be retrieved. Documents and chunks are written in one transaction, as the
-role in OWNER_DATABASE_URL: a page already in `documents` fails the whole write on its unique key
-rather than adding its chunks a second time.
 """
 
 import hashlib

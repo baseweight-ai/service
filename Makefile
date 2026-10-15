@@ -1,4 +1,4 @@
-STUBS := up-gpu index serve smoke eval eval-nightly report handoff demo
+STUBS := up-gpu serve smoke eval eval-nightly report handoff demo
 
 ENV_FILE := $(if $(wildcard .env),--env-file .env)
 COMPOSE := docker compose -f ops/compose.yaml $(ENV_FILE)
@@ -7,7 +7,7 @@ PSQL := $(PG_EXEC) sh -c 'exec psql -d "$$OWNER_DATABASE_URL" "$$@"' psql -X -q 
 
 CORPUS ?= kilt
 
-.PHONY: setup lint test up down clean migrate questions fetch ingest $(STUBS)
+.PHONY: setup lint test up down clean migrate questions fetch ingest reingest index $(STUBS)
 
 setup:
 	uv sync
@@ -62,6 +62,17 @@ fetch:
 
 ingest:
 	uv run $(ENV_FILE) python -m corpora.$(CORPUS).pipeline ingest
+
+reingest:
+	$(COMPOSE) up --wait postgres
+	@$(PG_EXEC) sh -c 'test -n "$$OWNER_DATABASE_URL"' \
+		|| { echo 'make reingest: set OWNER_DATABASE_URL in .env (see .env.example)' >&2; exit 1; }
+	@echo 'make reingest: emptying documents and chunks'
+	@echo 'TRUNCATE chunks, documents;' | $(PSQL)
+	$(MAKE) ingest
+
+index:
+	uv run $(ENV_FILE) python -m corpora.$(CORPUS).pipeline index
 
 $(STUBS):
 	@echo "make $@: not implemented" >&2; exit 1

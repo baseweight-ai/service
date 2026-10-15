@@ -4,7 +4,9 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "psycopg[binary]",
+    "sentence-transformers<6",
     "tokenizers",
+    "torch",
 ]
 
 [dependency-groups]
@@ -16,6 +18,14 @@ dev = [
 [tool.uv]
 package = false
 python-preference = "only-managed"
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.ruff]
 line-length = 100

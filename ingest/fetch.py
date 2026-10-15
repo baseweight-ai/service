@@ -1,13 +1,5 @@
 """One streaming pass over a source of one page per line, keeping gold pages and sampling the rest.
 
-The source is checked against its pinned response headers before any of it is read, and is never
-held on disk or in memory whole: only kept pages are held, until the pass ends. A connection that
-drops resumes from the byte it reached with a Range request, checked against the same pins.
-
-Every page whose id is in the gold set is kept. The other pages compete for the places the gold
-pages leave under the cap: a reservoir holds the ones with the smallest sha256 of seed and page id
-seen so far, so the sample depends only on the seed and the page ids. The kept pages are written
-verbatim in source order, with a manifest of the gold and distractor counts and the subset's sha256.
 """
 
 import hashlib

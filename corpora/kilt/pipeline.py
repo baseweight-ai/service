@@ -5,16 +5,19 @@ CAP with distractors sampled under SEED. It is written to OUT with its manifest.
 
 Ingest is given KILT's parse step, the embedding model's tokenizer at its pinned revision, the
 paragraphs the question set cites as gold, and BUDGET, the share of the deployed store's
-STORAGE_LIMIT that CAP was sized to fill.
+STORAGE_LIMIT that CAP was sized to fill. Index embeds with the same model at the same revision,
+and times the first question of the question set as its sample query.
 
-Run with `make fetch` or `uv run python -m corpora.kilt.pipeline`, and with `make ingest` or
-`uv run python -m corpora.kilt.pipeline ingest`.
+Run a step with `make <step>` or `uv run python -m corpora.kilt.pipeline <step>`; fetch is the
+default.
 """
 
 import json
 import sys
 from pathlib import Path
 
+from ingest.build_index import build_index, sample_query
+from ingest.build_index import report as index_report
 from ingest.fetch import SUBSET, fetch
 from ingest.run_ingest import connect, on_disk, pretrained, report, run_ingest
 
@@ -48,6 +51,20 @@ def ingest() -> None:
     print(report(ingested, size, budget=BUDGET, limit=STORAGE_LIMIT))
 
 
+def index() -> None:
+    question = json.loads(QUESTIONS.read_text(encoding="utf-8").splitlines()[0])
+    gold = {page["page_id"]: set(page["paragraph_ids"]) for page in question["provenance"]}
+    with connect() as conn:
+        from ingest.embed import Embedder
+
+        embedder = Embedder(EMBEDDING_MODEL, EMBEDDING_REVISION)
+        built = build_index(conn, embedder)
+        sample = sample_query(conn, embedder, question["question"])
+        size = on_disk(conn)
+    print(f"sample question: {question['kilt_id']}")
+    print(index_report(built, sample, gold, size, budget=BUDGET, limit=STORAGE_LIMIT))
+
+
 def _cited() -> dict[str, set[int]]:
     """Each page the committed question set cites as provenance, with the paragraph ids it cites."""
     cited: dict[str, set[int]] = {}
@@ -58,7 +75,7 @@ def _cited() -> dict[str, set[int]]:
     return cited
 
 
-STEPS = {"fetch": main, "ingest": ingest}
+STEPS = {"fetch": main, "ingest": ingest, "index": index}
 
 if __name__ == "__main__":
     STEPS[sys.argv[1] if sys.argv[1:] else "fetch"]()
