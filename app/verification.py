@@ -5,11 +5,10 @@ paraphrase. Every other claim goes to a judge that reads it marked in place in t
 because text copied from an answer can be what the answer denies.
 """
 
-import os
 import re
 import tomllib
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,18 +16,7 @@ from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.citations import Citation
-from app.generation import (
-    Billed,
-    Completion,
-    Generation,
-    OpenAICompatible,
-    Price,
-    Provider,
-    Usage,
-    neutralised,
-    usage,
-    wrapped,
-)
+from app.generation import Generation, Provider, Usage, asked, neutralised, said, wrapped
 from app.retrieval import Hit
 
 PROMPTS = Path(__file__).parent / "prompts"
@@ -63,9 +51,6 @@ STOP_WORDS = frozenset(
     " once here there when where why how all any both each few more most other some such no nor not"
     " only own same so than too very s t can will just don should now".split()
 )
-
-# As Groq's model list gave them on 2026-10-16, the day qwen/qwen3.8-27b resolved there.
-PRICES = {"qwen/qwen3.8-27b": Price(input=0.80e-6, cached_input=0.40e-6, output=4.00e-6)}
 
 
 class Verdict(BaseModel):
@@ -144,40 +129,19 @@ def request_body(answer: str, citation: Citation[Hit]) -> dict[str, Any]:
     }
 
 
-def priced(response: Any) -> Usage:
-    """One response's usage, priced at the judge's listed prices when it names a listed judge."""
-    counted = usage(response)
-    if counted.input_tokens is None or counted.output_tokens is None:
-        return counted
-    price = PRICES.get(Billed.model_validate(response).model)
-    if price is None:
-        return counted
-    cached = counted.cached_input_tokens
-    cost = (counted.input_tokens - cached) * price.input + cached * price.cached_input
-    return replace(counted, cost_usd=cost + counted.output_tokens * price.output)
-
-
 def _judged(body: dict[str, Any], judge: Provider, spent: Usage) -> tuple[bool, str | None, Usage]:
     """The judge's verdict on `body`, the model it named, and `spent` plus its cost.
 
     An invalid or cut-short verdict is not asked for again: at temperature 0 the same request would
     give the same reply, so a retry would only pay twice.
     """
+    response, spent = asked(judge, body, spent)
     try:
-        response = judge(body)
-    except Exception as error:
-        error.usage = spent
-        raise
-    spent += priced(response)
-    try:
-        completion = Completion.model_validate(response)
-        choice = completion.choices[0]
-        if choice.finish_reason == "length":
-            raise JudgeTruncated(spent)
-        verdict = Verdict.model_validate_json(choice.message.content)
+        content, model = said(response, truncated=JudgeTruncated(spent))
+        verdict = Verdict.model_validate_json(content)
     except ValidationError as error:
         raise JudgeFailed(f"invalid verdict: {error}", spent) from error
-    return verdict.supported, completion.model, spent
+    return verdict.supported, model, spent
 
 
 def verify(generation: Generation, judge: Provider) -> Verification:
@@ -202,11 +166,3 @@ def verify(generation: Generation, judge: Provider) -> Verification:
         if ratio is not None:
             span.set_attribute("rag.citation.supported_ratio", ratio)
     return Verification(overlaps, tuple(supported), ratio, unsupported, model, spent)
-
-
-def judge_from_env() -> OpenAICompatible:
-    """The judge: JUDGE_MODEL at the endpoint and key named in LLM_BASE_URL and LLM_API_KEY."""
-    names = ("LLM_BASE_URL", "LLM_API_KEY", "JUDGE_MODEL")
-    if missing := [name for name in names if not os.environ.get(name)]:
-        raise RuntimeError(f"{', '.join(missing)} not set; see .env.example")
-    return OpenAICompatible(*(os.environ[name] for name in names))

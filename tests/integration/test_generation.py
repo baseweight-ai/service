@@ -18,10 +18,12 @@ from app.generation import (
     GenerationFailed,
     GenerationTruncated,
     OpenAICompatible,
+    ProviderError,
     Usage,
     generate,
+    usage,
 )
-from app.retrieval import bm25, corpus, dense, prompt_chunks, rrf
+from app.retrieval import corpus, hybrid, prompt_chunks
 from corpora.kilt.pipeline import EMBEDDING_MODEL, EMBEDDING_REVISION
 from tests.unit.test_rrf import hit
 from tests.unit.test_select_questions import committed
@@ -103,12 +105,62 @@ def serving(respond):
             pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # Poll every 10 ms, so that shutting the server down does not wait out the default 0.5 s.
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         yield f"http://127.0.0.1:{server.server_port}"
     finally:
         server.shutdown()
         server.server_close()
+
+
+def answering(*answers):
+    """A loopback responder that reads each request and answers the next status and body."""
+    pending = list(answers)
+
+    def respond(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        status, body = pending.pop(0)
+        handler.send_response(status)
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    return respond
+
+
+def hanging_up(handler):
+    """Reads the request and closes the connection without answering it."""
+    handler.rfile.read(int(handler.headers["Content-Length"]))
+
+
+def erring(status):
+    """A loopback responder that answers `status` whole, asking to be retried in 7 seconds."""
+
+    def respond(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        handler.send_response(status)
+        handler.send_header("Retry-After", "7")
+        handler.end_headers()
+        handler.wfile.write(b"rejected")
+
+    return respond
+
+
+def cut_off(status, headers):
+    """A loopback responder that sends `status` and `headers`, then a body that breaks off."""
+
+    def respond(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        handler.send_response(status)
+        for name, value in headers.items():
+            handler.send_header(name, value)
+        handler.end_headers()
+        handler.wfile.write(b"partial")
+
+    return respond
+
+
+REJECTED = (400, b'{"error": {"message": "rejected"}}')
 
 
 def test_the_static_prompt_and_schema_come_first_and_the_retrieved_chunks_last():
@@ -325,10 +377,16 @@ def test_a_reply_cut_short_at_the_token_limit_fails_at_once_with_its_own_error(b
     assert truncated.value.usage.input_tokens == 100 * len(provider.requests)
 
 
-def test_a_provider_error_on_the_retry_carries_the_usage_already_paid_for():
-    provider = Fake(reply("not json"), RuntimeError("answered 503"))
-    with pytest.raises(RuntimeError, match="503") as failed:
+@pytest.mark.parametrize(
+    "raised",
+    [RuntimeError("answered 503"), TimeoutError("timed out"), KeyError("choices")],
+    ids=["runtime", "timeout", "key"],
+)
+def test_whatever_a_provider_raises_on_the_retry_arrives_as_one_error_with_the_usage(raised):
+    provider = Fake(reply("not json"), raised)
+    with pytest.raises(ProviderError) as failed:
         generate(QUESTION, CHUNKS, provider)
+    assert (failed.value.__cause__, failed.value.status) == (raised, None)
     # The first attempt was paid for: 100 prompt and 20 completion tokens.
     assert (failed.value.usage.input_tokens, failed.value.usage.output_tokens) == (100, 20)
 
@@ -351,15 +409,139 @@ def test_the_provider_does_not_follow_a_redirect_that_would_carry_its_key_elsewh
             handler.end_headers()
 
         with serving(redirect) as base_url:
-            with pytest.raises(RuntimeError, match="302"):
+            with pytest.raises(ProviderError, match="302") as failed:
                 OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
-    assert forwarded == []
+    assert (failed.value.status, forwarded) == (302, [])
+
+
+@pytest.mark.parametrize("status", [400, 429])
+def test_a_whole_error_response_carries_its_status_and_stays_as_the_cause(status):
+    with serving(erring(status)) as base_url:
+        with pytest.raises(ProviderError, match=f"answered {status}: rejected$") as failed:
+            OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+    # The error response itself is the cause, so its headers, Retry-After among them, survive.
+    assert (failed.value.status, failed.value.__cause__.headers["Retry-After"]) == (status, "7")
+
+
+def test_an_error_body_is_read_no_further_than_the_message_keeps():
+    def flooding(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        handler.send_response(500)
+        handler.send_header("Content-Length", "10000000")
+        handler.end_headers()
+        # 3,000 of the 10,000,000 bytes announced, then the connection closes, so reading the
+        # whole body would fail where reading the first 2,000 bytes cannot.
+        handler.wfile.write(b"x" * 3000)
+
+    with serving(flooding) as base_url:
+        with pytest.raises(ProviderError) as failed:
+            OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+    assert failed.value.status == 500
+    assert str(failed.value).endswith(f"answered 500: {'x' * 2000}")
+
+
+@pytest.mark.parametrize(
+    "respond",
+    [
+        hanging_up,
+        cut_off(400, {"Content-Length": "100"}),
+        cut_off(400, {"Transfer-Encoding": "chunked"}),
+        cut_off(200, {"Content-Length": "100"}),
+    ],
+    ids=["a dropped connection", "a 400 cut short", "a 400 whose chunks break", "a 200 cut short"],
+)
+def test_a_failure_before_a_whole_response_arrives_carries_no_status(respond):
+    with serving(respond) as base_url:
+        with pytest.raises(ProviderError) as failed:
+            OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+    assert failed.value.status is None
+
+
+def test_a_provider_that_never_answers_times_out_with_no_status(monkeypatch):
+    monkeypatch.setattr("app.generation.TIMEOUT_S", 0.2)
+    released = threading.Event()
+    # The server sends nothing until the client has given up, so no ordering is left to chance.
+    with serving(lambda handler: released.wait(10)) as base_url:
+        try:
+            with pytest.raises(ProviderError) as failed:
+                OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+        finally:
+            released.set()
+    assert (failed.value.status, type(failed.value.__cause__)) == (None, TimeoutError)
+
+
+@pytest.mark.parametrize(
+    ("base_url", "key", "cause"),
+    [
+        ("api.example.invalid/v1", "test-key", ValueError),
+        ("http://127.0.0.1:9", "test-key’", UnicodeEncodeError),
+    ],
+    ids=["a base url with no scheme", "a key outside latin-1"],
+)
+def test_a_request_that_cannot_be_sent_is_the_same_error_with_no_status(base_url, key, cause):
+    with pytest.raises(ProviderError) as failed:
+        OpenAICompatible(base_url, key, "fake")({"messages": []})
+    assert (failed.value.status, type(failed.value.__cause__)) == (None, cause)
+    assert "test-key" not in str(failed.value)
+
+
+def test_a_200_whose_body_is_not_json_is_retried_as_a_malformed_response():
+    answers = (200, b"not json"), (200, json.dumps(reply(WELL_FORMED)).encode())
+    with serving(answering(*answers)) as base_url:
+        generation = generate(QUESTION, CHUNKS, OpenAICompatible(base_url, "test-key", "fake"))
+    assert len(generation.bound.citations) == 2
+    # The body that was not JSON reported no counts, so their sum is unknown rather than 100.
+    assert generation.usage.input_tokens is None
+
+
+def test_a_400_on_the_retry_carries_its_status_and_the_usage_already_paid_for():
+    with serving(answering((200, json.dumps(reply("not json")).encode()), REJECTED)) as base_url:
+        with pytest.raises(ProviderError) as failed:
+            generate(QUESTION, CHUNKS, OpenAICompatible(base_url, "test-key", "fake"))
+    assert failed.value.status == 400
+    # The first attempt was paid for: 100 prompt and 20 completion tokens.
+    assert (failed.value.usage.input_tokens, failed.value.usage.output_tokens) == (100, 20)
+
+
+@pytest.mark.parametrize(
+    ("variables", "model"), [((), "gen"), (("JUDGE_MODEL",), "judge")], ids=["generator", "judge"]
+)
+def test_from_env_asks_the_named_model_at_the_shared_endpoint_with_the_shared_key(
+    monkeypatch, variables, model
+):
+    seen = []
+
+    def record(handler):
+        sent = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+        seen.append((handler.path, handler.headers["Authorization"], sent["model"]))
+        handler.send_response(200)
+        handler.end_headers()
+        handler.wfile.write(json.dumps(reply(WELL_FORMED)).encode())
+
+    with serving(record) as base_url:
+        env = {"LLM_BASE_URL": f"{base_url}/v1", "LLM_API_KEY": "test-key", "LLM_MODEL": "gen"}
+        for name, value in {**env, "JUDGE_MODEL": "judge"}.items():
+            monkeypatch.setenv(name, value)
+        OpenAICompatible.from_env(*variables)({"messages": []})
+    assert seen == [("/v1/chat/completions", "Bearer test-key", model)]
+
+
+def test_from_env_names_each_variable_it_needs_that_is_not_set(monkeypatch):
+    for name in ("LLM_BASE_URL", "LLM_API_KEY", "JUDGE_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_MODEL", "gen")
+    with pytest.raises(RuntimeError, match="^LLM_BASE_URL, LLM_API_KEY, JUDGE_MODEL not set"):
+        OpenAICompatible.from_env("JUDGE_MODEL")
 
 
 @pytest.mark.parametrize(
     "error",
-    [GenerationFailed(["not json"], Usage(100, 0, 20, None)), GenerationTruncated(Usage(100))],
-    ids=["failed", "truncated"],
+    [
+        GenerationFailed(["not json"], Usage(100, 0, 20, None)),
+        GenerationTruncated(Usage(100)),
+        ProviderError("answered 400", 400),
+    ],
+    ids=["failed", "truncated", "provider"],
 )
 def test_generation_errors_survive_pickling_with_their_reasons_and_usage(error):
     copied = pickle.loads(pickle.dumps(error))
@@ -384,6 +566,28 @@ def test_usage_is_summed_over_attempts_and_priced_from_the_providers_token_count
     # 700 * 0.60e-6          = 0.00042
     # total                  = 0.0009075
     assert usage.cost_usd == pytest.approx(0.0009075)
+
+
+@pytest.mark.parametrize(
+    ("model", "cost"),
+    [
+        # 100 of the 400 prompt tokens were cached, leaving 300 uncached, and 6 were output. At the
+        # generator's $0.15, $0.075 and $0.60 per million uncached, cached and output tokens:
+        # 300 * 0.15e-6 + 100 * 0.075e-6 + 6 * 0.60e-6 = 0.000045 + 0.0000075 + 0.0000036
+        ("openai/gpt-oss-120b", 0.0000561),
+        # At the judge's $0.80, $0.40 and $4.00 per million:
+        # 300 * 0.80e-6 + 100 * 0.40e-6 + 6 * 4.00e-6 = 0.00024 + 0.00004 + 0.000024
+        ("qwen/qwen3.8-27b", 0.000304),
+    ],
+    ids=["generator", "judge"],
+)
+def test_usage_prices_the_generator_and_the_judge_from_one_table(model, cost):
+    counts = {
+        "prompt_tokens": 400,
+        "completion_tokens": 6,
+        "prompt_tokens_details": {"cached_tokens": 100},
+    }
+    assert usage(reply(WELL_FORMED, model, counts)).cost_usd == pytest.approx(cost)
 
 
 def test_usage_of_a_model_with_no_listed_price_has_no_cost():
@@ -414,9 +618,7 @@ def test_a_real_query_cites_only_chunks_that_exist():
 
     with db.connect() as conn:
         embedder = Embedder(EMBEDDING_MODEL, EMBEDDING_REVISION)
-        with conn.transaction():
-            conn.execute("LOCK TABLE chunks IN ACCESS SHARE MODE")
-            fused = rrf([dense(conn, question, embedder), bm25(conn, question, corpus(conn))])
+        fused = hybrid(question, conn=conn, embedder=embedder, statistics=corpus)
         chunks = prompt_chunks(fused)
         generation = generate(question, chunks, recording)
         cited = {c.source.chunk_id for c in generation.bound.citations}

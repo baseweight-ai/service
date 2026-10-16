@@ -2,6 +2,7 @@ import gc
 import math
 import threading
 import time
+from functools import partial
 
 import pytest
 from psycopg.rows import dict_row
@@ -16,10 +17,10 @@ from app.retrieval import (
     bm25,
     corpus,
     dense,
+    hybrid,
     prompt_chunks,
     rerank,
     retrieve,
-    rrf,
 )
 from corpora.kilt.parse import parse
 from corpora.kilt.pipeline import EMBEDDING_MODEL, EMBEDDING_REVISION
@@ -291,7 +292,30 @@ def test_a_query_of_stop_words_falls_back_to_the_dense_arm_alone(indexed, monkey
 
 
 @pytest.mark.db
-def test_a_reingest_cannot_land_between_the_two_arms(shared):
+def test_hybrid_and_retrieve_rank_a_query_alike_before_reranking(indexed, monkeypatch):
+    exporter = capture(monkeypatch)
+    fused = hybrid("Larkmoor mills", conn=indexed, embedder=Fake(), statistics=corpus)
+    names = sorted(span.name for span in exporter.get_finished_spans())
+    kept = retrieve(
+        "Larkmoor mills",
+        conn=indexed,
+        embedder=Fake(),
+        scorer=ByLength(),
+        statistics=corpus,
+        rerank=lambda query, candidates, scorer: list(candidates),
+    )
+    # Every chunk is a dense neighbour, so fusion keeps all 16, and an identity rerank keeps
+    # retrieve's ranking as fusion gave it. Hybrid alone records no rerank span.
+    assert len(fused) == 16
+    assert kept == fused
+    assert names == sorted(STAGES - {"rerank"})
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(
+    "caller", [partial(retrieve, scorer=ByLength()), hybrid], ids=["retrieve", "hybrid"]
+)
+def test_a_reingest_cannot_land_between_the_two_arms(shared, caller):
     # The statistics callable runs between the arms. It starts a reingest in another session and
     # returns once that session is blocked or done, so without a lock held across both arms the
     # reingest commits between them and BM25 reads the new rows.
@@ -325,9 +349,7 @@ def test_a_reingest_cannot_land_between_the_two_arms(shared):
                     time.sleep(0.05)
             return corpus(conn)
 
-        ranking = retrieve(
-            "Larkmoor mills", conn=reader, embedder=Fake(), scorer=ByLength(), statistics=statistics
-        )
+        ranking = caller("Larkmoor mills", conn=reader, embedder=Fake(), statistics=statistics)
         thread.join(timeout=30)
     assert not failures
     assert waited, "the reingest did not wait for retrieval to finish"
@@ -368,7 +390,7 @@ def test_a_real_query_returns_a_reranked_ranking_50_deep():
     question = committed()[0]["question"]
     with db.connect() as conn:
         embedder = Embedder(EMBEDDING_MODEL, EMBEDDING_REVISION)
-        fused = rrf([dense(conn, question, embedder), bm25(conn, question, corpus(conn))])
+        fused = hybrid(question, conn=conn, embedder=embedder, statistics=corpus)
     del embedder
     gc.collect()
     ranking = rerank(question, fused, Reranker())

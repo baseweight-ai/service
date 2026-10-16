@@ -5,6 +5,7 @@ a prefix; the untrusted question and chunks come last. A reply that fails to val
 retried once and then fails, so an answer never sheds its citations in order to pass.
 """
 
+import http.client
 import json
 import os
 import urllib.error
@@ -37,8 +38,11 @@ class Price:
     output: float
 
 
-# As Groq's model list gave them on 2026-10-16, the day openai/gpt-oss-120b resolved there.
-PRICES = {"openai/gpt-oss-120b": Price(input=0.15e-6, cached_input=0.075e-6, output=0.60e-6)}
+# As Groq's model list gave them on 2026-10-16, the day the generator and the judge resolved there.
+PRICES = {
+    "openai/gpt-oss-120b": Price(input=0.15e-6, cached_input=0.075e-6, output=0.60e-6),
+    "qwen/qwen3.8-27b": Price(input=0.80e-6, cached_input=0.40e-6, output=4.00e-6),
+}
 
 
 def _undescribed(schema: dict[str, Any], model: type) -> None:
@@ -176,6 +180,17 @@ class GenerationTruncated(Exception):
         return f"reply cut short at max_completion_tokens = {MAX_OUTPUT_TOKENS}"
 
 
+class ProviderError(RuntimeError):
+    """The provider gave no chat completion; `status` is that of a whole error response, if any.
+
+    `usage` is what the attempts before this one cost, None until the stage making them sets it.
+    """
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status, self.usage = status, None
+
+
 Provider = Callable[[dict[str, Any]], Any]
 
 
@@ -223,29 +238,51 @@ def usage(response: Any) -> Usage:
     return Usage(tokens_in, cached, tokens_out, cost)
 
 
+def asked(provider: Provider, body: dict[str, Any], spent: Usage) -> tuple[Any, Usage]:
+    """`provider`'s response to `body`, and `spent` with that response's usage added.
+
+    Whatever the provider raises arrives as a ProviderError carrying `spent`, the cost of the
+    attempts before it, with anything else it raised as its cause.
+    """
+    try:
+        response = provider(body)
+    except ProviderError as error:
+        error.usage = spent
+        raise
+    except Exception as error:
+        failure = ProviderError(f"the provider raised {type(error).__name__}: {error}")
+        failure.usage = spent
+        raise failure from error
+    return response, spent + usage(response)
+
+
+def said(response: Any, truncated: Exception) -> tuple[str | None, str | None]:
+    """The content of `response`'s first choice, and the model the response names.
+
+    A response that is not a chat completion raises ValidationError. A reply that stopped at the
+    output token limit raises `truncated`, because the same request would stop there again.
+    """
+    completion = Completion.model_validate(response)
+    choice = completion.choices[0]
+    if choice.finish_reason == "length":
+        raise truncated
+    return choice.message.content, completion.model
+
+
 def generate(question: str, chunks: Sequence[Hit], provider: Provider) -> Generation:
     """`question` answered from `chunks` by `provider`, retried once on invalid output."""
     sources = labelled(chunks)
     body = request_body(question, sources)
     total, reasons = Usage(), []
     for _ in range(ATTEMPTS):
+        response, total = asked(provider, body, total)
         try:
-            response = provider(body)
-        except Exception as error:
-            # Whatever the provider raised, the attempts before it were paid for.
-            error.usage = total
-            raise
-        total += usage(response)
-        try:
-            completion = Completion.model_validate(response)
+            content, model = said(response, truncated=GenerationTruncated(total))
         except ValidationError as error:
             reasons.append(f"malformed response: {error}")
             continue
-        choice = completion.choices[0]
-        if choice.finish_reason == "length":
-            raise GenerationTruncated(total)
         try:
-            reply = Answer.model_validate_json(choice.message.content)
+            reply = Answer.model_validate_json(content)
         except ValidationError as error:
             reasons.append(f"invalid reply: {error}")
             continue
@@ -253,7 +290,7 @@ def generate(question: str, chunks: Sequence[Hit], provider: Provider) -> Genera
         if bound.unmatched or bound.unknown:
             reasons.append(f"unmatched claims {bound.unmatched}, unknown ids {bound.unknown}")
             continue
-        return Generation(reply.answer, bound, completion.model, total)
+        return Generation(reply.answer, bound, model, total)
     raise GenerationFailed(reasons, total)
 
 
@@ -275,15 +312,35 @@ class OpenAICompatible:
         self._api_key = api_key
 
     @classmethod
-    def from_env(cls) -> "OpenAICompatible":
-        """The endpoint, key and model named in LLM_BASE_URL, LLM_API_KEY and LLM_MODEL."""
-        names = ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL")
+    def from_env(cls, model_variable: str = "LLM_MODEL") -> "OpenAICompatible":
+        """The endpoint, key and model named in LLM_BASE_URL, LLM_API_KEY and `model_variable`."""
+        names = ("LLM_BASE_URL", "LLM_API_KEY", model_variable)
         if missing := [name for name in names if not os.environ.get(name)]:
             raise RuntimeError(f"{', '.join(missing)} not set; see .env.example")
         return cls(*(os.environ[name] for name in names))
 
     def __call__(self, body: Mapping[str, Any]) -> Any:
-        """The chat completion for `body`, asked of this endpoint's model."""
+        """The chat completion for `body` as parsed JSON, or the body's text if it is not JSON.
+
+        Any failure raises ProviderError. Only a whole error response, its status line, headers and
+        the first 2,000 bytes of its body, gives it a status, and that response is its cause.
+        """
+        try:
+            raw = self._answered(body)
+        except ProviderError:
+            raise
+        except Exception as error:
+            # The failure's text, not its repr, which for a header it cannot encode holds the key.
+            failure = f"{self.base_url} failed: {type(error).__name__}: {error}"
+            raise ProviderError(failure) from error
+        try:
+            return json.loads(raw)
+        except ValueError:
+            # No chat completion, which the stage reading it handles as a malformed response.
+            return raw.decode(errors="replace")
+
+    def _answered(self, body: Mapping[str, Any]) -> bytes:
+        """The body of this endpoint's answer to `body`; an error status raises ProviderError."""
         sent = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps({"model": self.model, **body}).encode(),
@@ -296,7 +353,12 @@ class OpenAICompatible:
         )
         try:
             with OPENER.open(sent, timeout=TIMEOUT_S) as response:
-                return json.load(response)
+                return response.read()
         except urllib.error.HTTPError as error:
-            detail = error.read(2000).decode(errors="replace")
-            raise RuntimeError(f"{self.base_url} answered {error.code}: {detail}") from error
+            detail = error.read(2000)
+            # http.client returns a short read without failing, so a body cut off shows only here.
+            wanted = min(2000, int(error.headers.get("Content-Length", len(detail))))
+            if len(detail) < wanted:
+                raise http.client.IncompleteRead(detail, wanted - len(detail)) from error
+            failure = f"{self.base_url} answered {error.code}: {detail.decode(errors='replace')}"
+            raise ProviderError(failure, error.code) from error

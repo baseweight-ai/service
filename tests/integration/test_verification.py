@@ -1,3 +1,4 @@
+import json
 import re
 import time
 import tomllib
@@ -9,20 +10,37 @@ from pydantic import ValidationError
 
 from app import db, retrieval, verification
 from app.citations import bind, labelled
-from app.generation import Completion, Generation, OpenAICompatible, Usage, generate
-from app.retrieval import corpus, prompt_chunks, retrieve
+from app.generation import (
+    Completion,
+    Generation,
+    OpenAICompatible,
+    ProviderError,
+    Usage,
+    generate,
+    usage,
+)
+from app.retrieval import corpus, hybrid, prompt_chunks
 from app.verification import (
     OVERLAP_FLOOR,
     PROMPTS,
     JudgeFailed,
     JudgeTruncated,
-    judge_from_env,
     overlap,
-    priced,
     verify,
 )
 from corpora.kilt.pipeline import EMBEDDING_MODEL, EMBEDDING_REVISION
-from tests.integration.test_generation import CHUNKS, FORD, MILL, Fake, messages, reply
+from tests.integration.test_generation import (
+    CHUNKS,
+    FORD,
+    MALFORMED,
+    MILL,
+    REJECTED,
+    Fake,
+    answering,
+    messages,
+    reply,
+    serving,
+)
 from tests.unit.test_rrf import capture
 from tests.unit.test_select_questions import committed
 
@@ -60,7 +78,7 @@ class Recording:
             said = (completion.model, repr(completion.choices[0].message.content))
         except ValidationError as error:
             said = ("malformed response:", error)
-        print(self.name, priced(response), *said)
+        print(self.name, usage(response), *said)
         return response
 
 
@@ -200,15 +218,46 @@ def test_an_invalid_or_cut_verdict_fails_at_once_with_all_the_usage_spent(
     assert failed.value.usage.input_tokens == input_tokens
 
 
+@pytest.mark.parametrize("malformed", MALFORMED.values(), ids=MALFORMED.keys())
+def test_a_response_generation_retries_as_malformed_fails_the_verdict_at_once(malformed):
+    provider = Fake(malformed, YES)
+    with pytest.raises(JudgeFailed):
+        verify(generated(MILL, (MILL, "c2")), provider)
+    assert len(provider.requests) == 1
+
+
+def test_a_judges_400_carries_its_status_and_the_usage_spent_before_it():
+    with serving(answering((200, json.dumps(YES).encode()), REJECTED)) as base_url:
+        with pytest.raises(ProviderError) as failed:
+            verify(CORRECT, OpenAICompatible(base_url, "test-key", "fake"))
+    assert failed.value.status == 400
+    # FORD's verdict was paid for: 100 prompt and 20 completion tokens.
+    assert (failed.value.usage.input_tokens, failed.value.usage.output_tokens) == (100, 20)
+
+
 def test_the_recording_provider_passes_a_malformed_response_on_to_be_judged():
     with pytest.raises(JudgeFailed):
         verify(generated(MILL, (MILL, "c2")), Recording(Fake({}), "judge"))
 
 
-def test_a_provider_error_propagates_with_the_usage_spent_before_it():
-    with pytest.raises(RuntimeError, match="503") as failed:
-        verify(CORRECT, Fake(YES, RuntimeError("503")))
+@pytest.mark.parametrize(
+    "raised",
+    [RuntimeError("503"), TimeoutError("timed out"), KeyError("choices")],
+    ids=["runtime", "timeout", "key"],
+)
+def test_whatever_a_provider_raises_arrives_as_one_error_with_the_usage_spent_before_it(raised):
+    with pytest.raises(ProviderError) as failed:
+        verify(CORRECT, Fake(YES, raised))
+    assert (failed.value.__cause__, failed.value.status) == (raised, None)
+    # FORD's verdict was paid for: 100 prompt and 20 completion tokens.
     assert (failed.value.usage.input_tokens, failed.value.usage.output_tokens) == (100, 20)
+
+
+def test_a_200_whose_body_is_not_json_fails_the_verdict_at_once_as_malformed():
+    # A second request would find no answer left and fail as a dropped connection instead.
+    with serving(answering((200, b"not json"))) as base_url:
+        with pytest.raises(JudgeFailed):
+            verify(generated(MILL, (MILL, "c2")), OpenAICompatible(base_url, "test-key", "fake"))
 
 
 def test_the_judges_usage_is_priced_at_its_listed_prices():
@@ -283,7 +332,7 @@ def test_known_failure_a_true_paraphrase_below_the_floor_is_marked_unsupported_u
 def test_the_real_judge_passes_a_correct_citation_and_flags_a_miscited_one(
     generation, supported, ratio
 ):
-    result = verify(generation, Recording(judge_from_env(), "judge"))
+    result = verify(generation, Recording(OpenAICompatible.from_env("JUDGE_MODEL"), "judge"))
     print("overlaps:", result.overlaps, "verdicts:", result.supported, "usage:", result.usage)
     # Less stop words, FORD's words larkmoor, grew, around and ford are all in c1 (4/4), and MILL's
     # are all in c2 (3/3). Of larkmoor, grew, around and mill, c1 holds three (3/4); of mill,
@@ -302,20 +351,12 @@ def test_a_second_real_query_reports_a_supported_ratio():
     question = committed()[1]["question"]
     with db.connect() as conn:
         embedder = Embedder(EMBEDDING_MODEL, EMBEDDING_REVISION)
-        # An identity rerank leaves the fused ranking as it was: the served hybrid path.
-        fused = retrieve(
-            question,
-            conn=conn,
-            embedder=embedder,
-            scorer=None,
-            statistics=corpus,
-            rerank=lambda query, candidates, scorer: list(candidates),
-        )
+        fused = hybrid(question, conn=conn, embedder=embedder, statistics=corpus)
     generation = generate(
         question, prompt_chunks(fused), Recording(OpenAICompatible.from_env(), "generator")
     )
     started = time.perf_counter()
-    result = verify(generation, Recording(judge_from_env(), "judge"))
+    result = verify(generation, Recording(OpenAICompatible.from_env("JUDGE_MODEL"), "judge"))
     print("verified in", f"{time.perf_counter() - started:.2f} s", "usage:", result.usage)
     print("question:", question)
     print("answer:", generation.answer)

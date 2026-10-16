@@ -1,8 +1,8 @@
 """Hybrid retrieval: dense and BM25 arms, fused by Reciprocal Rank Fusion, then reranked.
 
-`retrieve` returns the whole reranked ranking, as deep as fusion keeps it, because retrieval is
-measured over all of it; `prompt_chunks` cuts it to the prompt's chunks afterwards. Each stage takes
-its collaborators as arguments and records its own span.
+`hybrid` returns the whole fused ranking and `retrieve` that ranking reranked, as deep as fusion
+keeps it, because retrieval is measured over all of it; `prompt_chunks` cuts either to the prompt's
+chunks afterwards. Each stage takes its collaborators as arguments and records its own span.
 """
 
 from collections import defaultdict
@@ -269,19 +269,17 @@ def prompt_chunks(ranking: Sequence[Hit], n: int = PROMPT_CHUNKS) -> Ranking:
     return list(ranking[:n])
 
 
-def retrieve(
+def hybrid(
     query: str,
     *,
     conn: psycopg.Connection,
     embedder: "Embedder",
-    scorer: Scorer,
     statistics: Callable[[psycopg.Connection], Corpus],
     dense: Callable[[psycopg.Connection, str, "Embedder"], Ranking] = dense,
     bm25: Callable[[psycopg.Connection, str, Corpus], Ranking] = bm25,
     fuse: Callable[[Sequence[Sequence[Hit]]], Ranking] = rrf,
-    rerank: Callable[[str, Sequence[Hit], Scorer], Ranking] = rerank,
 ) -> Ranking:
-    """`query`'s reranked ranking, as deep as fusion keeps it; any stage may be replaced.
+    """`query`'s fused ranking, not reranked, as deep as fusion keeps it; any stage may be replaced.
 
     Both arms and the statistics are read in one transaction that first takes ACCESS SHARE on
     `chunks`, so a reingest's TRUNCATE or a rebuild's DROP INDEX waits rather than lands between.
@@ -299,4 +297,29 @@ def retrieve(
         span.set_attributes(_found(fused))
         if len(versions := {hit.index_version for hit in fused}) == 1 and None not in versions:
             span.set_attribute("rag.index.version", versions.pop())
+    return fused
+
+
+def retrieve(
+    query: str,
+    *,
+    conn: psycopg.Connection,
+    embedder: "Embedder",
+    scorer: Scorer,
+    statistics: Callable[[psycopg.Connection], Corpus],
+    dense: Callable[[psycopg.Connection, str, "Embedder"], Ranking] = dense,
+    bm25: Callable[[psycopg.Connection, str, Corpus], Ranking] = bm25,
+    fuse: Callable[[Sequence[Sequence[Hit]]], Ranking] = rrf,
+    rerank: Callable[[str, Sequence[Hit], Scorer], Ranking] = rerank,
+) -> Ranking:
+    """`query`'s hybrid ranking reranked by `scorer`; any stage may be replaced."""
+    fused = hybrid(
+        query,
+        conn=conn,
+        embedder=embedder,
+        statistics=statistics,
+        dense=dense,
+        bm25=bm25,
+        fuse=fuse,
+    )
     return rerank(query, fused, scorer)
