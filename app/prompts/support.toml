@@ -1,0 +1,8 @@
+# A citation whose claim shares less than this share of its distinct content words with the cited
+# chunk is marked unsupported without asking the judge.
+overlap_floor = 0.2
+
+# The judge's system prompt is the file of this name with .txt appended. A changed prompt is a new
+# file under a new version. The version names that file only, not the rest of the request the judge
+# is sent, which can change under the same version.
+judge_prompt_version = "judge-v1"
