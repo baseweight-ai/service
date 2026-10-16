@@ -3,16 +3,19 @@ name = "service"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi",
     "opentelemetry-api",
     "psycopg[binary]",
     "pydantic",
     "sentence-transformers<6",
     "tokenizers",
     "torch",
+    "uvicorn",
 ]
 
 [dependency-groups]
 dev = [
+    "httpx2",
     "opentelemetry-sdk",
     "pytest",
     "ruff",

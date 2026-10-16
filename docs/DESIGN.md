@@ -94,7 +94,7 @@ Errors — one envelope for every non-2xx:
 {"error":{"code":"rate_limited|budget_exhausted|invalid_request|upstream_error|internal",
           "message":"…","request_id":"…"}}
 ```
-`429` carries `Retry-After` in seconds. `503` with `budget_exhausted` is the daily-cap response and must be distinguishable from a generic outage.
+`429` carries `Retry-After` in seconds when a delay is known, and omits it otherwise; the service never invents a value. `503` with `budget_exhausted` is the daily-cap response and must be distinguishable from a generic outage.
 
 CORS restricted to configured origins; no wildcard. Any required key is server-to-server only; state that in `HANDOFF.md`.
 

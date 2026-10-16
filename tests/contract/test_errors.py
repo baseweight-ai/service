@@ -1,0 +1,327 @@
+"""Every non-2xx response is the one error envelope, and no failure is ever served as an answer."""
+
+import email.message
+import gzip
+import json
+import re
+import urllib.error
+from dataclasses import replace
+
+import anyio
+import pytest
+from psycopg.rows import dict_row, tuple_row
+
+from app.api import Index, create_app
+from app.generation import (
+    GenerationFailed,
+    GenerationTruncated,
+    OpenAICompatible,
+    ProviderError,
+    Usage,
+    generate,
+)
+from app.verification import JudgeFailed, JudgeTruncated
+from tests.contract.fakes import HITS, ORIGIN, QUESTION, SETTINGS, Service, client, posted
+from tests.integration.test_generation import serving
+
+REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+# Text a failure carries that the caller must never be shown.
+SECRET = "detail-the-caller-must-not-see"
+AS_JSON, AS_TEXT = {"Content-Type": "application/json"}, {"Content-Type": "text/plain"}
+AS_GZIP = {**AS_JSON, "Content-Encoding": "gzip"}
+
+
+def logged(caplog):
+    """The records the API's own logger wrote."""
+    return [record for record in caplog.records if record.name == "app.api"]
+
+
+def enveloped(response, status, code):
+    """`response`'s message, once it is checked to be the envelope with `status` and `code`."""
+    assert response.status_code == status
+    body = response.json()
+    assert set(body) == {"error"}
+    assert set(body["error"]) == {"code", "message", "request_id"}
+    assert body["error"]["code"] == code
+    assert REQUEST_ID.fullmatch(body["error"]["request_id"])
+    assert SECRET not in response.text
+    return body["error"]["message"]
+
+
+def provider_error(status, body, headers=()):
+    """A ProviderError for a whole error response, built as OpenAICompatible builds one."""
+    received = email.message.Message()
+    for name, value in headers:
+        received[name] = value
+    url = "https://llm.example/v1"
+    error = ProviderError(f"{url} answered {status}: {body}", status)
+    error.__cause__ = urllib.error.HTTPError(f"{url}/chat/completions", status, "", received, None)
+    return error
+
+
+def failing(stage, error, **headers):
+    """The response to a chat whose `stage` raises `error`."""
+    return posted(Service(fails={stage: error}), **headers)
+
+
+def replying(status, body, headers=()):
+    """A loopback responder answering every request whole, with `status`, `headers` and `body`."""
+
+    def respond(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        sent = json.dumps(body).encode()
+        handler.send_response(status)
+        for name, value in [*headers, ("Content-Length", str(len(sent)))]:
+            handler.send_header(name, value)
+        handler.end_headers()
+        handler.wfile.write(sent)
+
+    return respond
+
+
+@pytest.mark.parametrize(
+    "method, path, sent, status",
+    [
+        ("post", "/v1/chat", {"json": {"query": ""}}, 400),
+        ("post", "/v1/chat", {"content": b"{not json", "headers": AS_JSON}, 400),
+        ("post", "/v1/chat", {"content": b'{"query": "q"}', "headers": AS_TEXT}, 400),
+        ("post", "/v1/chat", {"content": b'{"query": "\xff\xfe"}', "headers": AS_JSON}, 400),
+        (
+            "post",
+            "/v1/chat",
+            {"content": gzip.compress(b'{"query": "q"}'), "headers": AS_GZIP},
+            400,
+        ),
+        # No redirect to the slashless path: a bare 307 carries no envelope.
+        ("post", "/v1/chat/", {"json": QUESTION}, 404),
+        ("get", "/v1/nowhere", {}, 404),
+        ("get", "/docs", {}, 404),
+        ("get", "/v1/chat", {}, 405),
+    ],
+)
+def test_a_request_the_api_cannot_take_is_an_invalid_request(method, path, sent, status, caplog):
+    enveloped(getattr(client(Service()), method)(path, **sent), status, "invalid_request")
+    # A client's mistake is not the service's fault, so nothing is logged for it.
+    assert logged(caplog) == []
+
+
+def test_a_client_that_disconnects_mid_body_is_an_invalid_request(caplog):
+    received = [{"type": "http.request", "body": b'{"query": "Wh', "more_body": True}]
+    sent = []
+
+    async def receive():
+        return received.pop(0) if received else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat",
+        "raw_path": b"/v1/chat",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+    anyio.run(create_app(SETTINGS, Service().stages()), scope, receive, send)
+    [start] = [message for message in sent if message["type"] == "http.response.start"]
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    assert start["status"] == 400
+    assert json.loads(body)["error"]["code"] == "invalid_request"
+    assert logged(caplog) == []
+
+
+def test_an_invalid_request_names_the_field_and_never_echoes_the_value():
+    response = client(Service()).post("/v1/chat", json={"query": SECRET * 100})
+    assert enveloped(response, 400, "invalid_request").startswith("query: ")
+
+
+def test_an_invalid_request_echoes_no_field_the_schema_does_not_name():
+    unknown = {f"{SECRET}-{i}": 1 for i in range(1000)}
+    response = posted(Service(), {"query": "q", **unknown})
+    message = enveloped(response, 400, "invalid_request")
+    assert message == "unknown field: Extra inputs are not permitted"
+
+
+def test_a_failure_is_logged_by_its_type_and_code_without_its_text(caplog):
+    # A provider's reply and the model's own output can quote the query, so neither is logged.
+    failing("generate", GenerationFailed([f"invalid reply: {SECRET}"] * 2, Usage()))
+    failing("verify", provider_error(500, SECRET))
+    records = logged(caplog)
+    assert [record.exc_info for record in records] == [None, None]
+    assert SECRET not in caplog.text
+    assert "upstream_error GenerationFailed" in records[0].getMessage()
+    assert "upstream_error ProviderError" in records[1].getMessage()
+
+
+def raised_from_a_cause():
+    """A RuntimeError raised from a KeyError, each carrying the secret, with both tracebacks."""
+    try:
+        try:
+            raise KeyError(SECRET)
+        except KeyError as cause:
+            raise RuntimeError(SECRET) from cause
+    except RuntimeError as error:
+        return error
+
+
+def test_an_internal_failure_logs_where_it_broke_and_from_what_but_not_what_it_said(caplog):
+    failing("retrieve", raised_from_a_cause())
+    [record] = logged(caplog)
+    message = record.getMessage()
+    assert message.splitlines()[0].endswith("answered 500 internal RuntimeError")
+    # Each frame by file, line and function: the turn, the fake stage and the code that raised.
+    for function in ("turn", "_fail", "raised_from_a_cause"):
+        assert re.search(rf'File "[^"]+\.py", line \d+, in {function}$', message, re.M), function
+    # The cause by its type, so a wrapped failure still shows where it began.
+    assert "from KeyError" in message.splitlines()
+    assert SECRET not in caplog.text
+    assert record.exc_info is None
+
+
+@pytest.mark.parametrize("given, waited", [("7", "7"), ("1.5", "2"), ("0", "0")])
+def test_a_provider_429_with_a_delay_is_rate_limited_with_retry_after_in_seconds(given, waited):
+    error = provider_error(429, SECRET, [("Retry-After", given)])
+    response = failing("generate", error, Origin=ORIGIN)
+    enveloped(response, 429, "rate_limited")
+    assert response.headers["Retry-After"] == waited
+    # The site reads the delay across origins only if the header is exposed to it.
+    assert "retry-after" in response.headers["Access-Control-Expose-Headers"].lower()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        (),
+        [("Retry-After", "Fri, 16 Oct 2026 20:00:00 GMT")],
+        # Digits past what a float holds, which no wait the site could honour would need.
+        [("Retry-After", "9" * 400)],
+    ],
+)
+def test_a_provider_429_without_a_delay_in_seconds_is_still_rate_limited_with_no_retry_after(
+    headers,
+):
+    # The provider is rate limiting either way; a client backing off on 429 must still back off.
+    response = failing("verify", provider_error(429, SECRET, headers))
+    enveloped(response, 429, "rate_limited")
+    assert "Retry-After" not in response.headers
+
+
+# Groq answers every key of an organisation with this 400 once its spend limit is reached.
+SPENT = {"message": SECRET, "type": "invalid_request_error", "code": "blocked_api_access"}
+
+
+@pytest.mark.parametrize(
+    "status, body, headers, answered, code",
+    [
+        (429, {"error": {"message": SECRET}}, [("Retry-After", "3")], 429, "rate_limited"),
+        (400, {"error": SPENT}, (), 503, "budget_exhausted"),
+        (
+            400,
+            {"error": {"message": SECRET, "code": "json_validate_failed"}},
+            (),
+            502,
+            "upstream_error",
+        ),
+    ],
+)
+def test_a_provider_error_through_the_real_client_keeps_its_meaning(
+    status, body, headers, answered, code
+):
+    # The classification reads what OpenAICompatible itself builds, not a copy of its format.
+    with serving(replying(status, body, headers)) as url:
+        provider = OpenAICompatible(url, "key", "fake")
+        response = posted(
+            Service(generate=lambda question, chunks: generate(question, chunks, provider))
+        )
+    enveloped(response, answered, code)
+    assert response.headers.get("Retry-After") == dict(headers).get("Retry-After")
+
+
+@pytest.mark.parametrize(
+    "stage, error",
+    [
+        ("generate", GenerationFailed([f"invalid reply: {SECRET}"] * 2, Usage())),
+        ("generate", GenerationTruncated(Usage())),
+        ("verify", JudgeFailed(f"invalid verdict: {SECRET}", Usage())),
+        ("verify", JudgeTruncated(Usage())),
+        ("generate", ProviderError(f"https://llm.example/v1 failed: TimeoutError: {SECRET}")),
+        ("verify", provider_error(500, SECRET)),
+    ],
+)
+def test_a_generator_judge_or_provider_failure_is_an_upstream_error_never_an_answer(stage, error):
+    service = Service(fails={stage: error})
+    enveloped(posted(service), 502, "upstream_error")
+    assert all(connection.closed for connection in service.connections)
+
+
+@pytest.mark.parametrize(
+    "answer", ["Larkmoor grew up around a ford [c1].", "Larkmoor grew up around a ford ［ｃ１］."]
+)
+def test_an_answer_already_holding_marker_syntax_is_refused_before_it_is_judged(answer):
+    # The fullwidth brackets and letter fold to "[c1]", so a reader could take them for one.
+    service = Service(answer=answer, claims=((answer, "c1"),))
+    enveloped(posted(service), 502, "upstream_error")
+    assert service.judged == []
+
+
+def test_an_unexpected_failure_is_internal_and_says_nothing_of_it():
+    enveloped(failing("retrieve", RuntimeError(SECRET)), 500, "internal")
+
+
+@pytest.mark.parametrize(
+    "connection",
+    [
+        {"autocommit": False, "row_factory": tuple_row},
+        {"autocommit": True, "row_factory": dict_row},
+    ],
+)
+def test_a_connection_not_in_autocommit_with_tuple_rows_is_refused_and_closed(connection):
+    service = Service(connection=connection)
+    api = client(service)
+    enveloped(api.post("/v1/chat", json=QUESTION), 500, "internal")
+    enveloped(api.get("/v1/health"), 500, "internal")
+    assert service.questions == []
+    assert len(service.connections) == 2
+    assert all(c.closed for c in service.connections)
+
+
+@pytest.mark.parametrize(
+    "ranking",
+    [[HITS[0], replace(HITS[1], index_version="v2")], [replace(HITS[0], index_version=None)], []],
+)
+def test_a_chat_over_an_index_not_built_under_one_version_is_internal_and_unpaid(ranking):
+    service = Service(ranking=ranking)
+    enveloped(posted(service), 500, "internal")
+    assert service.prompts == []
+
+
+def test_health_over_an_index_not_built_under_one_version_is_internal():
+    enveloped(client(Service(index=Index(None, 2, 10))).get("/v1/health"), 500, "internal")
+
+
+def test_an_error_carries_cors_headers_for_a_configured_origin_and_none_for_another():
+    response = failing("generate", GenerationTruncated(Usage()), Origin=ORIGIN)
+    enveloped(response, 502, "upstream_error")
+    assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
+    elsewhere = client(Service()).get("/v1/meta", headers={"Origin": "https://elsewhere.example"})
+    assert "Access-Control-Allow-Origin" not in elsewhere.headers
+
+
+@pytest.mark.parametrize("origins", [(), ("*",), (ORIGIN, "*")])
+def test_the_app_refuses_to_start_without_origins_or_with_a_wildcard(origins):
+    with pytest.raises(ValueError, match="origin"):
+        create_app(replace(SETTINGS, origins=origins), Service().stages())
+
+
+def test_a_prompt_chunk_whose_page_has_no_title_is_refused_before_anything_is_paid_for():
+    # Six of the prompt's eight chunks are on page 9, which has no title here.
+    service = Service(pages={"7": "Larkmoor"})
+    enveloped(posted(service), 500, "internal")
+    assert service.prompts == []
