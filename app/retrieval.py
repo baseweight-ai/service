@@ -146,9 +146,8 @@ def corpus(conn: psycopg.Connection) -> Corpus:
 class CorpusCache:
     """`corpus` for a connection, computed again whenever the chunks may have changed.
 
-    The key is the lowest-id chunk's index version and the range of chunk ids. A rebuild under a
-    new configuration changes the version, and every ingest moves the range because chunk ids are
-    never reused, so a reingest that keeps the configuration, and with it the version, is caught.
+    Chunk ids are never reused, so the key's id range moves with every ingest and catches a
+    reingest that leaves the configuration, and with it the index version, unchanged.
     """
 
     def __init__(self) -> None:
@@ -187,10 +186,8 @@ def bm25(
 ) -> Ranking:
     """The `k` chunks with the highest Okapi BM25 scores for any of `query`'s english lexemes.
 
-    A chunk's length is the number of lexeme occurrences in its tsvector. Its terms are added in
-    byte order of their lexemes, so chunks whose terms score alike tie exactly under any plan.
-    Computing `corpus` takes a pass over every chunk, so callers take it from a `CorpusCache`
-    rather than per query.
+    Terms are summed in byte order, so chunks whose terms score alike tie exactly under any plan.
+    `corpus` takes a pass over every chunk, so callers take it from a `CorpusCache`, not per query.
     """
     method = {"rag.retrieval.method": "bm25", "rag.retrieval.k": k}
     with _span("retrieve.bm25", "RETRIEVER", method) as span:
@@ -268,7 +265,7 @@ def rerank(query: str, candidates: Sequence[Hit], scorer: Scorer) -> Ranking:
 
 
 def prompt_chunks(ranking: Sequence[Hit], n: int = PROMPT_CHUNKS) -> Ranking:
-    """The first `n` chunks of a reranked ranking, for the prompt; `ranking` is left whole."""
+    """The first `n` chunks of a ranking, fused or reranked, for the prompt; it is left whole."""
     return list(ranking[:n])
 
 

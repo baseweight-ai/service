@@ -5,6 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
     "opentelemetry-api",
     "psycopg[binary]",
+    "pydantic",
     "sentence-transformers<6",
     "tokenizers",
     "torch",
@@ -43,4 +44,5 @@ markers = [
     "db: needs the migrated local Postgres at DATABASE_URL; make test deselects it",
     "network: fetches from the network; make test deselects it",
     "models: loads the pinned embedder and reranker; needs Postgres and several GB free; make test deselects it",
+    "paid: calls the paid LLM provider and loads the embedder; needs Postgres, LLM_* and several GB free; -m models does not select it",
 ]
