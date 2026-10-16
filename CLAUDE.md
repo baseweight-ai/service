@@ -13,6 +13,9 @@ Never edit, build, or add a dependency to another repository. If a task appears 
 - When a task lists the paths you may create or change, that list is binding. Touching anything else — including reformatting, import reordering, typo fixes and dependency bumps — requires stopping and asking first.
 - If your diff will exceed ~400 changed lines, excluding lockfiles, fixtures and generated output, stop and propose a split.
 - Before creating a file the task does not name, stop and say what you intend to put in it.
+- Before any job expected to run longer than about ten minutes, measure a seeded sample of it, report the rate, the projected total and the peak memory, and wait for my go-ahead.
+- Ask before stopping the compose stack or any service in it.
+- `MEMORY.md` is scratch. A new session loads its index but not the files it links, and the memory lives outside the repo, unversioned, on one machine. Anything that must survive the session goes in `CLAUDE.md`, `docs/DESIGN.md` or an ADR.
 
 ## Invariants
 
@@ -39,7 +42,7 @@ A docstring is one line, in the PEP 257 form — quotes on the same line, ending
 - Never claim a test passed, a build succeeded or an endpoint works without executing it. If you did not run it, write "not run".
 - Report what you actually did, not what the task asked for. If you skipped a step, could not finish one, or are unsure a change works, say so plainly.
 - Missing credential, dataset or network: stop and report. Do not mock a result and present it as real. Do not add a fallback that fabricates data.
-- Resolve every external identifier — package version, image tag, model or dataset id — against its registry before use. If it does not resolve, stop and report with the closest alternative. Never substitute silently.
+- Resolve every external identifier — package version, image tag, model or dataset id — against its registry before use. If it does not resolve, stop before writing anything in its place: report the failure and the closest alternative, and wait. That holds when the task named only the component, not the identifier, and when the alternative is well established. The failure this prevents is substitute-and-flag: writing the alternative in and mentioning it afterwards.
 - Credentials come from the environment. Never print one, and never commit a file holding a real value; commit only an example with the keys and empty values.
 
 ## Blocked
@@ -49,6 +52,7 @@ State the blocker in one sentence, give two options with trade-offs, wait. If a 
 ## Commits
 
 You do not commit. Do not run `git commit`, `git push`, `git rebase`, or `git reset --hard`.
+The exception is an explicit instruction from me, such as "merge this with last commit". Then do exactly that and no more: check the status and the hooks, `git add` the paths the work changed, new files included, `git commit --amend --no-edit` keeping my subject-only message with no trailers, and no push. Never commit on your own initiative.
 Propose a commit message only when I ask for one. Format: `type: subject`, no scope, types `feat fix chore ci docs test refactor build perf style revert data`.
 Subject line only. No body, no lists, no trailers, no `Co-Authored-By`.
 

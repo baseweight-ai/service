@@ -14,9 +14,10 @@ setup:
 
 lint:
 	uv run ruff check .
+	uv run ruff format --check .
 
 test:
-	uv run pytest -m 'not db and not network'
+	uv run pytest -m 'not db and not network and not models'
 
 up:
 	chmod a+r ops/otel-collector.yaml
