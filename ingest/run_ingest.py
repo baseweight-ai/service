@@ -15,6 +15,7 @@ from .chunk import CHUNKER_VERSION, Tokenizer, chunk_page
 
 URL_VARIABLE = "OWNER_DATABASE_URL"
 MIB = 1 << 20
+TEXT_SEARCH_CONFIG = "english"
 
 Parser = Callable[[bytes], Mapping[str, Any]]
 
@@ -23,7 +24,7 @@ INSERT_DOCUMENT = "INSERT INTO documents (source_doc_id, title) VALUES (%s, %s)"
 INSERT_CHUNK = (
     "INSERT INTO chunks (source_doc_id, paragraph_from, paragraph_to, chunk_index, text, tsv,"
     " chunker_version, source_sha256) VALUES (%(source_doc_id)s, %(paragraph_from)s,"
-    " %(paragraph_to)s, %(chunk_index)s, %(text)s, to_tsvector('english', %(text)s),"
+    f" %(paragraph_to)s, %(chunk_index)s, %(text)s, to_tsvector('{TEXT_SEARCH_CONFIG}', %(text)s),"
     " %(chunker_version)s, %(source_sha256)s)"
 )
 

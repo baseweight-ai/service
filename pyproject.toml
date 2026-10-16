@@ -3,6 +3,7 @@ name = "service"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "opentelemetry-api",
     "psycopg[binary]",
     "sentence-transformers<6",
     "tokenizers",
@@ -11,6 +12,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "opentelemetry-sdk",
     "pytest",
     "ruff",
 ]
@@ -40,4 +42,5 @@ pythonpath = ["."]
 markers = [
     "db: needs the migrated local Postgres at DATABASE_URL; make test deselects it",
     "network: fetches from the network; make test deselects it",
+    "models: loads the pinned embedder and reranker; needs Postgres and several GB free; make test deselects it",
 ]
