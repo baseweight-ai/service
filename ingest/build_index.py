@@ -92,10 +92,8 @@ def index_version(embedding_version: str, hnsw: Mapping[str, int] = HNSW) -> str
 def build_index(conn: psycopg.Connection, embedder: "Embedder") -> Built:
     """Embed the chunks whose vectors are stale, then restamp and rebuild if the graph is.
 
-    Each embedded batch commits with its embedding version and no index version, so a stopped
-    build resumes without embedding a chunk twice and still rebuilds afterwards. The restamp and
-    the rebuild commit together, so a row's index version means the graph was built under it;
-    when every row already carries the current one, the indexes are left as they are.
+    Batches commit without an index version, so a stopped build resumes without re-embedding and
+    still rebuilds; restamp and rebuild commit together, so an index version names a built graph.
     """
     model, revision = embedder.model, embedder.revision
     vectors = embedding_version(CHUNKER_VERSION, model, revision, embedder.precision)

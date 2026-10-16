@@ -6,7 +6,7 @@ Read this file, docs/DESIGN.md, and any files in docs/adr/ before your first edi
 
 Never edit, build, or add a dependency to another repository. If a task appears to require it, stop and say so.
 
-## Scope
+## Task scope
 
 - Do only what the task asks. Do not fix, refactor or improve anything you notice along the way, and do not start work the task does not name.
 - Before your first edit, write a plan of ten lines or fewer: the files you will touch, the tests you will write, and the order. If the plan needs files the task does not list, stop and say so.
@@ -35,6 +35,8 @@ Do not change, inside any task: the evaluation gating policy, the API contract, 
 Docstrings and comments state what the code does and why, in their own words. They never cite a document, a section number or an ADR: the documents may be removed, and the code must still explain itself.
 
 A docstring is one line, in the PEP 257 form — quotes on the same line, ending in a period, no blank line inside. It becomes multi-line only when it carries something a reader cannot get from the signature and the code: a decision, a constraint, a failure mode, a unit. Then it is a summary line, a blank line, the body, and the closing quotes on their own line. Length is not a measure of care; a docstring that restates the signature is noise.
+
+A docstring or comment is never more than six lines. Past that, what is being explained is a decision and belongs in an ADR, or the code is not explaining itself and that is the bug.
 
 ## Honesty
 
