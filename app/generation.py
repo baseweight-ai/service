@@ -5,6 +5,7 @@ a prefix; the untrusted question and chunks come last. A reply that fails to val
 retried once and then fails, so an answer never sheds its citations in order to pass.
 """
 
+import hashlib
 import http.client
 import json
 import os
@@ -15,8 +16,10 @@ from dataclasses import astuple, dataclass
 from pathlib import Path
 from typing import Any
 
+from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from app import telemetry
 from app.citations import WORD, Bound, bind, labelled
 from app.retrieval import Hit
 
@@ -27,6 +30,7 @@ TIMEOUT_S = 60.0
 # The opening angle bracket, and the fullwidth and small forms that Unicode compatibility folds
 # to it. No tag can form without one, so the closing bracket is left as written.
 ESCAPES = str.maketrans(dict.fromkeys("<\uff1c\ufe64", "&lt;"))
+TRACER = trace.get_tracer(__name__)
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,7 @@ RESPONSE_FORMAT = {
     "type": "json_schema",
     "json_schema": {"name": "answer", "strict": True, "schema": SCHEMA},
 }
+PROMPT_ID = ("generate", hashlib.sha256(SYSTEM.encode()).hexdigest())
 
 
 class Message(BaseModel):
@@ -256,6 +261,15 @@ def asked(provider: Provider, body: dict[str, Any], spent: Usage) -> tuple[Any, 
     return response, spent + usage(response)
 
 
+def replied(response: Any) -> tuple[str | None, tuple[str, ...]]:
+    """The model `response` names and why each of its choices stopped, as far as it says."""
+    try:
+        completion = Completion.model_validate(response)
+    except ValidationError:
+        return None, ()
+    return completion.model, tuple(c.finish_reason for c in completion.choices if c.finish_reason)
+
+
 def said(response: Any, truncated: Exception) -> tuple[str | None, str | None]:
     """The content of `response`'s first choice, and the model the response names.
 
@@ -273,25 +287,36 @@ def generate(question: str, chunks: Sequence[Hit], provider: Provider) -> Genera
     """`question` answered from `chunks` by `provider`, retried once on invalid output."""
     sources = labelled(chunks)
     body = request_body(question, sources)
-    total, reasons = Usage(), []
-    for _ in range(ATTEMPTS):
-        response, total = asked(provider, body, total)
+    total, reasons, response = Usage(), [], None
+    called = telemetry.requested(provider, body, PROMPT_ID)
+    with telemetry.span(TRACER, "generate", "LLM", called, trace.SpanKind.CLIENT) as span:
         try:
-            content, model = said(response, truncated=GenerationTruncated(total))
-        except ValidationError as error:
-            reasons.append(f"malformed response: {error}")
-            continue
-        try:
-            reply = Answer.model_validate_json(content)
-        except ValidationError as error:
-            reasons.append(f"invalid reply: {error}")
-            continue
-        bound = bind(reply.answer, [(c.text, c.source_id) for c in reply.claims], sources)
-        if bound.unmatched or bound.unknown:
-            reasons.append(f"unmatched claims {bound.unmatched}, unknown ids {bound.unknown}")
-            continue
-        return Generation(reply.answer, bound, model, total)
-    raise GenerationFailed(reasons, total)
+            for _ in range(ATTEMPTS):
+                response, total = asked(provider, body, total)
+                try:
+                    content, model = said(response, truncated=GenerationTruncated(total))
+                except ValidationError as error:
+                    reasons.append(f"malformed response: {error}")
+                    continue
+                try:
+                    reply = Answer.model_validate_json(content)
+                except ValidationError as error:
+                    reasons.append(f"invalid reply: {error}")
+                    continue
+                claims = [(c.text, c.source_id) for c in reply.claims]
+                bound = bind(reply.answer, claims, sources)
+                if bound.unmatched or bound.unknown:
+                    reasons.append(
+                        f"unmatched claims {bound.unmatched}, unknown ids {bound.unknown}"
+                    )
+                    continue
+                cited = [str(c.source.chunk_id) for c in bound.citations]
+                span.set_attribute("rag.citations", cited)
+                return Generation(reply.answer, bound, model, total)
+            raise GenerationFailed(reasons, total)
+        finally:
+            if response is not None:
+                span.set_attributes(telemetry.responded(*replied(response), total))
 
 
 class Unredirected(urllib.request.HTTPRedirectHandler):

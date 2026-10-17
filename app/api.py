@@ -12,7 +12,6 @@ import re
 import subprocess
 import threading
 import time
-import traceback
 import unicodedata
 import urllib.error
 import uuid
@@ -33,7 +32,7 @@ from opentelemetry import trace
 from psycopg.rows import tuple_row
 from starlette.exceptions import HTTPException
 
-from app import db, schemas
+from app import db, schemas, telemetry
 from app.citations import Citation
 from app.db import Index
 from app.generation import (
@@ -54,6 +53,7 @@ if TYPE_CHECKING:
     import numpy as np
 
 PIPELINE = "hybrid"
+ROUTE = "/v1/chat"
 MAX_STEPS = 1
 LICENSES = {
     "openai/gpt-oss-120b": "Apache-2.0",
@@ -325,32 +325,23 @@ def enveloped(
     return JSONResponse(schemas.Envelope(error=error).model_dump(), status, headers)
 
 
-def located(error: BaseException) -> str:
-    """Where `error` and each exception it was raised from broke: types and frames, no text."""
-    lines, seen = [], set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        if lines:
-            lines.append(f"from {type(error).__qualname__}")
-        for frame, line in traceback.walk_tb(error.__traceback__):
-            code = frame.f_code
-            lines.append(f'  File "{code.co_filename}", line {line}, in {code.co_name}')
-        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    return "\n".join(lines)
-
-
 def failed(error: Exception) -> JSONResponse:
     """The envelope for `error`; a failure not the client's is logged by type, code and frames.
 
     The frames name each file, line and function, but no message or argument is logged, since a
-    provider's reply or the model's output can quote the query, and content is captured by choice.
+    provider's reply or the model's output can quote the query; the turn's span records the same.
     """
     status, code, message, headers = answered(error)
     request_id = uuid.uuid4().hex
     if code != "invalid_request":
         failure = type(error).__qualname__
         LOG.error(
-            "request %s answered %s %s %s\n%s", request_id, status, code, failure, located(error)
+            "request %s answered %s %s %s\n%s",
+            request_id,
+            status,
+            code,
+            failure,
+            telemetry.located(error),
         )
     return enveloped(status, code, message, headers, request_id)
 
@@ -427,11 +418,25 @@ def cited(
     )
 
 
+def workflow(request: schemas.ChatRequest, captured: bool) -> dict[str, str]:
+    """The turn's attributes as it opens: pipeline, route, any session, and any captured query."""
+    attributes = {
+        "gen_ai.operation.name": "invoke_workflow",
+        "gen_ai.workflow.name": PIPELINE,
+        "app.route": ROUTE,
+    }
+    if request.session_id is not None:
+        attributes |= dict.fromkeys(("session.id", "gen_ai.conversation.id"), request.session_id)
+    if captured:
+        attributes["input.value"] = request.query
+    return attributes
+
+
 def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> schemas.ChatResponse:
     """One cited answer: retrieve, cut to the prompt, generate, refuse forged markers, verify."""
     started = stages.clock()
-    kind = {"openinference.span.kind": "CHAIN"}
-    with TRACER.start_as_current_span("chat.turn", attributes=kind) as span:
+    captured = telemetry.capturing()
+    with telemetry.span(TRACER, "chat.turn", "CHAIN", workflow(request, captured)) as span:
         with opened(stages.connect) as conn:
             fused = stages.retrieve(conn, request.query, stages.embedder)
             index_version = served({hit.index_version for hit in fused})
@@ -443,16 +448,17 @@ def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> sc
         if MARKER.search(unicodedata.normalize("NFKC", generation.answer)):
             raise MarkedAnswer("the answer holds citation marker syntax")
         verification = stages.verify(generation, stages.judge)
-
+        ordered = sorted(
+            zip(generation.bound.citations, verification.supported, strict=True),
+            key=lambda judged: (judged[0].end, judged[0].start),
+        )
+        answer = marked(generation.answer, [citation.end for citation, _ in ordered])
+        if captured:
+            span.set_attribute("output.value", answer)
         trace_id = format(span.get_span_context().trace_id, "032x") if span.is_recording() else None
-
-    ordered = sorted(
-        zip(generation.bound.citations, verification.supported, strict=True),
-        key=lambda judged: (judged[0].end, judged[0].start),
-    )
     spent = generation.usage + verification.usage
     return schemas.ChatResponse(
-        answer=marked(generation.answer, [citation.end for citation, _ in ordered]),
+        answer=answer,
         citations=[
             cited(f"c{n}", citation, supported, titles, settings)
             for n, (citation, supported) in enumerate(ordered, 1)
@@ -523,9 +529,18 @@ def create_app(settings: Settings, stages: Stages) -> FastAPI:
     async def meta() -> schemas.Meta:
         return about
 
-    @app.post("/v1/chat", responses=documented(400, 429, 500, 502, 503))
+    @app.post(ROUTE, responses=documented(400, 429, 500, 502, 503))
     def chat(request: schemas.ChatRequest) -> schemas.ChatResponse:
         return turn(request, settings, stages)
 
     app.openapi = partial(contract, app)
     return app
+
+
+def launched(
+    corpus: str, attribution: str, page_url: Callable[[str, str], str], load: Callable[[], Embeds]
+) -> FastAPI:
+    """The API a running process serves: its commit read, its spans exported, its stages live."""
+    git_sha = revision()
+    telemetry.install(git_sha)
+    return create_app(configured(corpus, attribution, page_url, git_sha), live(load))

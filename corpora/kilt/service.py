@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from fastapi import FastAPI
 
-from app.api import configured, create_app, live, revision
+from app.api import launched
 
 from .pipeline import EMBEDDING_MODEL, EMBEDDING_REVISION
 
@@ -33,5 +33,6 @@ def create() -> FastAPI:
     """The API over the real stages and the embedder that sized the chunks, about 3 GB loaded."""
     from ingest.embed import Embedder
 
-    settings = configured(CORPUS, ATTRIBUTION, page_url, revision())
-    return create_app(settings, live(partial(Embedder, EMBEDDING_MODEL, EMBEDDING_REVISION)))
+    return launched(
+        CORPUS, ATTRIBUTION, page_url, partial(Embedder, EMBEDDING_MODEL, EMBEDDING_REVISION)
+    )

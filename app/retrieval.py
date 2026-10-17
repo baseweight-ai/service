@@ -6,8 +6,7 @@ chunks afterwards. Each stage takes its collaborators as arguments and records i
 """
 
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Protocol
@@ -16,6 +15,7 @@ import psycopg
 from opentelemetry import trace
 from psycopg.rows import tuple_row
 
+from app import telemetry
 from ingest.build_index import HNSW_EF_SEARCH, PROMPT_CHUNKS, RERANK_CANDIDATES, RRF_K
 from ingest.run_ingest import TEXT_SEARCH_CONFIG
 
@@ -109,17 +109,14 @@ class Scorer(Protocol):
 Ranking = list[Hit]
 
 
-@contextmanager
-def _span(name: str, kind: str, attributes: Mapping[str, Any]) -> Iterator[trace.Span]:
-    """A span of OpenInference kind `kind`; an exception escaping it also sets `error.type`."""
-    with TRACER.start_as_current_span(
-        name, attributes={"openinference.span.kind": kind, **attributes}
-    ) as span:
-        try:
-            yield span
-        except Exception as error:
-            span.set_attribute("error.type", type(error).__qualname__)
-            raise
+def _searched(method: str, k: int) -> dict[str, Any]:
+    """A search's attributes under both conventions: how it ranks, and how deep."""
+    return {
+        "rag.retrieval.method": method,
+        "rag.retrieval.k": k,
+        "gen_ai.operation.name": "retrieval",
+        "gen_ai.retrieval.top_k": k,
+    }
 
 
 def _found(hits: Sequence[Hit]) -> dict[str, list]:
@@ -171,9 +168,10 @@ def dense(
     """
     if k > HNSW_EF_SEARCH:
         raise ValueError(f"k = {k} is deeper than hnsw.ef_search = {HNSW_EF_SEARCH} can return")
-    method = {"rag.retrieval.method": "dense", "rag.retrieval.k": k}
-    with _span("retrieve.dense", "RETRIEVER", method) as span:
-        embedding = embedder.query(query).tolist()
+    embedding = embedder.query(query).tolist()
+    with telemetry.span(
+        TRACER, "retrieve.dense", "RETRIEVER", _searched("dense", k), trace.SpanKind.CLIENT
+    ) as span:
         with conn.transaction():
             conn.execute("SELECT set_config('hnsw.ef_search', %s, true)", (str(HNSW_EF_SEARCH),))
             hits = [Hit(*row) for row in _rows(conn, DENSE, {"embedding": embedding, "k": k})]
@@ -189,8 +187,9 @@ def bm25(
     Terms are summed in byte order, so chunks whose terms score alike tie exactly under any plan.
     `corpus` takes a pass over every chunk, so callers take it from a `CorpusCache`, not per query.
     """
-    method = {"rag.retrieval.method": "bm25", "rag.retrieval.k": k}
-    with _span("retrieve.bm25", "RETRIEVER", method) as span:
+    with telemetry.span(
+        TRACER, "retrieve.bm25", "RETRIEVER", _searched("bm25", k), trace.SpanKind.CLIENT
+    ) as span:
         params = {
             "query": query,
             "chunks": float(corpus.chunks),
@@ -213,7 +212,7 @@ def rrf(
     equal. A tie goes to the smaller chunk id, whatever order the rankings come in.
     """
     method = {"rag.retrieval.method": "rrf", "rag.retrieval.k": depth, "rag.retrieval.rrf_k": k}
-    with _span("retrieve.fuse", "CHAIN", method) as span:
+    with telemetry.span(TRACER, "retrieve.fuse", "CHAIN", method) as span:
         sums: defaultdict[int, Fraction] = defaultdict(Fraction)
         hits: dict[int, Hit] = {}
         for ranking in rankings:
@@ -254,13 +253,23 @@ class Reranker:
 def rerank(query: str, candidates: Sequence[Hit], scorer: Scorer) -> Ranking:
     """`candidates` scored by `scorer` and sorted best first, equal scores in their given order."""
     ids = [str(hit.chunk_id) for hit in candidates]
-    given = {"rag.rerank.model": scorer.model, "rag.rerank.input_ids": ids}
-    with _span("rerank", "RERANKER", given) as span:
+    given = {
+        "reranker.model_name": scorer.model,
+        "rag.rerank.model": scorer.model,
+        "rag.rerank.input_ids": ids,
+    }
+    with telemetry.span(TRACER, "rerank", "RERANKER", given) as span:
         texts = [hit.text for hit in candidates]
         scores = [float(score) for score in scorer(query, texts)] if texts else []
         scored = [replace(hit, score=s) for hit, s in zip(candidates, scores, strict=True)]
         ranked = sorted(scored, key=lambda hit: -hit.score)
-        span.set_attributes({"rag.rerank.scores": scores, "rag.rerank.top_n": len(ranked)})
+        span.set_attributes(
+            {
+                "rag.rerank.scores": scores,
+                "rag.rerank.top_n": len(ranked),
+                "reranker.top_k": len(ranked),
+            }
+        )
     return ranked
 
 
@@ -285,12 +294,12 @@ def hybrid(
     `chunks`, so a reingest's TRUNCATE or a rebuild's DROP INDEX waits rather than lands between.
     """
     setup = {
-        "rag.retrieval.method": "hybrid",
-        "rag.retrieval.k": RERANK_CANDIDATES,
+        **_searched("hybrid", RERANK_CANDIDATES),
         "embedding.model": embedder.model,
+        "embedding.model_name": embedder.model,
         "embedding.revision": embedder.revision,
     }
-    with _span("retrieve", "RETRIEVER", setup) as span:
+    with telemetry.span(TRACER, "retrieve", "RETRIEVER", setup) as span:
         with conn.transaction():
             conn.execute("LOCK TABLE chunks IN ACCESS SHARE MODE")
             fused = fuse([dense(conn, query, embedder), bm25(conn, query, statistics(conn))])

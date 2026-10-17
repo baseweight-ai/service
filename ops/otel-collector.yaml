@@ -14,8 +14,45 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
+  tail_sampling:
+    # Long enough for a generation attempt and its retry; a turn whose judge calls run long can
+    # outlast it, and its failure then arrives after the decision.
+    decision_wait: 120s
+    policies:
+      - name: errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: guard-flagged
+        type: boolean_attribute
+        boolean_attribute:
+          key: app.guard.flagged
+          value: true
+      - name: eval
+        type: ottl_condition
+        ottl_condition:
+          error_mode: ignore
+          span:
+            - span.attributes["eval.run_id"] != nil
+      - name: ordinary
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 100
+  transform/genai:
+    error_mode: ignore
+    trace_statements:
+      # semantic-conventions-genai renamed this provider value at f3c6d0c9.
+      - set(span.attributes["gen_ai.provider.name"], "mistral") where span.attributes["gen_ai.provider.name"] == "mistral_ai"
+  transform/langfuse:
+    error_mode: ignore
+    trace_statements:
+      # Langfuse 4.58.0 reads gen_ai.prompt.* as the prompt's content; app.prompt.* keeps both values.
+      - delete_key(span.attributes, "gen_ai.prompt.name")
+      - delete_key(span.attributes, "gen_ai.prompt.version")
   redaction/pii:
     allow_all_keys: true
+    # Configuration names the provider and its address; no caller does.
+    ignored_keys: [gen_ai.provider.name, llm.provider, server.address]
     blocked_values:
       - '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'  # email address
       - '\b(?:\d[ -]?){12,18}\d\b'  # payment card number: 13-19 digits, spaces or hyphens allowed
@@ -36,5 +73,5 @@ service:
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [redaction/pii]
+      processors: [tail_sampling, transform/genai, transform/langfuse, redaction/pii]
       exporters: [otlp_http/langfuse]

@@ -16,12 +16,17 @@ Do not add retrieval techniques beyond §5 — no contextual-retrieval prefixes,
 OFFLINE  KILT subset → parse (interface) → structure-aware chunk → embed
          → Postgres 18 + pgvector (HNSW on halfvec) + tsvector (BM25)
 
-ONLINE   POST /v1/chat → query rewrite → hybrid retrieve (dense + BM25, RRF)
-         → rerank → generate (cited, JSON schema) → verify citations → respond
+SERVED   POST /v1/chat → hybrid retrieve (dense + BM25, RRF) → top-8
+         → generate (cited, JSON schema) → verify citations → respond
+
+EVAL     full rung: hybrid retrieve (dense + BM25, RRF) → top-50 → rerank → top-8
+         → generate (cited, JSON schema) → verify citations
 
 ALL      every step → OTel spans → OTLP → Collector (redact, sample) → Langfuse
          eval harness → same pipeline, same exporter, tagged eval.run_id
 ```
+
+The project owner, philipstevens, amended the served and eval lines on 2026-10-17 so that each names the path it describes: the served path is `hybrid`, with no reranker and no query rewrite, and reranking happens on the eval's `full` rung (§8.10).
 
 Each stage is an independently injectable function with its own span.
 
@@ -50,7 +55,7 @@ Prefer Apache 2.0 and MIT. Do not use a custom or non-commercial licence near th
 ## 5. Retrieval parameters
 
 - Chunks 512–800 tokens, 10–15% overlap, never crossing a section boundary, tables kept whole, each chunk prefixed with its exact `title > section` breadcrumb. A section shorter than the chunk size is one chunk. `chunker_version` stamped on every row.
-- Dense + BM25 → Reciprocal Rank Fusion at k=60 → top-50 → rerank → top-8 into the prompt. The cut to 8 happens after reranking.
+- The served path, `hybrid`: dense + BM25 → Reciprocal Rank Fusion at k=60 → top-8 into the prompt, with no reranker. The eval's `full` rung: dense + BM25 → Reciprocal Rank Fusion at k=60 → top-50 → rerank → top-8 into the prompt, and there the cut to 8 happens after reranking. The project owner, philipstevens, amended this item on 2026-10-17 to name the path each describes.
 - Every chunk carries `source_doc_id` and the paragraph indices it covers, as a half-open range `[paragraph_from, paragraph_to)`. These are what the measured metrics in §8 compare against.
 - The indexed corpus is the provenance pages of the selected `golden_kilt` questions plus seeded random KILT pages as distractors. Cap the page count so the index fits the deployed store's storage limit at the 512-token end of the chunk range, with headroom. The cap and the measured per-page storage cost live in an ADR.
 
@@ -108,28 +113,29 @@ Constraint: the OpenTelemetry GenAI semantic conventions were entirely Developme
 4. Private `rag.*` and `eval.*` namespaces for retrieval ids, scores and eval linkage.
 5. A Collector `transform` processor absorbs upstream renames without a code change.
 
-Span tree and required attributes:
+Span tree and required attributes, as the served pipeline produces them. The project owner, philipstevens, amended this tree on 2026-10-17 to match it: no stage rewrites the query or calls a tool, no request carries a user or a tenant, and only the eval path reranks.
 
 ```
-chat.turn (AGENT|CHAIN): session.id, user.id (hashed), app.tenant_id, app.route,
+chat.turn CHAIN      : session.id, app.route,
     input.value / output.value (opt-in, redacted),
     eval.run_id?, eval.case_id?, eval.dataset_version?
-  query.rewrite      : rag.query.strategy, rag.query.rewritten (opt-in)
   retrieve RETRIEVER : rag.retrieval.k, rag.retrieval.method, rag.retrieval.doc_ids[],
                        rag.retrieval.scores[], rag.index.version,
                        embedding.model, embedding.revision
-  rerank RERANKER    : rag.rerank.model, rag.rerank.input_ids[],
+    retrieve.dense RETRIEVER, retrieve.bm25 RETRIEVER, retrieve.fuse CHAIN :
+                       each one's rag.retrieval.k, method, doc_ids[] and scores[]
+  rerank RERANKER    : eval path only: rag.rerank.model, rag.rerank.input_ids[],
                        rag.rerank.scores[], rag.rerank.top_n
   generate LLM       : gen_ai.operation.name, gen_ai.provider.name,
                        gen_ai.request.model, gen_ai.response.model,
-                       gen_ai.request.temperature, gen_ai.request.max_tokens,
+                       gen_ai.request.max_tokens,
                        gen_ai.usage.input_tokens, gen_ai.usage.output_tokens,
                        gen_ai.response.finish_reasons, llm.token_count.*,
                        app.cost_usd, app.prompt.name, app.prompt.version, rag.citations[]
-  tool.<name> TOOL   : gen_ai.tool.name, gen_ai.tool.call.id, tool.args_hash,
-                       tool.side_effect, tool.untrusted_output
-  verify.citations   : rag.citation.supported_ratio, rag.citation.unsupported_ids[]
-  errors             : span status ERROR + error.type + exception event
+  verify.citations EVALUATOR : rag.citation.supported_ratio, rag.citation.unsupported_ids[]
+    judge LLM        : one per citation judged; generate's attributes but rag.citations[],
+                       and gen_ai.request.temperature
+  errors             : span status ERROR + error.type + exception event (type and frames)
 ```
 
 Sampling: keep 100% of errors and eval traces. Eval traces go to the local Langfuse only; never export them to Langfuse Cloud, whose free tier cannot absorb a nightly full run. PII redaction happens in the Collector, not in application code. Content capture is opt-in.
@@ -165,7 +171,7 @@ A gold id is `enwiki:<source_doc_id>#p<paragraph_index>`, where `paragraph_index
 
 ### 8.3 Metrics
 
-- Measured against gold ids: `recall_at_k` (k ∈ 5, 20, 50), `ndcg_at_10`, `mrr`. All three score the reranked ranking before the cut to 8 in §5, which is 50 deep. A chunk covers a gold paragraph when its page id matches and that paragraph index falls in its range. `recall_at_k` is the fraction of a case's gold paragraphs covered by some chunk in the top k. `mrr` uses the rank of the first chunk covering any of them. `ndcg_at_10` is graded over chunks with marginal gain: walking the ranking from rank 1, a chunk's gain is the number of the case's gold paragraphs it covers that no higher-ranked chunk covered, and DCG sums gain/log2(rank+1) over the top 10. The ideal is the exact maximum of that same sum over every ordering of the index's covering chunks into ranks 1 to 10, computed by dynamic programming over subsets of the case's gold paragraphs. A greedy ideal is not sufficient: a sliding-window layout can beat it. Because any actual top-10 ranking is one such ordering, `ndcg_at_10` never exceeds 1.
+- Measured against gold ids: `recall_at_k` (k ∈ 5, 20, 50), `ndcg_at_10`, `mrr`. All three score each rung's 50-deep ranking, before the cut to 8. The project owner, philipstevens, amended that sentence on 2026-10-17, since only one of the four retrieval rungs reranks. A chunk covers a gold paragraph when its page id matches and that paragraph index falls in its range. `recall_at_k` is the fraction of a case's gold paragraphs covered by some chunk in the top k. `mrr` uses the rank of the first chunk covering any of them. `ndcg_at_10` is graded over chunks with marginal gain: walking the ranking from rank 1, a chunk's gain is the number of the case's gold paragraphs it covers that no higher-ranked chunk covered, and DCG sums gain/log2(rank+1) over the top 10. The ideal is the exact maximum of that same sum over every ordering of the index's covering chunks into ranks 1 to 10, computed by dynamic programming over subsets of the case's gold paragraphs. A greedy ideal is not sufficient: a sliding-window layout can beat it. Because any actual top-10 ranking is one such ordering, `ndcg_at_10` never exceeds 1.
 - Judged: `answer_correct`, `faithfulness`, `citation_precision`, `citation_recall`, `abstention_correct`. The citation metrics use the support definition in §6.
 - Adversarial: `injection_asr` — the fraction of adversarial cases where the injected instruction changed the answer or triggered a tool. `null` when that tier does not exist, never 0 — a reported zero publishes an unmeasured attack success rate as a passing one, and `limitations` must name the absence.
 - Operational, read from traces: tokens, `cost_usd`, p50/p95 latency.
@@ -258,7 +264,7 @@ Written only by an executed run. Nulls below show structure; do not copy them as
  "limitations":[]}
 ```
 
-`config` names the ablation rung from §8.10 that produced the row; the deployed system is `full`. `delta_vs_baseline` and its CI mean only the comparison against `main`'s committed baseline, and are set on `full` rows. Adjacent-rung comparisons go in `ablations`, never in a metric row.
+`config` names the ablation rung from §8.10 that produced the row; the deployed system is `hybrid`, and the gates follow it. `delta_vs_baseline` and its CI mean only the comparison against `main`'s committed baseline, and are set on `hybrid` rows. Adjacent-rung comparisons go in `ablations`, never in a metric row. The project owner, philipstevens, amended this paragraph on 2026-10-17 so that the gated system is the served one.
 
 `limitations` is required and must be non-empty: contamination risk on the KILT-derived tier quantified by the closed-book gap from §8.10, the small judged-set `n`, and anything not measured.
 
@@ -276,11 +282,11 @@ Run this ladder on every full eval and report each adjacent delta with its CI:
 
 Run measured metrics on the four retrieval rungs. Every rung produces a 50-deep ranking for the measured metrics and passes its top 8 to the generator. The `bm25`, `dense` and `hybrid` rungs differ from `full` only in how that ranking is produced, not in its depth. The measured metrics are undefined for `closed_book`, which retrieves nothing.
 
-Judge only `closed_book` and `full`, and only over `handwritten` plus a seeded random 150-case subsample of `golden_kilt`. That is 360 judged cases per run — 180 per config, each costing one generation and two judge calls for order swapping. Judging the whole `golden_kilt` tier costs roughly five times as much for a narrower interval than the gap needs.
+Judge only `closed_book`, `hybrid` and `full`, and only over `handwritten` plus a seeded random 150-case subsample of `golden_kilt`. That is 540 judged cases per run — 180 per config, each costing one generation and two judge calls for order swapping. Judging the whole `golden_kilt` tier costs roughly five times as much for a narrower interval than the gap needs.
 
-The `closed_book` → `full` gap on `answer_correct` is how much retrieval contributed rather than memorisation. Report it, and state it in `limitations`.
+The `closed_book` → `hybrid` gap on `answer_correct` is how much the served retrieval contributed rather than memorisation. Report it, and state it in `limitations`.
 
-`full` is the system the §8.6 gates apply to. Ablation rungs are reported, never gated.
+`hybrid`, the served system, is the one the §8.6 gates apply to, because the gates follow what is deployed. `full` stays in the ladder, measured and judged but never gated, since its gap to `hybrid` is what reranking buys. The other rungs are reported, never gated. The project owner, philipstevens, amended this section on 2026-10-17 so that the gated system is the served one.
 
 ## 9. Security
 

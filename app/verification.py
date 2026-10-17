@@ -15,8 +15,19 @@ from typing import Any
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from app import telemetry
 from app.citations import Citation
-from app.generation import Generation, Provider, Usage, asked, neutralised, said, wrapped
+from app.generation import (
+    Generation,
+    Provider,
+    Usage,
+    asked,
+    neutralised,
+    replied,
+    said,
+    usage,
+    wrapped,
+)
 from app.retrieval import Hit
 
 PROMPTS = Path(__file__).parent / "prompts"
@@ -135,31 +146,30 @@ def _judged(body: dict[str, Any], judge: Provider, spent: Usage) -> tuple[bool, 
     An invalid or cut-short verdict is not asked for again: at temperature 0 the same request would
     give the same reply, so a retry would only pay twice.
     """
-    response, spent = asked(judge, body, spent)
-    try:
-        content, model = said(response, truncated=JudgeTruncated(spent))
-        verdict = Verdict.model_validate_json(content)
-    except ValidationError as error:
-        raise JudgeFailed(f"invalid verdict: {error}", spent) from error
+    called = telemetry.requested(judge, body, ("judge", PROMPT_VERSION))
+    with telemetry.span(TRACER, "judge", "LLM", called, trace.SpanKind.CLIENT) as span:
+        response, spent = asked(judge, body, spent)
+        span.set_attributes(telemetry.responded(*replied(response), usage(response)))
+        try:
+            content, model = said(response, truncated=JudgeTruncated(spent))
+            verdict = Verdict.model_validate_json(content)
+        except ValidationError as error:
+            raise JudgeFailed(f"invalid verdict: {error}", spent) from error
     return verdict.supported, model, spent
 
 
 def verify(generation: Generation, judge: Provider) -> Verification:
     """Each citation of `generation` checked against its chunk, by the floor and then `judge`."""
     citations = generation.bound.citations
-    with TRACER.start_as_current_span("verify.citations") as span:
+    with telemetry.span(TRACER, "verify.citations", "EVALUATOR", {}) as span:
         supported, model, spent = [], None, Usage()
-        try:
-            overlaps = tuple(overlap(c.claim, c.source.text) for c in citations)
-            for citation, share in zip(citations, overlaps):
-                verdict = False
-                if share >= OVERLAP_FLOOR:
-                    body = request_body(generation.answer, citation)
-                    verdict, model, spent = _judged(body, judge, spent)
-                supported.append(verdict)
-        except Exception as error:
-            span.set_attribute("error.type", type(error).__qualname__)
-            raise
+        overlaps = tuple(overlap(c.claim, c.source.text) for c in citations)
+        for citation, share in zip(citations, overlaps):
+            verdict = False
+            if share >= OVERLAP_FLOOR:
+                body = request_body(generation.answer, citation)
+                verdict, model, spent = _judged(body, judge, spent)
+            supported.append(verdict)
         ratio = generation.bound.supported_ratio(supported)
         unsupported = tuple(c.marker for c, ok in zip(citations, supported) if not ok)
         span.set_attribute("rag.citation.unsupported_ids", unsupported)

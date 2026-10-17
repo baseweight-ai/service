@@ -212,6 +212,8 @@ def test_fusion_and_reranking_record_spans_beside_and_under_the_retrieve_span(mo
     assert (hybrid["embedding.model"], hybrid["embedding.revision"]) == ("fake-embedder", "0" * 40)
     assert dict(spans["rerank"].attributes) == {
         "openinference.span.kind": "RERANKER",
+        "reranker.model_name": "fake-reranker",
+        "reranker.top_k": 5,
         "rag.rerank.model": "fake-reranker",
         "rag.rerank.input_ids": fused_ids,
         "rag.rerank.scores": (30.0, 20.0, 10.0, 50.0, 40.0),

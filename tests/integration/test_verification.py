@@ -296,8 +296,12 @@ def test_verification_records_the_ratio_and_unsupported_markers_on_its_span(
 ):
     exporter = captured(monkeypatch)
     verify(generation, Fake(*responses))
-    (span,) = exporter.get_finished_spans()
-    assert (span.name, dict(span.attributes)) == ("verify.citations", attributes)
+    *judged, span = exporter.get_finished_spans()
+    assert [judge.name for judge in judged] == ["judge"] * len(responses)
+    assert (span.name, dict(span.attributes)) == (
+        "verify.citations",
+        {"openinference.span.kind": "EVALUATOR", **attributes},
+    )
 
 
 def test_a_failure_computing_an_overlap_marks_the_span(monkeypatch):
