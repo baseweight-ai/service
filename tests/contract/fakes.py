@@ -1,17 +1,21 @@
 """The API over fake stages that record what reached them: no database, model or provider."""
 
 import itertools
+from dataclasses import dataclass
+from pathlib import Path
 
 from psycopg.rows import tuple_row
 from starlette.testclient import TestClient
 
-from app.api import Index, Settings, Stages, create_app
+from app.api import Settings, Stages, create_app
 from app.citations import bind, labelled
+from app.db import Index
 from app.generation import Generation, Usage
 from app.retrieval import Hit
 from app.verification import Verification
 from tests.integration.test_generation import FORD, MILL
 
+GOLDEN = Path(__file__).parents[2] / "openapi.json"
 ORIGIN = "https://site.example"
 QUESTION = {"query": "Where is Larkmoor, and what closed there?"}
 GENERATOR, JUDGE, EMBEDDER = "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "Qwen/Qwen3-Embedding-0.6B"
@@ -20,12 +24,9 @@ SETTINGS = Settings(
     corpus="fixture-corpus",
     attribution="Fixture text, CC BY-SA 4.0.",
     page_url=lambda source_doc_id, title: f"https://pages.example/{source_doc_id}/{title}",
-    generator=GENERATOR,
-    judge=JUDGE,
-    embedding=EMBEDDER,
     origins=(ORIGIN,),
 )
-# Ten fused chunks, so a prompt of 8 is a cut; c1 and c2 are the two that say anything.
+
 HITS = [
     Hit(11, "7", 0, 2, "Larkmoor > History.\nThe hamlet grew up around a ford.", "v1", 0.032),
     Hit(12, "7", 2, 4, "Larkmoor > Industry.\nThe mill closed in 1901.", "v1", 0.031),
@@ -35,6 +36,13 @@ HITS = [
     ),
 ]
 TITLES = {"7": "Larkmoor", "9": "Elsewhere"}
+
+
+@dataclass(frozen=True)
+class Runs:
+    """A stand-in for whatever runs a model, named by the model it runs."""
+
+    model: str
 
 
 class Connection:
@@ -60,11 +68,13 @@ class Service:
     pages = TITLES
     index = Index("v1", 2, 10)
     connection = {"autocommit": True, "row_factory": tuple_row}
+    embedder, generator, judge = Runs(EMBEDDER), Runs(GENERATOR), Runs(JUDGE)
 
     def __init__(self, fails=None, **changes):
         self.__dict__.update(changes)
         self.fails = fails or {}
         self.connections, self.questions, self.prompts, self.judged = [], [], [], []
+        self.handed = []
 
     def _fail(self, stage):
         if stage in self.fails:
@@ -74,7 +84,8 @@ class Service:
         self.connections.append(Connection(**self.connection))
         return self.connections[-1]
 
-    def retrieve(self, conn, query):
+    def retrieve(self, conn, query, embedder):
+        self.handed.append(embedder)
         self._fail("retrieve")
         self.questions.append(query)
         return list(self.ranking)
@@ -82,14 +93,15 @@ class Service:
     def titles(self, conn, source_doc_ids):
         return {page: self.pages[page] for page in source_doc_ids if page in self.pages}
 
-    def generate(self, question, chunks):
-        # Every connection a request opened is closed before the model is called.
+    def generate(self, question, chunks, generator):
+        self.handed.append(generator)
         self.prompts.append((question, list(chunks), all(c.closed for c in self.connections)))
         self._fail("generate")
         bound = bind(self.answer, self.claims, labelled(chunks))
         return Generation(self.answer, bound, self.model, self.generated_usage)
 
-    def verify(self, generation):
+    def verify(self, generation, judge):
+        self.handed.append(judge)
         self.judged.append(generation)
         self._fail("verify")
         citations = generation.bound.citations
@@ -107,7 +119,9 @@ class Service:
             index=lambda conn: self.index,
             generate=self.generate,
             verify=self.verify,
-            # Each request starts the clock at 1.0 s and stops it at 1.25 s: 250 ms.
+            embedder=self.embedder,
+            generator=self.generator,
+            judge=self.judge,
             clock=itertools.cycle((1.0, 1.25)).__next__,
         )
 

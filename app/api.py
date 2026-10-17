@@ -7,7 +7,10 @@ judge or their provider is an upstream error.
 
 import logging
 import math
+import os
 import re
+import subprocess
+import threading
 import time
 import traceback
 import unicodedata
@@ -17,7 +20,8 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
 
 import psycopg
 from fastapi import FastAPI, Request, Response
@@ -29,34 +33,40 @@ from opentelemetry import trace
 from psycopg.rows import tuple_row
 from starlette.exceptions import HTTPException
 
-from app import schemas
+from app import db, schemas
 from app.citations import Citation
+from app.db import Index
 from app.generation import (
     MAX_OUTPUT_TOKENS,
     Generation,
     GenerationFailed,
     GenerationTruncated,
+    OpenAICompatible,
+    Provider,
     ProviderError,
+    generate,
 )
-from app.retrieval import Hit, Ranking, prompt_chunks
-from app.verification import JudgeFailed, JudgeTruncated, Verification
+from app.retrieval import Corpus, CorpusCache, Hit, Ranking, hybrid, prompt_chunks
+from app.verification import JudgeFailed, JudgeTruncated, Verification, verify
 from ingest.build_index import PROMPT_CHUNKS
 
+if TYPE_CHECKING:
+    import numpy as np
+
 PIPELINE = "hybrid"
-# A turn generates once and nothing calls the model again on what it said: one step.
 MAX_STEPS = 1
-# As the Hugging Face Hub gave them on 2026-10-16, keyed by the id each model is served under.
 LICENSES = {
     "openai/gpt-oss-120b": "Apache-2.0",
     "qwen/qwen3.8-27b": "Apache-2.0",
     "Qwen/Qwen3-Embedding-0.6B": "Apache-2.0",
 }
 MARKER = re.compile(r"\[c[0-9]+\]")
+ORIGIN = re.compile(r"(?P<scheme>https?)://[a-z0-9-]+(\.[a-z0-9-]+)*(:(?P<port>[0-9]{1,5}))?")
+DEFAULT_PORTS = {"http": "80", "https": "443"}
+WARM_QUERY = "warm"
 SPEND_LIMIT = re.compile(r'"code"\s*:\s*"blocked_api_access"')
-# A delay in seconds, at most nine digits of them, so that no length of digits overflows a float.
 SECONDS = re.compile(r"[0-9]{1,9}(\.[0-9]+)?")
-# FastAPI's own spans sit outside the service's span tree, and its logs record request input,
-# which is captured only by choice; all of it stays off until telemetry is set up.
+
 NO_TELEMETRY = {"tracing": False, "metrics": False, "logs": False}
 WAIT = {
     "description": "Seconds to wait, when the provider gave them",
@@ -80,38 +90,87 @@ LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Settings:
-    """What the service reports about itself and its corpus, and the origins that may call it."""
+    """The commit the service runs, what it says of its corpus, and the origins that may call it."""
 
     git_sha: str
     corpus: str
     attribution: str
     page_url: Callable[[str, str], str]
-    generator: str
-    judge: str
-    embedding: str
     origins: Sequence[str]
 
+    def __post_init__(self) -> None:
+        if not self.origins or "*" in self.origins:
+            raise ValueError(
+                "CORS needs every origin that may call the API listed, and no wildcard"
+            )
+        if malformed := [origin for origin in self.origins if not sent(origin)]:
+            raise ValueError(
+                f"each CORS origin must be scheme://host with no default port and no path, in"
+                f" lowercase as a browser sends it: {malformed}"
+            )
 
-@dataclass(frozen=True)
-class Index:
-    """The served index's version, None unless every chunk carries the same one, and its size."""
 
-    version: str | None
-    documents: int
-    chunks: int
+def sent(origin: str) -> bool:
+    """Whether `origin` is written as a browser sends one, the only form CORS can match."""
+    match = ORIGIN.fullmatch(origin)
+    return match is not None and match["port"] != DEFAULT_PORTS[match["scheme"]]
+
+
+class Named(Protocol):
+    """Whatever runs a model, named by the id of the model it runs."""
+
+    model: str
+
+
+class Embeds(Named, Protocol):
+    """An embedder at a pinned revision, which retrieval names as it embeds the query."""
+
+    revision: str
+
+    def query(self, text: str) -> "np.ndarray": ...
+
+
+class Serves(Named, Protocol):
+    """A provider of one model, which generation and judging call with a request body."""
+
+    def __call__(self, body: dict[str, Any]) -> Any: ...
 
 
 @dataclass(frozen=True)
 class Stages:
-    """The pipeline's stages, each replaceable; the database's take the request's connection."""
+    """The pipeline's stages, each replaceable, and the objects that run its models.
+
+    A turn hands each model's stage its object, and health and meta name each model by that same
+    object, so what they report is what runs. The database's stages take the request's connection.
+    """
 
     connect: Callable[[], psycopg.Connection]
-    retrieve: Callable[[psycopg.Connection, str], Ranking]
+    retrieve: Callable[[psycopg.Connection, str, Embeds], Ranking]
     titles: Callable[[psycopg.Connection, Collection[str]], Mapping[str, str]]
     index: Callable[[psycopg.Connection], Index]
-    generate: Callable[[str, Sequence[Hit]], Generation]
-    verify: Callable[[Generation], Verification]
+    generate: Callable[[str, Sequence[Hit], Provider], Generation]
+    verify: Callable[[Generation, Provider], Verification]
+    embedder: Embeds
+    generator: Serves
+    judge: Serves
     clock: Callable[[], float] = time.perf_counter
+
+
+class Shared:
+    """`embedder` as concurrent requests share it: warmed by one query, then one query at a time.
+
+    Its tokenizer sets its truncation and padding in place on first use, and raises if another
+    thread is encoding meanwhile, as two chats arriving together at a cold start would be.
+    """
+
+    def __init__(self, embedder: Embeds) -> None:
+        self.model, self.revision = embedder.model, embedder.revision
+        self._embedder, self._lock = embedder, threading.Lock()
+        self.query(WARM_QUERY)
+
+    def query(self, text: str) -> "np.ndarray":
+        with self._lock:
+            return self._embedder.query(text)
 
 
 class Unservable(Exception):
@@ -145,6 +204,61 @@ def opened(connect: Callable[[], psycopg.Connection]) -> Iterator[psycopg.Connec
         yield conn
     finally:
         conn.close()
+
+
+def revision(root: Path = Path(__file__).parent) -> str:
+    """The commit checked out in the repository holding `root`, `-dirty` if its work tree differs.
+
+    Any file in the whole work tree counts, untracked ones too, since the process may be running
+    it. Without git, or with a repository git refuses, the service does not start, and says why.
+    """
+
+    def git(*args: str) -> str:
+        run = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+        if run.returncode:
+            raise RuntimeError(f"git {' '.join(args)} failed: {run.stderr.strip()}")
+        return run.stdout
+
+    sha = git("rev-parse", "HEAD").strip()
+    return f"{sha}-dirty" if git("status", "--porcelain", "--untracked-files=normal") else sha
+
+
+def configured(
+    corpus: str, attribution: str, page_url: Callable[[str, str], str], git_sha: str
+) -> Settings:
+    """Settings naming the commit `git_sha` and the origins listed in CORS_ORIGINS."""
+    listed = os.environ.get("CORS_ORIGINS", "").split(",")
+    origins = [origin for origin in map(str.strip, listed) if origin]
+    return Settings(git_sha, corpus, attribution, page_url, origins)
+
+
+def live(load: Callable[[], Embeds]) -> Stages:
+    """The real stages over DATABASE_URL, with the generator and judge LLM_* and JUDGE_MODEL name.
+
+    `load` loads the embedder, last, so that a missing variable fails before gigabytes are read.
+    """
+    generator, judge = OpenAICompatible.from_env(), OpenAICompatible.from_env("JUDGE_MODEL")
+    db.url()
+    cache, lock = CorpusCache(), threading.Lock()
+
+    def statistics(conn: psycopg.Connection) -> Corpus:
+        
+        with lock:
+            return cache(conn)
+
+    return Stages(
+        connect=db.connect,
+        retrieve=lambda conn, query, embedder: hybrid(
+            query, conn=conn, embedder=embedder, statistics=statistics
+        ),
+        titles=db.titles,
+        index=db.IndexCache(),
+        generate=generate,
+        verify=verify,
+        embedder=Shared(load()),
+        generator=generator,
+        judge=judge,
+    )
 
 
 def served(versions: Collection[str | None]) -> str:
@@ -320,19 +434,19 @@ def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> sc
     kind = {"openinference.span.kind": "CHAIN"}
     with TRACER.start_as_current_span("chat.turn", attributes=kind) as span:
         with opened(stages.connect) as conn:
-            fused = stages.retrieve(conn, request.query)
+            fused = stages.retrieve(conn, request.query, stages.embedder)
             index_version = served({hit.index_version for hit in fused})
             chunks = prompt_chunks(fused, request.top_k or PROMPT_CHUNKS)
             titles = stages.titles(conn, {hit.source_doc_id for hit in chunks})
         if untitled := {hit.source_doc_id for hit in chunks} - titles.keys():
             raise Unservable(f"no title for the pages {sorted(untitled)}")
-        generation = stages.generate(request.query, chunks)
+        generation = stages.generate(request.query, chunks, stages.generator)
         if MARKER.search(unicodedata.normalize("NFKC", generation.answer)):
             raise MarkedAnswer("the answer holds citation marker syntax")
-        verification = stages.verify(generation)
-        # A span that is not recording, as a sampled-out one is, names a trace no backend holds.
+        verification = stages.verify(generation, stages.judge)
+
         trace_id = format(span.get_span_context().trace_id, "032x") if span.is_recording() else None
-    # Markers are numbered as the answer is read, which is in the order the claims end.
+
     ordered = sorted(
         zip(generation.bound.citations, verification.supported, strict=True),
         key=lambda judged: (judged[0].end, judged[0].start),
@@ -354,10 +468,8 @@ def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> sc
 
 
 def create_app(settings: Settings, stages: Stages) -> FastAPI:
-    """The API over `stages`, reporting `settings`; it refuses a wildcard origin, or none."""
-    if not settings.origins or "*" in settings.origins:
-        raise ValueError("CORS needs every origin that may call the API listed, and no wildcard")
-    # A redirect to the slashless path would be a non-2xx without the envelope.
+    """The API over `stages`, reporting `settings`."""
+
     app = FastAPI(
         title="service",
         version="1",
@@ -384,20 +496,19 @@ def create_app(settings: Settings, stages: Stages) -> FastAPI:
             status="ok",
             git_sha=settings.git_sha,
             index_version=served({index.version}),
-            generator_model=settings.generator,
-            embedding_model=settings.embedding,
+            generator_model=stages.generator.model,
+            embedding_model=stages.embedder.model,
             reranker_model=None,
             corpus=settings.corpus,
             doc_count=index.documents,
             chunk_count=index.chunks,
         )
 
-    # Nothing meta reports changes while the app runs, so it is built once.
     about = schemas.Meta(
         models=schemas.Models(
-            generator=licensed(settings.generator),
-            judge=licensed(settings.judge),
-            embedding=licensed(settings.embedding),
+            generator=licensed(stages.generator.model),
+            judge=licensed(stages.judge.model),
+            embedding=licensed(stages.embedder.model),
         ),
         corpus=settings.corpus,
         attribution=settings.attribution,

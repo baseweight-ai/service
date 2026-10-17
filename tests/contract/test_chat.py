@@ -1,7 +1,5 @@
 """A turn's response: markers rendered from the claims, citations, ratio, usage, trace and steps."""
 
-from dataclasses import replace
-
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
@@ -18,6 +16,7 @@ from tests.contract.fakes import (
     MILL,
     QUESTION,
     SETTINGS,
+    Runs,
     Service,
     client,
     posted,
@@ -168,11 +167,11 @@ def test_meta_reports_models_and_licences_the_corpus_the_pipeline_and_the_limits
         "limits": {"max_turns_per_hour": None, "max_output_tokens": 4096, "max_steps": 1},
         "public_mode": "read_only",
     }
-    other = client(Service(), replace(SETTINGS, judge="other/model")).get("/v1/meta").json()
+    other = client(Service(judge=Runs("other/model"))).get("/v1/meta").json()
     assert other["models"]["judge"] == {"id": "other/model", "license": None}
 
 
-def test_health_reports_the_index_and_no_reranker_because_none_is_served():
+def test_health_reports_the_models_its_stages_run_and_no_reranker_because_none_is_served():
     assert client(Service()).get("/v1/health").json() == {
         "status": "ok",
         "git_sha": SETTINGS.git_sha,
@@ -184,3 +183,18 @@ def test_health_reports_the_index_and_no_reranker_because_none_is_served():
         "doc_count": 2,
         "chunk_count": 10,
     }
+    served = client(Service(generator=Runs("served/generator"), embedder=Runs("served/embedder")))
+    health = served.get("/v1/health").json()
+    assert (health["generator_model"], health["embedding_model"]) == (
+        "served/generator",
+        "served/embedder",
+    )
+
+
+def test_a_turn_hands_each_model_stage_the_object_health_and_meta_name():
+    service = Service()
+    chat(service)
+    # By identity, since an equal copy of the object that health and meta name is not what ran.
+    named = [service.embedder, service.generator, service.judge]
+    assert len(service.handed) == len(named)
+    assert all(handed is name for handed, name in zip(service.handed, named))

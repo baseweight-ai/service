@@ -1,4 +1,4 @@
-STUBS := up-gpu serve smoke eval eval-nightly report handoff demo
+STUBS := up-gpu eval eval-nightly report handoff demo
 
 ENV_FILE := $(if $(wildcard .env),--env-file .env)
 COMPOSE := docker compose -f ops/compose.yaml $(ENV_FILE)
@@ -6,8 +6,13 @@ PG_EXEC := $(COMPOSE) exec -T -e APP_DB_PASSWORD -e OWNER_DATABASE_URL postgres
 PSQL := $(PG_EXEC) sh -c 'exec psql -d "$$OWNER_DATABASE_URL" "$$@"' psql -X -q -v ON_ERROR_STOP=1
 
 CORPUS ?= kilt
+HOST ?= 127.0.0.1
+PORT ?= 8000
+API ?= http://$(HOST):$(PORT)
+QUESTIONS ?= evals/golden_$(CORPUS)_questions.jsonl
+SMOKE_CAP_USD ?= 0.05
 
-.PHONY: setup lint test up down clean psql migrate questions fetch ingest reingest index $(STUBS)
+.PHONY: setup lint test up down clean psql migrate questions fetch ingest reingest index serve smoke openapi $(STUBS)
 
 setup:
 	uv sync
@@ -68,6 +73,16 @@ fetch:
 
 ingest reingest index:
 	uv run $(ENV_FILE) python -m corpora.$(CORPUS).pipeline $@
+
+serve:
+	uv run $(ENV_FILE) python -u -m uvicorn --factory corpora.$(CORPUS).service:create \
+		--host $(HOST) --port $(PORT)
+
+smoke:
+	uv run python -u -m tests.contract.smoke $(API) $(QUESTIONS) $(SMOKE_CAP_USD)
+
+openapi:
+	curl -fsS $(API)/openapi.json | uv run python -m json.tool --indent 2 - openapi.json
 
 $(STUBS):
 	@echo "make $@: not implemented" >&2; exit 1

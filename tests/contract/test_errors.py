@@ -11,7 +11,8 @@ import anyio
 import pytest
 from psycopg.rows import dict_row, tuple_row
 
-from app.api import Index, create_app
+from app.api import create_app
+from app.db import Index
 from app.generation import (
     GenerationFailed,
     GenerationTruncated,
@@ -237,9 +238,7 @@ def test_a_provider_error_through_the_real_client_keeps_its_meaning(
     # The classification reads what OpenAICompatible itself builds, not a copy of its format.
     with serving(replying(status, body, headers)) as url:
         provider = OpenAICompatible(url, "key", "fake")
-        response = posted(
-            Service(generate=lambda question, chunks: generate(question, chunks, provider))
-        )
+        response = posted(Service(generate=generate, generator=provider))
     enveloped(response, answered, code)
     assert response.headers.get("Retry-After") == dict(headers).get("Retry-After")
 

@@ -1,0 +1,22 @@
+"""What the KILT service says of its corpus: each citation links its Wikipedia article."""
+
+import pytest
+
+from corpora.kilt.service import page_url
+
+
+@pytest.mark.parametrize(
+    "title, url",
+    [
+        ("Larkmoor", "https://en.wikipedia.org/wiki/Larkmoor"),
+        # A space is an underscore and & is %26; parentheses and slashes stay as Wikipedia has them.
+        ("Marley & Me (film)", "https://en.wikipedia.org/wiki/Marley_%26_Me_(film)"),
+        ("AC/DC", "https://en.wikipedia.org/wiki/AC/DC"),
+        # ö is U+00F6, C3 B6 in UTF-8; ü is U+00FC, C3 BC.
+        ("Mötley Crüe", "https://en.wikipedia.org/wiki/M%C3%B6tley_Cr%C3%BCe"),
+        # ? (0x3F) and # (0x23) would end the path, so they are escaped.
+        ("Why? #1", "https://en.wikipedia.org/wiki/Why%3F_%231"),
+    ],
+)
+def test_a_citation_links_the_english_wikipedia_article_by_its_title(title, url):
+    assert page_url("12345", title) == url

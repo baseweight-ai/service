@@ -1,11 +1,9 @@
 """The committed openapi.json is the schema the app generates, and names what the contract names."""
 
 import json
-from pathlib import Path
 
-from tests.contract.fakes import Service, client
+from tests.contract.fakes import GOLDEN, Service, client
 
-GOLDEN = Path(__file__).parents[2] / "openapi.json"
 # Each shape's fields as the contract lists them, plus the meta limits it names.
 CONTRACT = {
     "ChatRequest": "query session_id top_k",
