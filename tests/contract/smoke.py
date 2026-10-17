@@ -23,7 +23,6 @@ from app import schemas
 from tests.contract.fakes import GOLDEN
 
 TIMEOUT_S = 300.0
-# A request's lines after its first start under the text that follows its method, path and status.
 INDENT = " " * 24
 HEALTH = (
     "git_sha index_version doc_count chunk_count generator_model embedding_model reranker_model"
@@ -54,7 +53,6 @@ def call(url: str, method: str, path: str, body: dict | None = None) -> tuple[in
         except urllib.error.HTTPError as error:
             return error.code, parsed(error.read())
     except (OSError, http.client.HTTPException):
-        # Refused, reset, timed out or cut short.
         return None, None
 
 
@@ -142,7 +140,6 @@ def main(
         print(f"FAILED: {questions} does not hold two questions, so no chat was asked")
         asks = []
     chats = zip(asks, [{}, {"top_k": 4, "session_id": "smoke"}])
-    # What each chat asked so far reported it cost, None where it reported none.
     costs: list[float | None] = []
     for n, (question, options) in enumerate(chats, 1):
         # A comparison NaN cannot pass, so a cost no sum can be made of stops the run too.

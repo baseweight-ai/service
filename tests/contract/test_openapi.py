@@ -4,7 +4,6 @@ import json
 
 from tests.contract.fakes import GOLDEN, Service, client
 
-# Each shape's fields as the contract lists them, plus the meta limits it names.
 CONTRACT = {
     "ChatRequest": "query session_id top_k",
     "ChatResponse": "answer citations citation_supported_ratio trace_id model index_version usage"
@@ -21,7 +20,6 @@ CODES = "rate_limited budget_exhausted invalid_request upstream_error internal"
 
 
 def test_the_generated_schema_is_the_committed_golden_file():
-    # Any change to a request, response or error shape changes the schema and fails here.
     assert client(Service()).app.openapi() == json.loads(GOLDEN.read_text(encoding="utf-8"))
 
 
@@ -32,9 +30,7 @@ def test_the_golden_file_holds_the_contracts_routes_and_fields():
     for name, listed in CONTRACT.items():
         assert set(shapes[name]["properties"]) == set(listed.split()), name
     assert set(shapes["Error"]["properties"]["code"]["enum"]) == set(CODES.split())
-    # Every non-2xx is the envelope, so no route documents FastAPI's own 422 body.
     responses = [op["responses"] for path in golden["paths"].values() for op in path.values()]
     assert not any("422" in documented for documented in responses)
     assert "HTTPValidationError" not in shapes
-    # Docstrings are notes on the code, so none is published as a shape's description.
     assert [name for name, shape in shapes.items() if "description" in shape] == []

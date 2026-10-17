@@ -242,7 +242,6 @@ def live(load: Callable[[], Embeds]) -> Stages:
     cache, lock = CorpusCache(), threading.Lock()
 
     def statistics(conn: psycopg.Connection) -> Corpus:
-        
         with lock:
             return cache(conn)
 

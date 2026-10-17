@@ -32,15 +32,12 @@ def chat(service):
 
 
 def test_each_citation_gets_a_marker_after_its_claim_numbered_in_answer_order():
-    # The first sentence cites the prompt's c2 and the second its c1, so the markers are not the
-    # prompt's labels: they run c1, c2 through the answer, each naming one citation.
     body = chat(Service(claims=((MILL, "c1"), (FORD, "c2"))))
     assert body["answer"] == f"{FORD}[c1] {MILL}[c2]"
     assert [(c["marker"], c["chunk_id"]) for c in body["citations"]] == [("c1", "12"), ("c2", "11")]
 
 
 def test_a_claim_citing_two_chunks_gets_two_markers_and_a_chunk_cited_twice_two_citations():
-    # FORD spans [0, 31) and cites c1 and c2; MILL spans [32, 56) and cites c1 again.
     service = Service(
         claims=((FORD, "c1"), (FORD, "c2"), (MILL, "c1")), verdicts=(True, False, True)
     )
@@ -48,7 +45,6 @@ def test_a_claim_citing_two_chunks_gets_two_markers_and_a_chunk_cited_twice_two_
     assert body["answer"] == f"{FORD}[c1][c2] {MILL}[c3]"
     cited = [(c["marker"], c["chunk_id"], c["supported"]) for c in body["citations"]]
     assert cited == [("c1", "11", True), ("c2", "12", False), ("c3", "11", True)]
-    # Two of the three citations are supported.
     assert body["citation_supported_ratio"] == pytest.approx(2 / 3)
 
 
@@ -70,7 +66,6 @@ def test_each_citation_names_its_chunk_page_snippet_score_and_verdict():
         cited("c1", "11", HITS[0], True),
         cited("c2", "12", HITS[1], False),
     ]
-    # One supported citation of two.
     assert body["citation_supported_ratio"] == 0.5
 
 
@@ -103,7 +98,6 @@ def test_the_response_names_the_model_that_answered_the_index_and_the_latency():
     assert (body["model"], body["index_version"]) == ("openai/gpt-oss-120b-served", "v1")
     # The fake clock reads 1.0 s at the start of the turn and 1.25 s at the end.
     assert body["latency_ms"] == 250
-    # A response that names no model reports none, not the one the request asked for.
     body = chat(Service(model=None))
     assert "model" in body
     assert body["model"] is None
@@ -128,7 +122,6 @@ def test_trace_id_is_null_while_nothing_records_and_the_turns_trace_once_somethi
 
 
 def test_a_turn_sampled_out_names_no_trace_though_its_span_has_a_valid_id(monkeypatch):
-    # A dropped span still gets a trace id, but no backend will ever hold that trace.
     monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
     tracer = TracerProvider(sampler=ALWAYS_OFF).get_tracer(__name__)
     with tracer.start_as_current_span("probe") as span:
@@ -146,7 +139,6 @@ def test_a_turn_sampled_out_names_no_trace_though_its_span_has_a_valid_id(monkey
     ],
 )
 def test_max_steps_is_the_number_of_generation_steps_a_turn_can_take(fails):
-    # With no agent loop a turn generates once, whether it then succeeds or fails.
     service = Service(fails=fails)
     api_client = client(service)
     api_client.post("/v1/chat", json=QUESTION)
@@ -163,7 +155,6 @@ def test_meta_reports_models_and_licences_the_corpus_the_pipeline_and_the_limits
         "corpus": "fixture-corpus",
         "attribution": "Fixture text, CC BY-SA 4.0.",
         "pipeline": "hybrid",
-        # No rate limiter exists, so no hourly limit is claimed; a turn takes one step.
         "limits": {"max_turns_per_hour": None, "max_output_tokens": 4096, "max_steps": 1},
         "public_mode": "read_only",
     }

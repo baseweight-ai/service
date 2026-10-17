@@ -97,11 +97,11 @@ def test_a_cost_that_no_comparison_can_pass_keeps_the_next_chat_from_being_asked
 @pytest.mark.parametrize(
     "reply",
     [
-        (None, None),  # no response at all
-        (200, None),  # a body that is not JSON
-        (200, ["ok"]),  # JSON, but not an object
-        (200, {"status": "ok"}),  # an object missing the contract's keys
-        (502, {"error": {"code": "upstream_error"}}),  # an envelope missing its keys
+        (None, None),
+        (200, None),
+        (200, ["ok"]),
+        (200, {"status": "ok"}),
+        (502, {"error": {"code": "upstream_error"}}),
     ],
 )
 def test_a_reply_that_is_not_the_contracts_fails_its_check_and_the_run_reports(
@@ -150,5 +150,4 @@ def test_a_body_that_is_not_json_is_none_with_its_status():
 
 
 def test_a_request_that_gets_no_response_has_no_status_and_no_body():
-    # A port nothing listens on, so the connection is refused.
     assert smoke.call("http://127.0.0.1:9", "GET", "/v1/health") == (None, None)

@@ -26,7 +26,6 @@ from tests.contract.fakes import HITS, ORIGIN, QUESTION, SETTINGS, Service, clie
 from tests.integration.test_generation import serving
 
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-# Text a failure carries that the caller must never be shown.
 SECRET = "detail-the-caller-must-not-see"
 AS_JSON, AS_TEXT = {"Content-Type": "application/json"}, {"Content-Type": "text/plain"}
 AS_GZIP = {**AS_JSON, "Content-Encoding": "gzip"}
@@ -93,7 +92,6 @@ def replying(status, body, headers=()):
             {"content": gzip.compress(b'{"query": "q"}'), "headers": AS_GZIP},
             400,
         ),
-        # No redirect to the slashless path: a bare 307 carries no envelope.
         ("post", "/v1/chat/", {"json": QUESTION}, 404),
         ("get", "/v1/nowhere", {}, 404),
         ("get", "/docs", {}, 404),
@@ -102,7 +100,6 @@ def replying(status, body, headers=()):
 )
 def test_a_request_the_api_cannot_take_is_an_invalid_request(method, path, sent, status, caplog):
     enveloped(getattr(client(Service()), method)(path, **sent), status, "invalid_request")
-    # A client's mistake is not the service's fault, so nothing is logged for it.
     assert logged(caplog) == []
 
 
@@ -151,7 +148,6 @@ def test_an_invalid_request_echoes_no_field_the_schema_does_not_name():
 
 
 def test_a_failure_is_logged_by_its_type_and_code_without_its_text(caplog):
-    # A provider's reply and the model's own output can quote the query, so neither is logged.
     failing("generate", GenerationFailed([f"invalid reply: {SECRET}"] * 2, Usage()))
     failing("verify", provider_error(500, SECRET))
     records = logged(caplog)
@@ -177,10 +173,8 @@ def test_an_internal_failure_logs_where_it_broke_and_from_what_but_not_what_it_s
     [record] = logged(caplog)
     message = record.getMessage()
     assert message.splitlines()[0].endswith("answered 500 internal RuntimeError")
-    # Each frame by file, line and function: the turn, the fake stage and the code that raised.
     for function in ("turn", "_fail", "raised_from_a_cause"):
         assert re.search(rf'File "[^"]+\.py", line \d+, in {function}$', message, re.M), function
-    # The cause by its type, so a wrapped failure still shows where it began.
     assert "from KeyError" in message.splitlines()
     assert SECRET not in caplog.text
     assert record.exc_info is None
@@ -192,7 +186,6 @@ def test_a_provider_429_with_a_delay_is_rate_limited_with_retry_after_in_seconds
     response = failing("generate", error, Origin=ORIGIN)
     enveloped(response, 429, "rate_limited")
     assert response.headers["Retry-After"] == waited
-    # The site reads the delay across origins only if the header is exposed to it.
     assert "retry-after" in response.headers["Access-Control-Expose-Headers"].lower()
 
 
@@ -201,14 +194,12 @@ def test_a_provider_429_with_a_delay_is_rate_limited_with_retry_after_in_seconds
     [
         (),
         [("Retry-After", "Fri, 16 Oct 2026 20:00:00 GMT")],
-        # Digits past what a float holds, which no wait the site could honour would need.
         [("Retry-After", "9" * 400)],
     ],
 )
 def test_a_provider_429_without_a_delay_in_seconds_is_still_rate_limited_with_no_retry_after(
     headers,
 ):
-    # The provider is rate limiting either way; a client backing off on 429 must still back off.
     response = failing("verify", provider_error(429, SECRET, headers))
     enveloped(response, 429, "rate_limited")
     assert "Retry-After" not in response.headers
@@ -235,7 +226,6 @@ SPENT = {"message": SECRET, "type": "invalid_request_error", "code": "blocked_ap
 def test_a_provider_error_through_the_real_client_keeps_its_meaning(
     status, body, headers, answered, code
 ):
-    # The classification reads what OpenAICompatible itself builds, not a copy of its format.
     with serving(replying(status, body, headers)) as url:
         provider = OpenAICompatible(url, "key", "fake")
         response = posted(Service(generate=generate, generator=provider))
@@ -320,7 +310,6 @@ def test_the_app_refuses_to_start_without_origins_or_with_a_wildcard(origins):
 
 
 def test_a_prompt_chunk_whose_page_has_no_title_is_refused_before_anything_is_paid_for():
-    # Six of the prompt's eight chunks are on page 9, which has no title here.
     service = Service(pages={"7": "Larkmoor"})
     enveloped(posted(service), 500, "internal")
     assert service.prompts == []

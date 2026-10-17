@@ -18,7 +18,6 @@ from tests.integration.test_retrieval import restamp, temporary, write
 
 SHA = "89abcdef0123456789abcdef0123456789abcdef"
 ENVIRONMENT = {
-    # A port nothing listens on: no route below reaches the provider or the database.
     "LLM_BASE_URL": "http://127.0.0.1:9",
     "LLM_API_KEY": "unused",
     "LLM_MODEL": "served/generator",
@@ -26,7 +25,6 @@ ENVIRONMENT = {
     "DATABASE_URL": "postgresql://unused@127.0.0.1:9/unused",
     "CORS_ORIGINS": "https://a.example, https://b.example",
 }
-# Upper bounds on a wait, so a broken lock fails the test rather than hanging it.
 HELD_S = 5.0
 # Ample time for a second call to get in beside the first, were nothing keeping it out.
 GRACE_S = 0.2
@@ -95,7 +93,6 @@ def test_meta_names_each_model_by_the_object_the_live_stages_run(environment):
         "judge": {"id": "served/judge", "license": None},
         "embedding": {"id": "served/embedder", "license": None},
     }
-    # Both listed origins are allowed, each with the space after its comma dropped.
     assert meta.headers["access-control-allow-origin"] == "https://b.example"
 
 
@@ -115,14 +112,12 @@ def test_no_origin_configured_is_refused_as_the_settings_are_built(environment):
 @pytest.mark.parametrize(
     "origin",
     [
-        # A browser sends no path, not even "/", and lowercases the scheme and the host.
         "https://site.example/",
         "https://site.example/app",
         "HTTPS://site.example",
         "https://Site.example",
         "site.example",
         "https://site.example:port",
-        # A browser leaves out the scheme's default port, so it never sends either of these.
         "https://site.example:443",
         "http://site.example:80",
         "*",
@@ -136,7 +131,6 @@ def test_an_origin_no_browser_sends_is_refused_as_the_settings_are_built(origin)
 
 
 def test_an_origin_as_a_browser_sends_it_is_allowed():
-    # 443 is not http's default, nor 80 https's, so a browser sends each port here as written.
     allowed = (
         "https://site.example",
         "http://localhost:3000",
@@ -148,7 +142,6 @@ def test_an_origin_as_a_browser_sends_it_is_allowed():
 
 
 def test_the_settings_name_the_commit_they_are_given_and_run_no_git(environment, tmp_path):
-    # No git can be found on an empty PATH, so a settings that ran it could not be built.
     environment.setenv("PATH", str(tmp_path))
     assert settings().git_sha == SHA
 
@@ -168,7 +161,6 @@ def test_git_sha_names_the_checked_out_commit_and_whether_the_tree_differs(tmp_p
     git("commit", "-qm", "one")
     head = git("rev-parse", "HEAD").strip()
     assert revision(tmp_path) == head
-    # A file the commit does not hold is code the process may be running.
     (tmp_path / "b.py").write_text("y = 1\n")
     assert revision(tmp_path) == f"{head}-dirty"
     (tmp_path / "b.py").unlink()
@@ -190,7 +182,6 @@ def test_a_repository_git_cannot_read_stops_the_start_with_gits_own_reason(tmp_p
 def test_the_embedder_is_warmed_by_one_query_before_any_request(environment):
     gate = Gate()
     live(lambda: gate)
-    # One query's entry and its exit.
     assert len(gate.order) == 2
 
 
@@ -215,7 +206,6 @@ def test_health_reads_the_index_again_only_once_the_snapshot_has_moved(environme
     index = live(Fake).index
     conn = Answers("10:12:10", ("v1", 3, 4))
     assert index(conn) == index(conn) == Index("v1", 3, 4)
-    # Transaction 10 ended, so the snapshot moved and the index may have changed with it.
     conn.snapshot, conn.index = "12:12:", ("v2", 3, 5)
     assert index(conn) == Index("v2", 3, 5)
     assert conn.statements == [db.SNAPSHOT, db.INDEX, db.SNAPSHOT, db.SNAPSHOT, db.INDEX]
@@ -235,15 +225,12 @@ def test_index_and_titles_read_what_health_and_chat_report():
         conn.cursor().executemany(INSERT_DOCUMENT, pages)
         write(conn, ["one", "two", "three", "four"])
         restamp(conn, "v1")
-        # Three documents and four chunks, every chunk under v1.
         assert db.index(conn) == Index("v1", 3, 4)
-        # Page 404 is not held, so it has no title rather than a made-up one.
         assert db.titles(conn, {"7", "404"}) == {"7": "Larkmoor"}
         write(conn, ["five"])
         # A fifth chunk awaiting its index version: no version is carried by every chunk.
         assert db.index(conn) == Index(None, 3, 5)
         conn.execute("UPDATE chunks SET index_version = 'v2' WHERE index_version IS NULL")
-        # Two versions, v1 on four chunks and v2 on one: still none carried by every chunk.
         assert db.index(conn) == Index(None, 3, 5)
 
 
@@ -255,7 +242,6 @@ def test_a_transaction_ending_anywhere_moves_the_snapshot_so_the_index_is_read_a
         conn.cursor().executemany(INSERT_DOCUMENT, [("7", "Larkmoor")])
         write(conn, ["one", "two"])
         restamp(conn, "v1")
-        # One document and two chunks, both under v1.
         assert cache(conn) == Index("v1", 1, 2)
         write(conn, ["three"])
         # A transaction that takes an id and commits, writing nothing, still ends one.
