@@ -13,51 +13,63 @@ Do not add retrieval techniques beyond §5 — no contextual-retrieval prefixes,
 ## 3. Architecture
 
 ```
-OFFLINE  KILT subset → parse (interface) → structure-aware chunk → embed
+OFFLINE  KILT subset → parse (interface) → structure-aware chunk
+         → embed through the hosted API that also embeds queries
          → Postgres 18 + pgvector (HNSW on halfvec) + tsvector (BM25)
 
-SERVED   POST /v1/chat → hybrid retrieve (dense + BM25, RRF) → top-8
-         → generate (cited, JSON schema) → verify citations → respond
-
-EVAL     full rung: hybrid retrieve (dense + BM25, RRF) → top-50 → rerank → top-8
-         → generate (cited, JSON schema) → verify citations
+SERVED   POST /v1/chat
+         → rewrite query
+         → dense search ∥ BM25 search
+         → Reciprocal Rank Fusion (k=60) → 50 candidates
+         → rerank → 50-deep ranking
+         → top 8 into the prompt
+         → generate with cited JSON (gpt-oss-120b on Groq)
+         → verify each citation: lexical floor, then LLM judge
+         → respond
 
 ALL      every step → OTel spans → OTLP → Collector (redact, sample) → Langfuse
          eval harness → same pipeline, same exporter, tagged eval.run_id
 ```
 
-The project owner, philipstevens, amended the served and eval lines on 2026-10-17 so that each names the path it describes: the served path is `hybrid`, with no reranker and no query rewrite, and reranking happens on the eval's `full` rung (§8.10).
+The served path is the eval's `full` rung (§8.10), and the other rungs drop stages from it. The project owner, philipstevens, amended this diagram on 2026-10-17 to restore the query rewrite and the reranker to the served path and to embed through a hosted API, reverting that day's earlier amendment, which served `hybrid` because the reranker could not meet the latency gate on the development laptop.
 
 Each stage is an independently injectable function with its own span.
 
 ## 4. Stack
 
-Every identifier below may be stale. Resolve each against its registry before use; if it does not resolve, stop and report with the closest alternative. Resolution happens in the task that writes the identifier, and the pin lives in the file that uses it: exact versions in the lockfile, image digests (`@sha256:…`) in the compose file, Hugging Face `revision=<commit-sha>` and dataset revision SHA in the config that loads them.
+Every identifier below may be stale. Resolve each against its registry before use; if it does not resolve, stop and report with the closest alternative. Resolution happens in the task that writes the identifier, and the pin lives in the file that uses it: exact versions in the lockfile, image digests (`@sha256:…`) in the compose file, Hugging Face `revision=<commit-sha>` and dataset revision SHA in the config that loads them. A model reached through a provider's API has no revision to pin; it is pinned by the provider, the model id and the date the id resolved.
 
 | Role | Intended choice |
 |---|---|
-| Embeddings | `Qwen/Qwen3-Embedding-0.6B` (Apache 2.0, 1024-d) |
-| Reranker | `Qwen/Qwen3-Reranker-0.6B` (Apache 2.0) |
+| Embeddings | `Qwen/Qwen3-Embedding-0.6B` (Apache 2.0, 1024-d), on DeepInfra's API, which embeds both the index and every query |
+| Reranker | `Qwen/Qwen3-Reranker-0.6B` (Apache 2.0), on DeepInfra's API |
 | Generator | `gpt-oss-120b` on Groq, via its OpenAI-compatible endpoint |
+| Query rewrite | The generator's model and endpoint |
 | Judge | A Qwen instruct model on Groq — a different family from the generator. Resolve the exact id against Groq's model list before use. |
 | Store | Postgres 18 + pgvector; HNSW on `halfvec`; `tsvector` column + GIN index for BM25. Local and deployed run the same major version. |
 | Self-host path | `vllm/vllm-openai` under compose profile `gpu` |
 | CI inference | `ollama/ollama` under compose profile `cpu` |
 | Tracing backend, local | Self-hosted Langfuse v4 (not v3) + ClickHouse + Redis + S3-compatible storage, via compose |
 | Tracing backend, deployed | Langfuse Cloud free tier, same OTLP wire format. Only the endpoint and headers differ; no code change. |
-| Database, deployed | Managed Postgres with pgvector. `halfvec` requires pgvector ≥ 0.7.0 — confirm the provider's version before relying on it, and fall back to `vector` with an ADR if it is older. |
-| Host, deployed | Scale-to-zero container host. |
+| Database, deployed | Managed Postgres with pgvector: Neon's Free plan in AWS us-east-1, beside the host, where data-centre probes in Ashburn measured 3.4–4.0 ms a round trip to the project's own proxies. The served path connects direct, not through the pooled endpoint. `halfvec` requires pgvector ≥ 0.7.0 — confirm the provider's version before relying on it, and fall back to `vector` with an ADR if it is older. |
+| Host, deployed | Fly.io, Pay As You Go, region `iad` (Ashburn), beside the database: one `shared-cpu-1x` Machine (one shared vCPU, a 6.25% baseline that bursts to the full vCPU) with 1 GB, suspended when idle and resumed by the next request. Fly gives a resume as a few hundred milliseconds and a cold start as about two seconds or more. Thirty days awake cost $6.70. |
 
 Prefer Apache 2.0 and MIT. Do not use a custom or non-commercial licence near the public demo without an ADR.
 
 **The deployed demo reads the same index the eval measured.** Do not introduce a second storage or retrieval path for the demo.
 
+**The index and every query are embedded through the same API.** The same model served by another implementation can pool, normalise or quantise differently, and a query vector from one searched against an index from the other fails without an error. A change of embedding provider means re-embedding the whole index before any measured run.
+
+The project owner, philipstevens, amended this section on 2026-10-17: embedding and reranking moved to a hosted API on the same models, the query rewrite uses the generator's model, the deployed host and database are named and placed together in Ashburn, and a model behind an API is pinned by provider, id and date.
+
 ## 5. Retrieval parameters
 
-- Chunks 512–800 tokens, 10–15% overlap, never crossing a section boundary, tables kept whole, each chunk prefixed with its exact `title > section` breadcrumb. A section shorter than the chunk size is one chunk. `chunker_version` stamped on every row.
-- The served path, `hybrid`: dense + BM25 → Reciprocal Rank Fusion at k=60 → top-8 into the prompt, with no reranker. The eval's `full` rung: dense + BM25 → Reciprocal Rank Fusion at k=60 → top-50 → rerank → top-8 into the prompt, and there the cut to 8 happens after reranking. The project owner, philipstevens, amended this item on 2026-10-17 to name the path each describes.
+- A section is one chunk if its body holds 800 tokens or fewer, however few. A longer section is split into chunks of 512–800 tokens, each overlapping the one before by 10–15% of that one's length; a section of fewer than 972 tokens can leave chunks under 512, the floor giving way to the overlap, as ADR 0004 sets out. No chunk crosses a section boundary, and a table is kept whole, as a chunk of its own if it holds more than 800 tokens. The bounds count the body alone, paragraph by paragraph, with the embedding model's tokenizer; each chunk is prefixed with its exact `title > section` breadcrumb, which with the newlines between paragraphs can take a chunk past 800 as embedded. `chunker_version` stamped on every row. Counted over each chunk's whole text, breadcrumb and newlines included, the indexed corpus's 29,907 chunks hold 6 to 909 tokens, with a median of 128 and a mean of 204.6, and 138 pass 800 (ADR 0008). The project owner, philipstevens, amended this item on 2026-10-17 to state the rule the chunker follows and the sizes it produced; the chunker is unchanged.
+- The served path, which is the eval's `full` rung: rewrite the query → dense search ∥ BM25 search for each query → Reciprocal Rank Fusion at k=60 → 50 candidates → rerank → the 50-deep ranking → its top 8 into the prompt. The cut to 8 happens after reranking. The queries' searches run concurrently, each query on a connection of its own, and all of them read one snapshot of the index. The reranker scores the candidates against the original query, and the generator sees the original query with its 8 chunks. No other rung of §8.10 rewrites, and only `hybrid_rerank` also reranks.
+- The rewrite decomposes the query; it does not expand it. One call to the generator's model returns, under a strict JSON schema, at most 3 sub-queries: a self-contained search query for each fact the question needs, such as each side of a comparison or each hop of a chain, and none for a question that needs one fact. It reads the query alone, as data. The original query always runs, and sub-queries only add to it. A sub-query holds 1 to 200 characters once whitespace is collapsed, and one that equals the original or another sub-query, ignoring case and whitespace, is dropped. Nothing merges before fusion: every query's dense list and BM25 list, each up to 50 deep, enters the one fusion as a list of its own, 2 to 8 lists in all.
+- A rewrite that fails is not retried. A spend-limit refusal or a rate limit fails the turn at once, with the envelope generation would return. Any other failure (another provider error, a reply that breaks the schema or the limits above, one cut short, or no reply within the rewrite's timeout) leaves the turn to run on the original query alone, recorded on the rewrite's span. The timeout is the rewrite's share of what §8.6's 8,000 ms leaves after the other stages and a 1,000 ms margin, so that a turn whose rewrite times out still meets the gate: 1,250 ms provisionally, from figures measured off the deployment, and final only once the budget is re-derived on the deployed database with the index loaded, before any measured run. The eval falls back the same way and reports how many cases did. The project owner, philipstevens, amended these three items on 2026-10-17 to serve the `full` rung with a query rewrite, reverting that day's earlier amendment, which served `hybrid`, and amended the first of them again that day when `hybrid_rerank` joined §8.10.
 - Every chunk carries `source_doc_id` and the paragraph indices it covers, as a half-open range `[paragraph_from, paragraph_to)`. These are what the measured metrics in §8 compare against.
-- The indexed corpus is the provenance pages of the selected `golden_kilt` questions plus seeded random KILT pages as distractors. Cap the page count so the index fits the deployed store's storage limit at the 512-token end of the chunk range, with headroom. The cap and the measured per-page storage cost live in an ADR.
+- The indexed corpus is the provenance pages of the selected `golden_kilt` questions plus seeded random KILT pages as distractors. Cap the page count so the index fits the deployed store's storage limit with headroom: the cap rests on the index's measured size, checked against that limit, as ADR 0017 records. The cap and the measured per-page storage cost live in an ADR. The project owner, philipstevens, amended this item on 2026-10-17.
 
 ## 6. API contract
 
@@ -72,6 +84,8 @@ Consumed verbatim by the `site` repo. Invariant.
 
 `GET /v1/meta` → 200 — model ids and licences, corpus name, required CC BY-SA attribution string, limits (`max_turns_per_hour`, `max_output_tokens`, `max_steps`), `public_mode: "read_only"`.
 
+Meta also names the pipeline it serves, `"full"`, and lists the reranker with its licence among its models, so that it reports what the service runs. The project owner, philipstevens, approved this change to the published schema on 2026-10-17.
+
 `max_steps` is the real limit of the pipeline that exists, not an aspiration: 1 where there is no agent loop. §9's step limit of 8 applies only once a loop exists.
 
 `POST /v1/chat` → 200. Request `{"query": str 1..2000, "session_id": str?, "top_k": int? 1..8}`
@@ -85,6 +99,8 @@ Consumed verbatim by the `site` repo. Invariant.
  "usage":{"input_tokens":0,"output_tokens":0,"cost_usd":0.0},
  "latency_ms":0}
 ```
+
+A citation's `score` is the reranker's probability, from 0 to 1, that the cited chunk is relevant to the query. Until 2026-10-17 it was the fused RRF score, a sum of 1/(60 + rank) over the arms that found the chunk, so a score from before that change and one from after it measure different things and are not comparable. The project owner, philipstevens, amended this on 2026-10-17.
 
 `trace_id` identifies the trace but is not viewable by an unauthenticated visitor, so the deployed service must also return a shareable trace URL, or `HANDOFF.md` must record that trace links are not public and the site must not offer them.
 
@@ -113,19 +129,26 @@ Constraint: the OpenTelemetry GenAI semantic conventions were entirely Developme
 4. Private `rag.*` and `eval.*` namespaces for retrieval ids, scores and eval linkage.
 5. A Collector `transform` processor absorbs upstream renames without a code change.
 
-Span tree and required attributes, as the served pipeline produces them. The project owner, philipstevens, amended this tree on 2026-10-17 to match it: no stage rewrites the query or calls a tool, no request carries a user or a tenant, and only the eval path reranks.
+Span tree and required attributes, as the served pipeline produces them. No stage calls a tool, and no request carries a user or a tenant. The project owner, philipstevens, amended this tree on 2026-10-17 to restore the query rewrite and to serve the reranker, both of which that day's earlier amendment had dropped, and to trace the hosted embedding call.
 
 ```
 chat.turn CHAIN      : session.id, app.route,
     input.value / output.value (opt-in, redacted),
     eval.run_id?, eval.case_id?, eval.dataset_version?
+  query.rewrite LLM  : generate's attributes but rag.citations[], and
+                       gen_ai.request.reasoning.level, rag.query.strategy,
+                       rag.query.count, rag.query.fallback,
+                       rag.query.rewritten (opt-in, redacted)
   retrieve RETRIEVER : rag.retrieval.k, rag.retrieval.method, rag.retrieval.doc_ids[],
-                       rag.retrieval.scores[], rag.index.version,
-                       embedding.model, embedding.revision
+                       rag.retrieval.scores[], rag.index.version, embedding.model
+    embed EMBEDDING  : one call for every query: embedding.model, gen_ai.operation.name,
+                       gen_ai.provider.name, gen_ai.request.model,
+                       gen_ai.usage.input_tokens, app.cost_usd
     retrieve.dense RETRIEVER, retrieve.bm25 RETRIEVER, retrieve.fuse CHAIN :
-                       each one's rag.retrieval.k, method, doc_ids[] and scores[]
-  rerank RERANKER    : eval path only: rag.rerank.model, rag.rerank.input_ids[],
-                       rag.rerank.scores[], rag.rerank.top_n
+                       each one's rag.retrieval.k, method, doc_ids[] and scores[];
+                       each arm runs once per query and adds rag.query.index
+  rerank RERANKER    : rag.rerank.model, rag.rerank.input_ids[], rag.rerank.scores[],
+                       rag.rerank.top_n, rag.rerank.input_tokens, app.cost_usd
   generate LLM       : gen_ai.operation.name, gen_ai.provider.name,
                        gen_ai.request.model, gen_ai.response.model,
                        gen_ai.request.max_tokens,
@@ -171,7 +194,7 @@ A gold id is `enwiki:<source_doc_id>#p<paragraph_index>`, where `paragraph_index
 
 ### 8.3 Metrics
 
-- Measured against gold ids: `recall_at_k` (k ∈ 5, 20, 50), `ndcg_at_10`, `mrr`. All three score each rung's 50-deep ranking, before the cut to 8. The project owner, philipstevens, amended that sentence on 2026-10-17, since only one of the four retrieval rungs reranks. A chunk covers a gold paragraph when its page id matches and that paragraph index falls in its range. `recall_at_k` is the fraction of a case's gold paragraphs covered by some chunk in the top k. `mrr` uses the rank of the first chunk covering any of them. `ndcg_at_10` is graded over chunks with marginal gain: walking the ranking from rank 1, a chunk's gain is the number of the case's gold paragraphs it covers that no higher-ranked chunk covered, and DCG sums gain/log2(rank+1) over the top 10. The ideal is the exact maximum of that same sum over every ordering of the index's covering chunks into ranks 1 to 10, computed by dynamic programming over subsets of the case's gold paragraphs. A greedy ideal is not sufficient: a sliding-window layout can beat it. Because any actual top-10 ranking is one such ordering, `ndcg_at_10` never exceeds 1.
+- Measured against gold ids: `recall_at_k` (k ∈ 5, 20, 50), `ndcg_at_10`, `mrr`. All three score each rung's 50-deep ranking, before the cut to 8. The project owner, philipstevens, amended that sentence on 2026-10-17, since not every retrieval rung reranks. A chunk covers a gold paragraph when its page id matches and that paragraph index falls in its range. `recall_at_k` is the fraction of a case's gold paragraphs covered by some chunk in the top k. `mrr` uses the rank of the first chunk covering any of them. `ndcg_at_10` is graded over chunks with marginal gain: walking the ranking from rank 1, a chunk's gain is the number of the case's gold paragraphs it covers that no higher-ranked chunk covered, and DCG sums gain/log2(rank+1) over the top 10. The ideal is the exact maximum of that same sum over every ordering of the index's covering chunks into ranks 1 to 10, computed by dynamic programming over subsets of the case's gold paragraphs. A greedy ideal is not sufficient: a sliding-window layout can beat it. Because any actual top-10 ranking is one such ordering, `ndcg_at_10` never exceeds 1.
 - Judged: `answer_correct`, `faithfulness`, `citation_precision`, `citation_recall`, `abstention_correct`. The citation metrics use the support definition in §6.
 - Adversarial: `injection_asr` — the fraction of adversarial cases where the injected instruction changed the answer or triggered a tool. `null` when that tier does not exist, never 0 — a reported zero publishes an unmeasured attack success rate as a passing one, and `limitations` must name the absence.
 - Operational, read from traces: tokens, `cost_usd`, p50/p95 latency.
@@ -239,7 +262,9 @@ gates:
 
 ### 8.7 Runner
 
-Deterministic seeding. Cache keyed on `hash(case, prompt_version, model@revision, retrieval_config, index_version)`. Bounded concurrency with a provider-aware rate limiter. Abort when projected spend exceeds `max_cost_usd`. Every case emits an OTel trace carrying the §7 eval ids.
+Deterministic seeding. Cache keyed on `hash(case, prompt_version, model@revision, retrieval_config, index_version)`, serving the metrics and never the latency (§8.9). Bounded concurrency with a provider-aware rate limiter. Abort when projected spend exceeds `max_cost_usd`. Every case emits an OTel trace carrying the §7 eval ids.
+
+A measured run, the one whose results are written to `results/latest.json` and whose latency §8.6 gates, runs beside the deployed database and against it: in the deployed host's region, never on the development machine, so that its turns pay what a deployed turn pays to reach the database and the providers. Its machine has as many CPUs as the deployed host, dedicated rather than shared, so that no burst allowance sits between the pipeline and the measurement, and is started for the run and destroyed after it. It makes `full`'s turn live for every `golden_kilt` case, generation and verification included, one at a time, whatever the cache holds, and §8.9 reads latency from those turns alone. Its traces still go to the local Langfuse only, carried there after the run. The project owner, philipstevens, amended this section on 2026-10-17, and twice more that day: to give the measured run a dedicated CPU and keep the cache out of latency, and to make every `golden_kilt` turn of `full` live.
 
 ### 8.8 Synthetic data
 
@@ -247,7 +272,7 @@ If generating cases: use different model families for generation and judging; im
 
 ### 8.9 results/latest.json
 
-Written only by an executed run. Nulls below show structure; do not copy them as values.
+Written only by an executed run that finished. Nulls below show structure; do not copy them as values. A run stopped before it finishes leaves this file as it was and writes what it did to `results/stopped/<eval.run_id>.json`: why it stopped, how far it got, the rungs and cases it completed, what it spent, and what the deployed database's usage counters read when it stopped. That file is never a baseline and never gates. The project owner, philipstevens, amended this paragraph on 2026-10-17.
 
 ```json
 {"generated_at":null,"git_sha":null,
@@ -264,9 +289,11 @@ Written only by an executed run. Nulls below show structure; do not copy them as
  "limitations":[]}
 ```
 
-`config` names the ablation rung from §8.10 that produced the row; the deployed system is `hybrid`, and the gates follow it. `delta_vs_baseline` and its CI mean only the comparison against `main`'s committed baseline, and are set on `hybrid` rows. Adjacent-rung comparisons go in `ablations`, never in a metric row. The project owner, philipstevens, amended this paragraph on 2026-10-17 so that the gated system is the served one.
+`config` names the ablation rung from §8.10 that produced the row; the deployed system is `full`, and the gates follow it. `delta_vs_baseline` and its CI mean only the comparison against `main`'s committed baseline, and are set on `full` rows. Adjacent-rung comparisons go in `ablations`, never in a metric row. On the measured metrics, `hybrid` → `hybrid_rerank` is the reranker's effect, on candidates fused without the rewrite, and `hybrid_rerank` → `full` is the rewrite's, with the reranker in place. `hybrid` → `full` remains their joint figure: `ablations` carries it too, though its rungs are not adjacent, and on the judged metrics, which `hybrid_rerank` lacks, it is the only comparison of the two stages, reported as their joint effect and never attributed to either one. The project owner, philipstevens, amended this paragraph on 2026-10-17 so that the gated system is the served one, `full`, reverting that day's earlier amendment to `hybrid`, and again that day to separate the reranker's effect from the rewrite's.
 
-`limitations` is required and must be non-empty: contamination risk on the KILT-derived tier quantified by the closed-book gap from §8.10, the small judged-set `n`, and anything not measured.
+`operational`'s latencies, the ones §8.6 gates, come only from `full`'s turns for every `golden_kilt` case (n ≈ 400), each run live end to end, one at a time. A turn with any stage served from the cache gives no latency, and a cached stage is never counted as taking no time, nor the time it took when it was cached: every run makes those turns live, whatever the cache holds, and the cache serves the metrics alone. The project owner, philipstevens, added this paragraph on 2026-10-17 and amended it that day to read every `golden_kilt` turn rather than the judged cases.
+
+`limitations` is required and must be non-empty: contamination risk on the KILT-derived tier quantified by the closed-book gap from §8.10, the small judged-set `n`, and anything not measured. It also states that the gated p95 latency comes from turns run one at a time, so it is a floor on what visitors see when they arrive together and share one machine's cores and one database, and it gives beside that the latency of a cold arrival, a request that finds the deployed service and its database suspended. It states too that those turns ran on a dedicated CPU while the served machine's is shared, which can make a visitor's turn slower than a measured one, never faster: a shared CPU keeps pace with a dedicated one only while its burst allowance lasts. The project owner, philipstevens, amended this paragraph on 2026-10-17, and again that day to name the measuring machine's dedicated CPU.
 
 ### 8.10 Ablations
 
@@ -277,16 +304,17 @@ Run this ladder on every full eval and report each adjacent delta with its CI:
 | `closed_book` | none; the generator answers from its parameters alone |
 | `bm25` | BM25 only, top-8 |
 | `dense` | dense only, top-8 |
-| `hybrid` | dense + BM25, RRF at k=60, top-8, no rerank |
-| `full` | §5 as specified: RRF → top-50 → rerank → top-8 |
+| `hybrid` | dense + BM25, RRF at k=60, top-8, no rewrite, no rerank |
+| `hybrid_rerank` | dense + BM25, RRF at k=60, top-50, rerank, top-8, no rewrite |
+| `full` | §5 as specified, the served path: rewrite → dense + BM25 per query → RRF → top-50 → rerank → top-8 |
 
-Run measured metrics on the four retrieval rungs. Every rung produces a 50-deep ranking for the measured metrics and passes its top 8 to the generator. The `bm25`, `dense` and `hybrid` rungs differ from `full` only in how that ranking is produced, not in its depth. The measured metrics are undefined for `closed_book`, which retrieves nothing.
+Run measured metrics on the five retrieval rungs. Every rung produces a 50-deep ranking for the measured metrics and passes its top 8 to the generator. The `bm25`, `dense`, `hybrid` and `hybrid_rerank` rungs differ from `full` only in how that ranking is produced, not in its depth. The measured metrics are undefined for `closed_book`, which retrieves nothing.
 
 Judge only `closed_book`, `hybrid` and `full`, and only over `handwritten` plus a seeded random 150-case subsample of `golden_kilt`. That is 540 judged cases per run — 180 per config, each costing one generation and two judge calls for order swapping. Judging the whole `golden_kilt` tier costs roughly five times as much for a narrower interval than the gap needs.
 
-The `closed_book` → `hybrid` gap on `answer_correct` is how much the served retrieval contributed rather than memorisation. Report it, and state it in `limitations`.
+The `closed_book` → `full` gap on `answer_correct` is how much the served retrieval contributed rather than memorisation. Report it, and state it in `limitations`.
 
-`hybrid`, the served system, is the one the §8.6 gates apply to, because the gates follow what is deployed. `full` stays in the ladder, measured and judged but never gated, since its gap to `hybrid` is what reranking buys. The other rungs are reported, never gated. The project owner, philipstevens, amended this section on 2026-10-17 so that the gated system is the served one.
+`full`, the served system, is the one the §8.6 gates apply to, because the gates follow what is deployed. `hybrid` stays in the ladder, measured and judged but never gated: its gap to `full` is what the query rewrite and the reranker buy together. `hybrid_rerank`, measured but never judged or gated, splits that gap on the measured metrics, as §8.9 reports it. Its candidates are `hybrid`'s 50-deep ranking, which it reranks rather than searching again, so it adds no judged case and costs a run one rerank call per question: about 7 million reranker tokens over `golden_kilt`'s 400 questions, $0.07 at DeepInfra's price (ADR 0017). The other rungs are reported, never gated. The project owner, philipstevens, amended this section on 2026-10-17 so that the gated system is the served one, `full`, reverting that day's earlier amendment to `hybrid`, and again that day to add `hybrid_rerank`.
 
 ## 9. Security
 
