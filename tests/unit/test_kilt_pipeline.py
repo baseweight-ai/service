@@ -1,17 +1,21 @@
 import contextlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import create_autospec
 
 import pytest
 
 from corpora.kilt import PINNED_HEADERS, URL, page_id, pipeline
-from ingest.build_index import Built
+from ingest.build_index import Built, Sample
 from ingest.fetch import fetch
-from tests.integration.test_generation import answering, serving
+from ingest.run_ingest import Ingested
+from tests.integration.test_generation import answering, recording, serving
 from tests.unit.test_embed import embedded
 from tests.unit.test_select_questions import committed
 
 ROOT = Path(__file__).resolve().parents[2]
+DEEPINFRA = "https://api.deepinfra.com/v1/openai/embeddings"
+LISTED = SimpleNamespace(provider="api.deepinfra.com", model="Qwen/Qwen3-Embedding-0.6B")
 
 
 def test_the_committed_caller_passes_the_recorded_cap_seed_and_page_set(monkeypatch):
@@ -21,7 +25,6 @@ def test_the_committed_caller_passes_the_recorded_cap_seed_and_page_set(monkeypa
     pipeline.main()
     gold = {page["page_id"] for q in committed() for page in q["provenance"]}
     assert len(gold) == 733
-    # floor(0.6 * 1,073,741,824 / 111,308) = floor(5,787.95) = 5,787 pages.
     recorder.assert_called_once_with(
         URL, PINNED_HEADERS, page_id, gold=gold, cap=5_787, out=ROOT / "data", seed=0
     )
@@ -30,7 +33,12 @@ def test_the_committed_caller_passes_the_recorded_cap_seed_and_page_set(monkeypa
 def test_the_embedder_is_the_pinned_model_at_deepinfra_behind_the_models_query_prompt(
     monkeypatch,
 ):
-    monkeypatch.setenv("DEEPINFRA_API_KEY", "test-key")
+    lines = (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+    (endpoint,) = [
+        line.split("=", 1)[1] for line in lines if line.startswith("EMBEDDING_ENDPOINT=")
+    ]
+    monkeypatch.setenv("EMBEDDING_ENDPOINT", endpoint)
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
     embedder = pipeline.embedder()
     assert (embedder.endpoint, embedder.provider, embedder.model, embedder.dimensions) == (
         "https://api.deepinfra.com/v1/openai/embeddings",
@@ -45,9 +53,62 @@ def test_the_embedder_is_the_pinned_model_at_deepinfra_behind_the_models_query_p
     )
 
 
-def test_the_embedder_is_refused_without_its_key(monkeypatch):
-    monkeypatch.delenv("DEEPINFRA_API_KEY", raising=False)
-    with pytest.raises(RuntimeError, match="DEEPINFRA_API_KEY"):
+def test_the_embedder_sends_to_the_endpoint_the_environment_names(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    seen = []
+    with serving(answering(embedded([1.0] + [0.0] * 1023), seen=seen)) as url:
+        configured = f"{url}/configured/embeddings"
+        monkeypatch.setenv("EMBEDDING_ENDPOINT", configured)
+        embedder = pipeline.embedder()
+        # Checked before the request, so a wrong endpoint sends nothing. The host is the provider
+        # that the embedding version hashes, so it must follow the endpoint too.
+        assert (embedder.endpoint, embedder.provider) == (configured, "127.0.0.1")
+        embedder.query("where is it?")
+    assert [path for path, _, _ in seen] == ["/configured/embeddings"]
+
+
+@pytest.mark.parametrize(
+    "written, scheme",
+    [
+        ("http://api.deepinfra.com/v1/openai/embeddings", "http://"),
+        # A name resolves wherever its resolver says, so even localhost is not taken as loopback.
+        ("http://localhost:8080/v1/embeddings", "http://"),
+        ("ftp://api.deepinfra.com/v1/openai/embeddings", "ftp://"),
+        ("api.deepinfra.com/v1/openai/embeddings", "no scheme"),
+    ],
+)
+def test_an_endpoint_that_is_not_https_is_refused_before_a_request_holds_the_key(
+    monkeypatch, written, scheme
+):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setenv("EMBEDDING_ENDPOINT", written)
+    authorized, sent = recording(monkeypatch, "ingest.embed")
+    with pytest.raises(RuntimeError, match=f"^EMBEDDING_ENDPOINT uses {scheme}, not https://"):
+        pipeline.embedder().query("where is it?")
+    assert authorized == [] and sent == []
+
+
+@pytest.mark.parametrize("written", [None, "", "  ", "\n"])
+def test_the_embedder_is_refused_when_its_endpoint_is_empty_or_unset(monkeypatch, written):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    if written is None:
+        monkeypatch.delenv("EMBEDDING_ENDPOINT", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_ENDPOINT", written)
+    with pytest.raises(RuntimeError, match="EMBEDDING_ENDPOINT"):
+        pipeline.embedder()
+
+
+@pytest.mark.parametrize("written", [None, "", "  ", "\n"])
+def test_the_embedder_is_refused_when_its_key_is_empty_or_unset(monkeypatch, written):
+    monkeypatch.setenv("EMBEDDING_ENDPOINT", "https://embeddings.invalid/v1/openai/embeddings")
+    # The key's former variable is not read in its place, so a stale environment is refused.
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "stale-key")
+    if written is None:
+        monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDING_API_KEY", written)
+    with pytest.raises(RuntimeError, match="EMBEDDING_API_KEY"):
         pipeline.embedder()
 
 
@@ -55,17 +116,46 @@ def test_the_embedder_is_refused_without_its_key(monkeypatch):
 def test_the_key_goes_out_without_the_whitespace_a_file_or_a_secret_store_leaves_on_it(
     monkeypatch, written
 ):
-    monkeypatch.setenv("DEEPINFRA_API_KEY", written)
+    monkeypatch.setenv("EMBEDDING_API_KEY", written)
     seen = []
     with serving(answering(embedded([1.0] + [0.0] * 1023), seen=seen)) as url:
-        monkeypatch.setattr(pipeline, "EMBEDDING_ENDPOINT", f"{url}/v1/openai/embeddings")
+        monkeypatch.setenv("EMBEDDING_ENDPOINT", f"{url}/v1/openai/embeddings")
         pipeline.embedder().query("where is it?")
     assert [authorization for _, authorization, _ in seen] == ["Bearer test-key"]
 
 
+@pytest.mark.parametrize(
+    "endpoint, table, refusal",
+    [
+        # The service's own table, which lists no embedder at this host.
+        ("https://embeddings.example/v1/embeddings", None, "no probe floor for any model at"),
+        (DEEPINFRA, '["api.deepinfra.com"]\n"other/model" = 0.9\n', "lists api.deepinfra.com but"),
+        # A table that is missing or does not parse approves nothing.
+        (DEEPINFRA, False, "could not be read"),
+        (DEEPINFRA, "[unclosed", "could not be read"),
+    ],
+)
+def test_make_index_refuses_an_embedder_the_service_would_refuse_before_embedding_anything(
+    monkeypatch, tmp_path, endpoint, table, refusal
+):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setenv("EMBEDDING_ENDPOINT", endpoint)
+    if table is not None:
+        monkeypatch.setattr(pipeline, "FLOORS", tmp_path / "probe.toml")
+        if table:
+            pipeline.FLOORS.write_text(table)
+    authorized, sent = recording(monkeypatch, "ingest.embed")
+    monkeypatch.setattr(pipeline, "connect", lambda: contextlib.nullcontext(None))
+    # What the build does first: embed the chunks that lack a vector, here one.
+    monkeypatch.setattr(pipeline, "build_index", lambda conn, used: list(used.documents(["a"])))
+    with pytest.raises(RuntimeError, match=refusal):
+        pipeline.index()
+    assert authorized == [] and sent == []
+
+
 def test_the_build_report_prints_before_the_sample_query_can_fail(monkeypatch, capsys):
     built = Built("e-version", "i-version", 3, 30, 3, 1.0, 2.0)
-    monkeypatch.setattr(pipeline, "embedder", lambda: None)
+    monkeypatch.setattr(pipeline, "embedder", lambda: LISTED)
     monkeypatch.setattr(pipeline, "connect", lambda: contextlib.nullcontext(None))
     monkeypatch.setattr(pipeline, "build_index", lambda conn, embedder: built)
     monkeypatch.setattr(pipeline, "on_disk", lambda conn: 1 << 20)
@@ -75,3 +165,39 @@ def test_the_build_report_prints_before_the_sample_query_can_fail(monkeypatch, c
         pipeline.index()
     # The build committed what it paid for, so its figures are out before the sample is asked.
     assert "embedded 3 chunks, 30 tokens as the provider counted them" in capsys.readouterr().out
+
+
+def test_make_ingest_reports_the_tables_against_sixty_percent_of_the_512_mib_limit(
+    monkeypatch, capsys
+):
+    ingested = Ingested(gold_pages=1, distractor_pages=2, gold_paragraphs=1, tokens=[5, 7])
+    monkeypatch.setattr(pipeline, "connect", lambda: contextlib.nullcontext(None))
+    monkeypatch.setattr(pipeline, "pretrained", lambda model, revision: None)
+    monkeypatch.setattr(pipeline, "run_ingest", lambda *args, **kwargs: ingested)
+    monkeypatch.setattr(pipeline, "on_disk", lambda conn: 256 << 20)
+    pipeline.ingest()
+    # 512 MiB is 536,870,912 bytes, and 60% of it 536,870,912 × 3 // 5 = 322,122,547 bytes,
+    # 307.2 MiB. 256 MiB is 268,435,456 bytes: 268,435,456 / 322,122,547 = 0.8333, so 83.3%.
+    assert (
+        "documents + chunks on disk: 256.0 MiB, 83.3% of the 307.2 MiB budget for the index,"
+        " which is 60% of the 512 MiB storage limit"
+    ) in capsys.readouterr().out
+
+
+def test_make_index_reports_the_index_against_sixty_percent_of_the_512_mib_limit(
+    monkeypatch, capsys
+):
+    built = Built("e-version", "i-version", 0, 0, 0, 0.0, 0.0)
+    sample = Sample([], 1.0, 2.0)
+    monkeypatch.setattr(pipeline, "embedder", lambda: LISTED)
+    monkeypatch.setattr(pipeline, "connect", lambda: contextlib.nullcontext(None))
+    monkeypatch.setattr(pipeline, "build_index", lambda conn, embedder: built)
+    monkeypatch.setattr(pipeline, "on_disk", lambda conn: 256 << 20)
+    monkeypatch.setattr(pipeline, "sample_query", lambda conn, embedder, query: sample)
+    pipeline.index()
+    # 512 MiB is 536,870,912 bytes, and 60% of it 536,870,912 × 3 // 5 = 322,122,547 bytes,
+    # 307.2 MiB. 256 MiB is 268,435,456 bytes: 268,435,456 / 322,122,547 = 0.8333, so 83.3%.
+    assert (
+        "documents + chunks on disk, indexes included: 256.0 MiB, 83.3% of the 307.2 MiB budget"
+        " for the index, which is 60% of the 512 MiB storage limit"
+    ) in capsys.readouterr().out

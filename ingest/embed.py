@@ -6,11 +6,14 @@ to unit length here, so what is stored does not depend on whether the provider n
 
 import contextlib
 import http.client
+import ipaddress
 import json
+import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
 from itertools import batched
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -50,6 +53,61 @@ def send(
     with contextlib.suppress(ValueError):
         return opener.open(request, timeout=timeout)
     raise ValueError(f"{request.full_url} was not called: HTTP refused a value it may not show")
+
+
+def secured(variable: str, url: str) -> str:
+    """`url`, refused unless it is https or plain http to a loopback address reached directly.
+
+    Any other scheme would carry the key beside it in cleartext, so `variable` is refused, naming
+    its scheme, before a client exists to build a request.
+    """
+    try:
+        parts = urlsplit(url)
+        scheme, host = parts.scheme, parts.hostname
+    except ValueError:
+        # A host that does not parse leaves the scheme readable but cannot be shown to be loopback.
+        scheme, host = url.partition(":")[0].lower(), None
+    if scheme == "https" or (scheme == "http" and _direct_loopback(host)):
+        return url
+    shown = f"{scheme}://" if scheme else "no scheme"
+    raise RuntimeError(
+        f"{variable} uses {shown}, not https://; plain http is accepted only for a loopback"
+        " address written as an IP, such as http://127.0.0.1:<port>, and reached without a proxy;"
+        " see .env.example"
+    )
+
+
+def _direct_loopback(host: str | None) -> bool:
+    """Whether `host` is a loopback address, written as one, that urllib reaches without a proxy.
+
+    Only then does plain http stay on the machine: a name resolves wherever the resolver sends it,
+    and urllib hands a plain-http request, key and all, to the proxy the environment names.
+    """
+    try:
+        loopback = ipaddress.ip_address(host or "").is_loopback
+    except ValueError:
+        return False
+    return loopback and (
+        "http" not in urllib.request.getproxies() or bool(urllib.request.proxy_bypass(host))
+    )
+
+
+def floor(provider: str, model: str, floors: Path) -> float:
+    """The probe's floor for `model` at `provider`, refused unless `floors` holds one in [0, 1].
+
+    A table that is missing or does not parse refuses too, so it can never approve an embedder.
+    """
+    try:
+        table = tomllib.loads(floors.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise RuntimeError(f"{floors} could not be read, so it approves no embedder") from error
+    if not isinstance(models := table.get(provider), dict):
+        raise RuntimeError(f"{floors} lists no probe floor for any model at {provider}")
+    if (least := models.get(model)) is None:
+        raise RuntimeError(f"{floors} lists {provider} but no probe floor for {model}")
+    if not isinstance(least, float) or not 0 <= least <= 1:
+        raise RuntimeError(f"{floors} holds no probe floor in [0, 1] for {model} at {provider}")
+    return least
 
 
 def error_detail(error: urllib.error.HTTPError) -> str:

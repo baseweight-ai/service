@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from app import telemetry
 from app.citations import WORD, Bound, bind, labelled
 from app.retrieval import Hit
-from ingest.embed import Unredirected, error_detail, send
+from ingest.embed import Unredirected, error_detail, secured, send
 
 PROMPT = Path(__file__).parent / "prompts" / "generate.txt"
 ATTEMPTS = 2
@@ -340,6 +340,7 @@ class OpenAICompatible:
         values = {name: os.environ.get(name, "").strip() for name in names}
         if missing := [name for name, value in values.items() if not value]:
             raise RuntimeError(f"{', '.join(missing)} not set; see .env.example")
+        secured("LLM_BASE_URL", values["LLM_BASE_URL"])
         return cls(*values.values())
 
     def __call__(self, body: Mapping[str, Any]) -> Any:

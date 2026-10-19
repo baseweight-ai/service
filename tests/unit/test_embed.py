@@ -13,7 +13,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from app.retrieval import dense
 from ingest import embed
-from ingest.embed import Embedder, EmbeddingFailed
+from ingest.embed import Embedder, EmbeddingFailed, secured
 from tests.integration.test_generation import answering, cut_off, serving
 from tests.unit.test_rrf import capture
 
@@ -257,3 +257,48 @@ def test_an_offline_query_can_wait_as_long_as_a_batch_of_documents(monkeypatch):
     monkeypatch.setattr(embed, "OPENER", opener)
     hosted("http://127.0.0.1:9").query("where is it?", timeout=embed.DOCUMENTS_TIMEOUT_S)
     assert opener.timeouts == [60.0]
+
+
+def unproxied(monkeypatch):
+    """Clears the proxy variables urllib reads for plain http, so a test sees only what it sets."""
+    for name in ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.groq.com/openai/v1",
+        "http://127.0.0.1:9/v1",
+        "http://127.8.9.10:9/v1",
+        "http://[::1]:9/v1",
+    ],
+)
+def test_https_and_plain_http_to_a_loopback_address_are_secured(monkeypatch, url):
+    unproxied(monkeypatch)
+    assert secured("LLM_BASE_URL", url) == url
+
+
+def test_plain_http_to_loopback_is_refused_while_an_environment_proxy_would_carry_it(monkeypatch):
+    unproxied(monkeypatch)
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:3128")
+    with pytest.raises(RuntimeError, match="^LLM_BASE_URL uses http://, not https://"):
+        secured("LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    assert secured("LLM_BASE_URL", "http://127.0.0.1:9/v1") == "http://127.0.0.1:9/v1"
+
+
+def test_a_plain_http_url_whose_host_does_not_parse_is_refused_not_crashed():
+    # urlsplit raises ValueError on the unclosed bracket; the rule must answer with its refusal.
+    with pytest.raises(RuntimeError, match="^LLM_BASE_URL uses http://, not https://"):
+        secured("LLM_BASE_URL", "http://[::1/v1")
+
+
+def test_a_refusal_gives_the_loopback_form_that_plain_http_is_accepted_for():
+    with pytest.raises(RuntimeError) as refused:
+        secured("LLM_BASE_URL", "http://localhost:11434/v1")
+    assert str(refused.value) == (
+        "LLM_BASE_URL uses http://, not https://; plain http is accepted only for a loopback"
+        " address written as an IP, such as http://127.0.0.1:<port>, and reached without a"
+        " proxy; see .env.example"
+    )

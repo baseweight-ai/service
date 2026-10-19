@@ -379,7 +379,7 @@ def test_startup_refuses_a_lowest_id_chunk_with_no_stored_vector(tmp_path):
 
 
 def test_the_probe_floor_is_0_999_for_the_pinned_model_at_deepinfra():
-    assert api.floor("api.deepinfra.com", "Qwen/Qwen3-Embedding-0.6B") == 0.999
+    assert api.floor("api.deepinfra.com", "Qwen/Qwen3-Embedding-0.6B", api.FLOORS) == 0.999
 
 
 @pytest.mark.parametrize("written", ['"0.999"', "1", "1.5", "-0.1"])

@@ -6,6 +6,7 @@ import threading
 import time
 import traceback
 import unicodedata
+import urllib.request
 from contextlib import contextmanager
 from dataclasses import replace
 
@@ -132,6 +133,27 @@ def answering(*answers, seen=None):
         handler.wfile.write(reply)
 
     return respond
+
+
+def recording(monkeypatch, module):
+    """Each Authorization header a request is built with, and each URL sent through `module`.
+
+    Sending raises instead, so nothing leaves a test whatever the code under test does.
+    """
+    authorized, sent = [], []
+
+    class Recorded(urllib.request.Request):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            authorized.append(self.get_header("Authorization"))
+
+    def refusing(opener, request, timeout):
+        sent.append(request.full_url)
+        raise ConnectionRefusedError("a test sends nothing")
+
+    monkeypatch.setattr(urllib.request, "Request", Recorded)
+    monkeypatch.setattr(f"{module}.send", refusing)
+    return authorized, sent
 
 
 def hanging_up(handler):
@@ -539,6 +561,27 @@ def test_from_env_names_each_variable_it_needs_that_is_not_set(monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "gen")
     with pytest.raises(RuntimeError, match="^LLM_BASE_URL, LLM_API_KEY, JUDGE_MODEL not set"):
         OpenAICompatible.from_env("JUDGE_MODEL")
+
+
+@pytest.mark.parametrize(
+    "written, scheme",
+    [
+        ("http://api.groq.com/openai/v1", "http://"),
+        # A host that does not parse cannot be shown to be loopback.
+        ("http://[::1/v1", "http://"),
+        ("api.groq.com/openai/v1", "no scheme"),
+    ],
+)
+def test_from_env_refuses_a_base_url_that_is_not_https_before_a_request_holds_the_key(
+    monkeypatch, written, scheme
+):
+    monkeypatch.setenv("LLM_BASE_URL", written)
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "gen")
+    authorized, sent = recording(monkeypatch, "app.generation")
+    with pytest.raises(RuntimeError, match=f"^LLM_BASE_URL uses {scheme}, not https://"):
+        OpenAICompatible.from_env()({"messages": []})
+    assert authorized == [] and sent == []
 
 
 @pytest.mark.parametrize(

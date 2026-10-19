@@ -464,7 +464,7 @@ def test_the_provider_is_named_by_the_host_it_calls(url, name, host, port):
     assert tuple(found[key] for key in keys) == (name, name, host, port)
 
 
-@pytest.mark.parametrize("url", ["http://127.0.0.1:99999/v1", "http://[::1/v1"])
+@pytest.mark.parametrize("url", ["http://127.0.0.1:99999/v1", "https://[::1/v1"])
 def test_a_provider_url_that_does_not_parse_fails_as_the_provider_failing(monkeypatch, url):
     response, spans = served(monkeypatch, base_url=url)
     assert (response.status_code, response.json()["error"]["code"]) == (502, "upstream_error")

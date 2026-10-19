@@ -1,6 +1,8 @@
 """Fetch the KILT subset that ingest indexes, with the arguments that produced it, and ingest it.
 
-BUDGET is the share of the deployed store's STORAGE_LIMIT that CAP was sized to fill.
+BUDGET is the share of the deployed store's STORAGE_LIMIT that the index should stay within, the
+rest kept as headroom; ingest and index report the size on disk as a share of BUDGET, and BUDGET
+as a share of STORAGE_LIMIT.
 """
 
 import json
@@ -11,9 +13,9 @@ from pathlib import Path
 
 from ingest.build_index import build_index, sample_query, sampled
 from ingest.build_index import report as index_report
-from ingest.embed import Embedder
+from ingest.embed import Embedder, floor, secured
 from ingest.fetch import SUBSET, fetch
-from ingest.run_ingest import connect, on_disk, pretrained, report, run_ingest
+from ingest.run_ingest import MIB, connect, on_disk, pretrained, report, run_ingest
 
 from .parse import parse
 from .select import OUT as QUESTIONS
@@ -22,26 +24,29 @@ from .source import PINNED_HEADERS, URL, page_id
 CAP = 5_787
 SEED = 0
 OUT = Path(__file__).parents[2] / "data"
+FLOORS = Path(__file__).parents[2] / "app" / "probe.toml"
 EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 EMBEDDING_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
-EMBEDDING_ENDPOINT = "https://api.deepinfra.com/v1/openai/embeddings"
 
 QUERY_PROMPT = (
     "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
 )
-STORAGE_LIMIT = 1 << 30
+STORAGE_LIMIT = 512 * MIB
 BUDGET = STORAGE_LIMIT * 3 // 5
 
 
 def embedder() -> Embedder:
-    """The hosted embedder for EMBEDDING_MODEL, with the key DEEPINFRA_API_KEY holds.
+    """The hosted embedder for EMBEDDING_MODEL at EMBEDDING_ENDPOINT, keyed by EMBEDDING_API_KEY.
 
-    The key is read without the whitespace around it, such as the line break a file or a secret
-    store can leave, which would otherwise travel inside the request's header.
+    The model is a design choice, pinned here; the endpoint and key are deployment settings. Both
+    are read without the whitespace around them, such as the line break a file or a secret store
+    can leave, which would otherwise travel inside the request.
     """
-    if not (key := os.environ.get("DEEPINFRA_API_KEY", "").strip()):
-        raise RuntimeError("DEEPINFRA_API_KEY is not set; see .env.example")
-    return Embedder(EMBEDDING_ENDPOINT, EMBEDDING_MODEL, QUERY_PROMPT, key)
+    if not (key := os.environ.get("EMBEDDING_API_KEY", "").strip()):
+        raise RuntimeError("EMBEDDING_API_KEY is empty or not set; see .env.example")
+    if not (endpoint := os.environ.get("EMBEDDING_ENDPOINT", "").strip()):
+        raise RuntimeError("EMBEDDING_ENDPOINT is empty or not set; see .env.example")
+    return Embedder(secured("EMBEDDING_ENDPOINT", endpoint), EMBEDDING_MODEL, QUERY_PROMPT, key)
 
 
 def main(out: Path = OUT) -> None:
@@ -65,6 +70,7 @@ def index() -> None:
     question = json.loads(QUESTIONS.read_text(encoding="utf-8").splitlines()[0])
     gold = {page["page_id"]: set(page["paragraph_ids"]) for page in question["provenance"]}
     hosted = embedder()
+    floor(hosted.provider, hosted.model, FLOORS)
     with connect() as conn:
         built = build_index(conn, hosted)
         # The build has committed what it paid for, so its figures print before the sample can fail.

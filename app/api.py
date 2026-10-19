@@ -13,7 +13,6 @@ import re
 import subprocess
 import threading
 import time
-import tomllib
 import unicodedata
 import urllib.error
 import uuid
@@ -51,6 +50,7 @@ from app.generation import (
 from app.retrieval import Corpus, CorpusCache, Hit, Ranking, hybrid, prompt_chunks
 from app.verification import JudgeFailed, JudgeTruncated, Verification, verify
 from ingest.build_index import PROMPT_CHUNKS, versions
+from ingest.embed import floor
 
 PIPELINE = "hybrid"
 ROUTE = "/v1/chat"
@@ -559,14 +559,6 @@ def create_app(settings: Settings, stages: Stages) -> FastAPI:
 
     app.openapi = partial(contract, app)
     return app
-
-
-def floor(provider: str, model: str, floors: Path = FLOORS) -> float:
-    """The probe's floor for `model` at `provider`, refused unless `floors` holds one in [0, 1]."""
-    least = tomllib.loads(floors.read_text(encoding="utf-8")).get(provider, {}).get(model)
-    if not isinstance(least, float) or not 0 <= least <= 1:
-        raise RuntimeError(f"{floors} holds no probe floor in [0, 1] for {model} at {provider}")
-    return least
 
 
 def lowest(conn: psycopg.Connection) -> tuple[str, str | None]:
