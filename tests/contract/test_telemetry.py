@@ -25,15 +25,16 @@ from tests.contract.fakes import GENERATOR, JUDGE, SETTINGS
 from tests.contract.test_errors import SECRET, logged
 from tests.contract.test_service import ENVIRONMENT
 from tests.integration.test_generation import FORD, MILL, answering, reply, serving
-from tests.integration.test_index import Fake
+from tests.integration.test_index import INDEX_VERSION, Fake
 
 QUESTION = "Where did Larkmoor grow up?"
-FORDED = (11, "7", 0, 2, f"Larkmoor > History.\n{FORD}", "v1")
-MILLED = (12, "7", 2, 4, f"Larkmoor > Industry.\n{MILL}", "v1")
+# Every chunk carries the index version the live wiring's fake embedder implies.
+FORDED = (11, "7", 0, 2, f"Larkmoor > History.\n{FORD}", INDEX_VERSION)
+MILLED = (12, "7", 2, 4, f"Larkmoor > Industry.\n{MILL}", INDEX_VERSION)
 ROWS = {
     retrieval.DENSE: [(*FORDED, 0.9), (*MILLED, 0.8)],
     retrieval.BM25: [(*MILLED, 2.0), (*FORDED, 1.5)],
-    retrieval.CORPUS_KEY: [("v1", 11, 12)],
+    retrieval.CORPUS_KEY: [(INDEX_VERSION, 11, 12)],
     retrieval.CORPUS: [(2, 9.0)],
     db.TITLES: [("7", "Larkmoor")],
 }
@@ -51,6 +52,7 @@ ANSWERS = ((200, json.dumps(GENERATED).encode()), (200, json.dumps(JUDGED).encod
 TREE = [
     ("chat.turn", None),
     ("retrieve", "chat.turn"),
+    ("embed", "retrieve"),
     ("retrieve.dense", "retrieve"),
     ("retrieve.bm25", "retrieve"),
     ("retrieve.fuse", "retrieve"),
@@ -166,6 +168,7 @@ def test_every_span_carries_openinference_and_each_genai_operation_gen_ai_too(mo
     assert {name: found["openinference.span.kind"] for name, found in attributes.items()} == {
         "chat.turn": "CHAIN",
         "retrieve": "RETRIEVER",
+        "embed": "EMBEDDING",
         "retrieve.dense": "RETRIEVER",
         "retrieve.bm25": "RETRIEVER",
         "retrieve.fuse": "CHAIN",
@@ -177,6 +180,7 @@ def test_every_span_carries_openinference_and_each_genai_operation_gen_ai_too(mo
     assert {name: found.get("gen_ai.operation.name") for name, found in attributes.items()} == {
         "chat.turn": "invoke_workflow",
         "retrieve": "retrieval",
+        "embed": "embeddings",
         "retrieve.dense": "retrieval",
         "retrieve.bm25": "retrieval",
         "retrieve.fuse": None,
@@ -188,14 +192,15 @@ def test_every_span_carries_openinference_and_each_genai_operation_gen_ai_too(mo
 
 def test_each_call_to_another_service_is_a_client_span_and_every_other_span_internal(monkeypatch):
     _, spans = served(monkeypatch)
-    # The provider's model for generate and each judge, and Postgres for each retrieval arm.
-    calls = {"generate", "judge", "retrieve.dense", "retrieve.bm25"}
+    # The provider's model for generate and each judge, the embedding endpoint for the query's
+    # vector, and Postgres for each retrieval arm.
+    calls = {"generate", "judge", "embed", "retrieve.dense", "retrieve.bm25"}
     assert {name: span.kind for name, span in named(spans).items()} == {
         name: SpanKind.CLIENT if name in calls else SpanKind.INTERNAL for name, _ in TREE
     }
 
 
-def test_the_query_is_embedded_in_process_under_retrieve_not_in_the_dense_arm(monkeypatch):
+def test_the_query_is_embedded_once_under_retrieve_not_in_the_dense_arm(monkeypatch):
     embedded_under = []
     query = Fake.query
 
@@ -204,9 +209,12 @@ def test_the_query_is_embedded_in_process_under_retrieve_not_in_the_dense_arm(mo
         return query(self, text)
 
     monkeypatch.setattr(Fake, "query", watched)
-    served(monkeypatch)
-    # The first is the warm-up as the stages are built, under no span.
-    assert embedded_under == [None, "retrieve"]
+    _, spans = served(monkeypatch)
+    names = {span.context.span_id: span.name for span in spans}
+    # Nothing warms a hosted embedder as the stages are built, so the turn's query is the only one,
+    # embedded in a span of its own under retrieve, beside the dense arm rather than inside it.
+    assert embedded_under == ["embed"]
+    assert names[named(spans)["embed"].parent.span_id] == "retrieve"
 
 
 def test_the_turn_names_its_workflow_route_and_session(monkeypatch):
@@ -230,7 +238,7 @@ def test_retrieval_records_its_ranking_and_embedder_under_both_conventions(monke
         "gen_ai.retrieval.top_k": 50,
         "rag.retrieval.k": 50,
         "rag.retrieval.doc_ids": ("11", "12"),
-        "rag.index.version": "v1",
+        "rag.index.version": INDEX_VERSION,
         "embedding.model": Fake().model,
         "embedding.model_name": Fake().model,
     }
@@ -387,6 +395,21 @@ def test_a_failure_is_recorded_by_type_and_frames_as_the_log_records_it(monkeypa
         assert SECRET not in span.to_json()
 
 
+@pytest.mark.parametrize(
+    ("answers", "called"), [(FAILING, "generate"), ((ANSWERS[0], *FAILING), "judge")]
+)
+def test_a_client_span_records_the_status_of_the_error_response_that_failed_it(
+    monkeypatch, answers, called
+):
+    response, spans = served(monkeypatch, answers=answers)
+    assert response.status_code == 502
+    by_name = named(spans)
+    # The provider answered 500 to the call. The turn failed with the service's own 502 and is no
+    # client span, so it carries no status of the provider's.
+    assert by_name[called].attributes["http.response.status_code"] == 500
+    assert "http.response.status_code" not in by_name["chat.turn"].attributes
+
+
 def test_no_question_or_answer_is_recorded_unless_capture_is_opted_into(monkeypatch):
     _, spans = served(monkeypatch)
     for span in spans:
@@ -455,7 +478,7 @@ def test_a_span_ends_and_stops_being_current_even_when_marking_it_failed_raises(
         __name__
     )
 
-    def broken(span, error):
+    def broken(span, error, client):
         raise RuntimeError("marking failed")
 
     monkeypatch.setattr(telemetry, "failed", broken)

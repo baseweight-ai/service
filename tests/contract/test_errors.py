@@ -11,6 +11,7 @@ import anyio
 import pytest
 from psycopg.rows import dict_row, tuple_row
 
+from app import api, retrieval
 from app.api import create_app
 from app.db import Index
 from app.generation import (
@@ -24,6 +25,7 @@ from app.generation import (
 from app.verification import JudgeFailed, JudgeTruncated
 from tests.contract.fakes import HITS, ORIGIN, QUESTION, SETTINGS, Service, client, posted
 from tests.integration.test_generation import serving
+from tests.unit.test_rrf import capture
 
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 SECRET = "detail-the-caller-must-not-see"
@@ -282,13 +284,20 @@ def test_a_connection_not_in_autocommit_with_tuple_rows_is_refused_and_closed(co
 
 
 @pytest.mark.parametrize(
-    "ranking",
-    [[HITS[0], replace(HITS[1], index_version="v2")], [replace(HITS[0], index_version=None)], []],
+    "changes",
+    [
+        {"ranking": [HITS[0], replace(HITS[1], index_version="v2")]},
+        {"ranking": [replace(HITS[0], index_version=None)]},
+        {"ranking": []},
+        {"implied": "v2"},
+    ],
+    ids=["two-versions", "no-version", "no-chunks", "not-implied"],
 )
-def test_a_chat_over_an_index_not_built_under_one_version_is_internal_and_unpaid(ranking):
-    service = Service(ranking=ranking)
+def test_a_chat_over_an_index_its_embedder_cannot_serve_is_internal_and_unpaid(changes):
+    service = Service(**changes)
     enveloped(posted(service), 500, "internal")
     assert service.prompts == []
+    assert all(c.closed for c in service.connections)
 
 
 def test_health_over_an_index_not_built_under_one_version_is_internal():
@@ -313,3 +322,19 @@ def test_a_prompt_chunk_whose_page_has_no_title_is_refused_before_anything_is_pa
     service = Service(pages={"7": "Larkmoor"})
     enveloped(posted(service), 500, "internal")
     assert service.prompts == []
+
+
+def test_a_version_refusal_names_what_the_ranking_carried_and_the_embedder_implies(monkeypatch):
+    exporter = capture(monkeypatch)
+    monkeypatch.setattr(api, "TRACER", retrieval.TRACER)
+    # Every chunk of the fake ranking carries v1; the embedder implies v2.
+    enveloped(posted(Service(implied="v2")), 500, "internal")
+    [turn] = exporter.get_finished_spans()
+    carried, implied = (
+        turn.attributes.get(f"rag.index.{name}") for name in ("carried_versions", "implied_version")
+    )
+    assert (carried, implied) == (("v1",), "v2")
+    with pytest.raises(
+        api.Unservable, match=r"carries versions \['v1'\], but the embedder implies v2"
+    ):
+        api.matched({"v1"}, "v2")

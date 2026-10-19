@@ -1,19 +1,26 @@
 """The live wiring: what it reports is read from what it runs, and its database stages."""
 
+import math
 import os
 import subprocess
 import threading
+from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+from fastapi import FastAPI
 from psycopg.rows import tuple_row
 from starlette.testclient import TestClient
 
 from app import api, db
 from app.api import Settings, configured, create_app, live, opened, revision
 from app.db import Index
+from ingest.embed import EmbeddingFailed
 from ingest.run_ingest import INSERT_DOCUMENT
-from tests.integration.test_index import Fake
+from tests.contract.fakes import Connection, Service
+from tests.integration.test_index import Fake, embedding_recipe, index_recipe, sha, unit
 from tests.integration.test_retrieval import restamp, temporary, write
 
 SHA = "89abcdef0123456789abcdef0123456789abcdef"
@@ -43,9 +50,7 @@ def settings():
 
 
 class Gate:
-    """An embedder or statistics call recording each entry and exit, holding "first" inside."""
-
-    model, revision = "gated/embedder", "r1"
+    """A statistics call recording each entry and exit, holding "first" inside."""
 
     def __init__(self):
         self.inside, self.released, self.order = threading.Event(), threading.Event(), []
@@ -56,8 +61,6 @@ class Gate:
             self.inside.set()
             self.released.wait(HELD_S)
         self.order.append(f"{name} out")
-
-    query = __call__
 
     def race(self, call):
         """The entries and exits when `call` is made twice at once, the first held inside."""
@@ -179,18 +182,13 @@ def test_a_repository_git_cannot_read_stops_the_start_with_gits_own_reason(tmp_p
     assert reason in str(refused.value)
 
 
-def test_the_embedder_is_warmed_by_one_query_before_any_request(environment):
-    gate = Gate()
-    live(lambda: gate)
-    assert len(gate.order) == 2
-
-
-def test_one_request_at_a_time_encodes_a_query(environment):
-    gate = Gate()
-    embedder = live(lambda: gate).embedder
-    # The warm-up's entry and exit, made before any request.
-    del gate.order[:2]
-    assert gate.race(embedder.query) == ["first in", "first out", "second in", "second out"]
+def test_the_live_stages_carry_the_index_version_their_embedder_implies(environment):
+    names = {"provider": "api.example.com", "model": "served/embedder", "dimensions": 8}
+    embedder = Fake(**names)
+    stages = live(lambda: embedder)
+    vectors = sha(embedding_recipe(**names))
+    assert stages.embedder is embedder
+    assert stages.index_version == sha(index_recipe(vectors))
 
 
 def test_one_request_at_a_time_reads_and_stores_the_corpus_statistics(environment, monkeypatch):
@@ -248,3 +246,183 @@ def test_a_transaction_ending_anywhere_moves_the_snapshot_so_the_index_is_read_a
         other.execute("SELECT pg_current_xact_id()")
         # The third chunk awaits its index version, so no version is carried by every chunk.
         assert cache(conn) == Index(None, 1, 3)
+
+
+class Probes:
+    """An embedder at one provider giving every document `vector`, recording what it embeds.
+
+    Each call notes what `closed` reports, then raises the next of `failing` while any is left.
+    """
+
+    provider, model, dimensions = "api.example.com", "served/embedder", 2
+
+    def __init__(self, vector, failing=(), closed=lambda: None):
+        self.vector, self.failing, self.closed = vector, list(failing), closed
+        self.embedded, self.closed_at = [], []
+
+    def documents(self, texts):
+        self.embedded += texts
+        self.closed_at.append(self.closed())
+        if self.failing:
+            raise self.failing.pop(0)
+        yield list(range(len(texts))), np.array([self.vector] * len(texts), np.float32)
+
+
+class Stored(Connection):
+    """A request's connection, answering the probe's read with the lowest-id chunk's `row`."""
+
+    def __init__(self, row):
+        super().__init__(True, tuple_row)
+        self.row = row
+
+    def execute(self, statement):
+        return SimpleNamespace(fetchone=lambda: self.row if statement == api.PROBE else None)
+
+
+TEXT = "Larkmoor > History.\nThe hamlet grew up around a ford."
+
+
+def checks(tmp_path, built="v1", stored="[6, 8]", floor="0.97", fresh=(4, 3), **probes):
+    """`ready` over a fake index built under `built`, its lowest-id chunk storing `stored`.
+
+    The embedder implies v1, raises each of `failing` before giving every document `fresh`, and
+    has `floor` in the floors file. Each wait between its calls goes to `waited`.
+    """
+    floors = tmp_path / "probe.toml"
+    floors.write_text(f'["api.example.com"]\n"served/embedder" = {floor}\n')
+    conn = Stored((TEXT, stored))
+    embedder = Probes(list(fresh), probes.get("failing", ()), lambda: conn.closed)
+    service = Service(index=Index(built, 1, 1), embedder=embedder)
+    stages = replace(service.stages(), connect=lambda: conn)
+    return partial(api.ready, stages, floors, probes.get("waited", []).append), embedder, conn
+
+
+@pytest.mark.parametrize(
+    ("built", "refusal"),
+    [
+        ("v2", r"\['v2'\], but the embedder implies v1"),
+        (None, r"\['None'\], but the embedder implies v1"),
+    ],
+)
+def test_startup_refuses_an_index_its_embedder_does_not_imply_before_any_paid_call(
+    tmp_path, built, refusal
+):
+    check, embedder, conn = checks(tmp_path, built=built)
+    with pytest.raises(api.Unservable, match=refusal):
+        check()
+    assert (embedder.embedded, conn.closed) == ([], True)
+
+
+def test_startup_refuses_a_probe_below_its_floor_and_starts_at_the_floor(tmp_path):
+    # [4, 3] . [6, 8] = 24 + 24 = 48 over |[4, 3]| |[6, 8]| = 5 x 10 = 50: a cosine of 0.96. The
+    # stored side is ten units long, so only a cosine that normalises both sides reads 0.96.
+    waited = []
+    check, embedder, _ = checks(tmp_path, floor="0.97", waited=waited)
+    with pytest.raises(RuntimeError, match="0.960000"):
+        check()
+    # A cosine below the floor is a finding, so it refuses after one call, with no wait.
+    assert (embedder.embedded, waited) == ([TEXT], [])
+    check, _, _ = checks(tmp_path, floor="0.96")
+    assert check() == pytest.approx(0.96)
+
+
+def test_a_failed_probe_call_is_made_again_after_each_wait_until_one_completes(tmp_path):
+    waited = []
+    failing = [TimeoutError("timed out"), EmbeddingFailed("answered 503", status=503)]
+    check, embedder, _ = checks(tmp_path, floor="0.96", failing=failing, waited=waited)
+    assert check() == pytest.approx(0.96)
+    # Two failed calls, then one that completes: the first two waits of 2, 4, 8 and 16 s, and
+    # every call made with the request's connection already closed.
+    assert (embedder.embedded, waited, embedder.closed_at) == ([TEXT] * 3, [2.0, 4.0], [True] * 3)
+
+
+@pytest.mark.parametrize(
+    ("failure", "named"),
+    [
+        (lambda: EmbeddingFailed("answered 503", status=503), "EmbeddingFailed, status 503$"),
+        (lambda: TimeoutError("timed out"), "with TimeoutError$"),
+    ],
+    ids=["error-status", "timeout"],
+)
+def test_a_probe_call_that_never_completes_refuses_the_start_as_unverified(
+    tmp_path, failure, named
+):
+    waited = []
+    check, embedder, _ = checks(tmp_path, failing=[failure() for _ in range(5)], waited=waited)
+    with pytest.raises(api.Unverified, match=f"unverified, not found wrong.*{named}"):
+        check()
+    # Five calls, the four waits between them, and then the refusal, which names no fidelity fault.
+    assert (len(embedder.embedded), waited) == (5, [2.0, 4.0, 8.0, 16.0])
+
+
+def test_startup_refuses_a_probe_whose_cosine_is_not_a_number(tmp_path):
+    # NaN is neither below the floor nor at it, so only a test for at or above it refuses NaN.
+    check, embedder, _ = checks(tmp_path, fresh=(math.nan, 3))
+    with pytest.raises(RuntimeError, match="cosine of nan"):
+        check()
+    assert embedder.embedded == [TEXT]
+
+
+def test_startup_refuses_an_embedder_with_no_floor_before_it_reads_or_embeds(tmp_path):
+    check, embedder, conn = checks(tmp_path)
+    (tmp_path / "probe.toml").write_text('["api.example.com"]\n"another/model" = 0.999\n')
+    with pytest.raises(RuntimeError, match="no probe floor"):
+        check()
+    assert (embedder.embedded, conn.closed) == ([], False)
+
+
+def test_startup_refuses_a_lowest_id_chunk_with_no_stored_vector(tmp_path):
+    check, embedder, _ = checks(tmp_path, stored=None)
+    with pytest.raises(RuntimeError, match="no stored vector"):
+        check()
+    assert embedder.embedded == []
+
+
+def test_the_probe_floor_is_0_999_for_the_pinned_model_at_deepinfra():
+    assert api.floor("api.deepinfra.com", "Qwen/Qwen3-Embedding-0.6B") == 0.999
+
+
+@pytest.mark.parametrize("written", ['"0.999"', "1", "1.5", "-0.1"])
+def test_a_floor_that_is_not_a_float_in_0_to_1_is_refused(tmp_path, written):
+    floors = tmp_path / "probe.toml"
+    floors.write_text(f'["api.example.com"]\n"served/embedder" = {written}\n')
+    with pytest.raises(RuntimeError, match="no probe floor"):
+        api.floor("api.example.com", "served/embedder", floors)
+
+
+def test_the_service_starts_only_once_its_checks_pass(environment, monkeypatch):
+    stages, checked = Service().stages(), []
+    monkeypatch.setattr(api, "revision", lambda: SHA)
+    monkeypatch.setattr(api.telemetry, "install", lambda git_sha: None)
+    monkeypatch.setattr(api, "live", lambda load: stages)
+    monkeypatch.setattr(api, "ready", checked.append)
+    launch = partial(api.launched, "fixture-corpus", "Fixture text.", lambda *_: "", Fake)
+    assert isinstance(launch(), FastAPI) and checked == [stages]
+
+    def refusing(stages):
+        raise api.Unservable("the index is built under another version")
+
+    monkeypatch.setattr(api, "ready", refusing)
+    with pytest.raises(api.Unservable):
+        launch()
+
+
+@pytest.mark.db
+def test_the_probe_compares_the_lowest_id_chunk_with_its_own_stored_vector():
+    with db.connect() as conn, conn.transaction(force_rollback=True):
+        temporary(conn, "chunks")
+        write(conn, ["first", "second"])
+        # c2 stores another text's vector, which nothing embedding "second" comes near.
+        for page, text in (("c1", "first"), ("c2", "other")):
+            conn.execute(
+                "UPDATE chunks SET embedding = %s::halfvec WHERE source_doc_id = %s",
+                (unit(text).tolist(), page),
+            )
+        assert api.probed(Fake(), *api.lowest(conn), 0.999, [].append) == pytest.approx(
+            1.0, abs=1e-6
+        )
+
+
+def test_the_database_url_is_read_without_the_whitespace_around_it(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", " postgresql://app@db/service\n")
+    assert db.url() == "postgresql://app@db/service"

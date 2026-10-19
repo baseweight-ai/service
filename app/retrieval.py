@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 import psycopg
 from opentelemetry import trace
@@ -17,10 +17,8 @@ from psycopg.rows import tuple_row
 
 from app import telemetry
 from ingest.build_index import HNSW_EF_SEARCH, PROMPT_CHUNKS, RERANK_CANDIDATES, RRF_K
+from ingest.embed import Embedder, EmbeddingFailed
 from ingest.run_ingest import TEXT_SEARCH_CONFIG
-
-if TYPE_CHECKING:
-    from ingest.embed import Embedder
 
 BM25_K1 = 1.2
 BM25_B = 0.75
@@ -158,8 +156,36 @@ class CorpusCache:
         return self._corpus
 
 
+def _embedding(embedder: Embedder) -> dict[str, str]:
+    """The embedding model's attributes under both conventions."""
+    return dict.fromkeys(("embedding.model", "embedding.model_name"), embedder.model)
+
+
+def _vector(query: str, embedder: Embedder) -> list[float]:
+    """`query`'s vector, from one embedding call traced as a client span of its own.
+
+    A call that fails records why: the status of an error response, as every client span does, or
+    the check that refused the reply. A timeout or a lost connection is named by its error type, and
+    either way the span's duration is how long the call took.
+    """
+    called = {
+        **_embedding(embedder),
+        "gen_ai.operation.name": "embeddings",
+        "gen_ai.provider.name": telemetry.provider_named(embedder.provider),
+        "gen_ai.request.model": embedder.model,
+    }
+    with telemetry.span(TRACER, "embed", "EMBEDDING", called, trace.SpanKind.CLIENT) as span:
+        try:
+            vector = embedder.query(query)
+        except EmbeddingFailed as error:
+            if error.refusal is not None:
+                span.set_attribute("app.embedding.refusal", error.refusal)
+            raise
+    return vector.tolist()
+
+
 def dense(
-    conn: psycopg.Connection, query: str, embedder: "Embedder", k: int = RERANK_CANDIDATES
+    conn: psycopg.Connection, query: str, embedder: Embedder, k: int = RERANK_CANDIDATES
 ) -> Ranking:
     """The `k` chunks whose embeddings are nearest `query`'s, scored by cosine similarity.
 
@@ -168,7 +194,7 @@ def dense(
     """
     if k > HNSW_EF_SEARCH:
         raise ValueError(f"k = {k} is deeper than hnsw.ef_search = {HNSW_EF_SEARCH} can return")
-    embedding = embedder.query(query).tolist()
+    embedding = _vector(query, embedder)
     with telemetry.span(
         TRACER, "retrieve.dense", "RETRIEVER", _searched("dense", k), trace.SpanKind.CLIENT
     ) as span:
@@ -282,9 +308,9 @@ def hybrid(
     query: str,
     *,
     conn: psycopg.Connection,
-    embedder: "Embedder",
+    embedder: Embedder,
     statistics: Callable[[psycopg.Connection], Corpus],
-    dense: Callable[[psycopg.Connection, str, "Embedder"], Ranking] = dense,
+    dense: Callable[[psycopg.Connection, str, Embedder], Ranking] = dense,
     bm25: Callable[[psycopg.Connection, str, Corpus], Ranking] = bm25,
     fuse: Callable[[Sequence[Sequence[Hit]]], Ranking] = rrf,
 ) -> Ranking:
@@ -293,12 +319,7 @@ def hybrid(
     Both arms and the statistics are read in one transaction that first takes ACCESS SHARE on
     `chunks`, so a reingest's TRUNCATE or a rebuild's DROP INDEX waits rather than lands between.
     """
-    setup = {
-        **_searched("hybrid", RERANK_CANDIDATES),
-        "embedding.model": embedder.model,
-        "embedding.model_name": embedder.model,
-        "embedding.revision": embedder.revision,
-    }
+    setup = {**_searched("hybrid", RERANK_CANDIDATES), **_embedding(embedder)}
     with telemetry.span(TRACER, "retrieve", "RETRIEVER", setup) as span:
         with conn.transaction():
             conn.execute("LOCK TABLE chunks IN ACCESS SHARE MODE")
@@ -313,10 +334,10 @@ def retrieve(
     query: str,
     *,
     conn: psycopg.Connection,
-    embedder: "Embedder",
+    embedder: Embedder,
     scorer: Scorer,
     statistics: Callable[[psycopg.Connection], Corpus],
-    dense: Callable[[psycopg.Connection, str, "Embedder"], Ranking] = dense,
+    dense: Callable[[psycopg.Connection, str, Embedder], Ranking] = dense,
     bm25: Callable[[psycopg.Connection, str, Corpus], Ranking] = bm25,
     fuse: Callable[[Sequence[Sequence[Hit]]], Ranking] = rrf,
     rerank: Callable[[str, Sequence[Hit], Scorer], Ranking] = rerank,

@@ -3,14 +3,13 @@
 Run as `uvicorn --factory corpora.kilt.service:create`.
 """
 
-from functools import partial
 from urllib.parse import quote
 
 from fastapi import FastAPI
 
 from app.api import launched
 
-from .pipeline import EMBEDDING_MODEL, EMBEDDING_REVISION
+from .pipeline import embedder
 
 CORPUS = "kilt-wikipedia"
 
@@ -30,9 +29,5 @@ def page_url(source_doc_id: str, title: str) -> str:
 
 
 def create() -> FastAPI:
-    """The API over the real stages and the embedder that sized the chunks, about 3 GB loaded."""
-    from ingest.embed import Embedder
-
-    return launched(
-        CORPUS, ATTRIBUTION, page_url, partial(Embedder, EMBEDDING_MODEL, EMBEDDING_REVISION)
-    )
+    """The API over the real stages, embedding queries as the KILT pipeline embeds the index."""
+    return launched(CORPUS, ATTRIBUTION, page_url, embedder)

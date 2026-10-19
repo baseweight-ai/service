@@ -340,3 +340,9 @@ def test_a_reingest_whose_write_fails_leaves_the_row_counts_unchanged(ingested, 
         run_ingest(subset, parse, tokenize, gold={}, conn=ingested, replace=True)
     # The fixture's 12 pages and 5 + 11 = 16 chunks, not the 0 and 0 the emptying left.
     assert totals(ingested) == (12, 16)
+
+
+def test_the_owner_url_is_connected_without_the_whitespace_around_it(monkeypatch):
+    monkeypatch.setenv("OWNER_DATABASE_URL", "postgresql://owner@db/service\r\n")
+    monkeypatch.setattr(psycopg, "connect", lambda url, autocommit: url)
+    assert connect() == "postgresql://owner@db/service"

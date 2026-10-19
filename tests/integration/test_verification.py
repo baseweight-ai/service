@@ -28,7 +28,7 @@ from app.verification import (
     overlap,
     verify,
 )
-from corpora.kilt.pipeline import EMBEDDING_MODEL, EMBEDDING_REVISION
+from corpora.kilt.pipeline import embedder
 from tests.integration.test_generation import (
     CHUNKS,
     FORD,
@@ -342,6 +342,11 @@ def test_the_real_judge_passes_a_correct_citation_and_flags_a_miscited_one(
     # are all in c2 (3/3). Of larkmoor, grew, around and mill, c1 holds three (3/4); of mill,
     # closed and 1901, c2 holds all three (3/3). Every citation is the judge's to decide.
     assert all(share >= OVERLAP_FLOOR for share in result.overlaps)
+    # Known nondeterministic, since nothing pins a sampled judge, temperature 0 included, but this
+    # fixture is stable as measured: on 2026-10-18 twenty runs of each gave exactly these verdicts,
+    # no flip in 40. The flips seen before came from another claim and chunk. A failure may still
+    # be a flip, so measure the rate again before changing what this asserts; exact verdicts are
+    # kept because the denied claim in the miscited fixture is what the judge exists to catch.
     assert (result.supported, result.ratio) == (supported, ratio)
 
 
@@ -349,13 +354,9 @@ def test_the_real_judge_passes_a_correct_citation_and_flags_a_miscited_one(
 @pytest.mark.network
 def test_a_second_real_query_reports_a_supported_ratio():
     """The second committed question, retrieved hybrid top 8, answered, then verified."""
-    # Imported here so the tests that run without the model do not load torch.
-    from ingest.embed import Embedder
-
     question = committed()[1]["question"]
     with db.connect() as conn:
-        embedder = Embedder(EMBEDDING_MODEL, EMBEDDING_REVISION)
-        fused = hybrid(question, conn=conn, embedder=embedder, statistics=corpus)
+        fused = hybrid(question, conn=conn, embedder=embedder(), statistics=corpus)
     generation = generate(
         question, prompt_chunks(fused), Recording(OpenAICompatible.from_env(), "generator")
     )

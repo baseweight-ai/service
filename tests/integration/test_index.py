@@ -13,15 +13,16 @@ from ingest.build_index import (
     embedding_version,
     index_version,
     sample_query,
+    versions,
 )
 from ingest.chunk import CHUNKER_VERSION
-from ingest.embed import batches
 from ingest.run_ingest import INSERT_CHUNK, connect, run_ingest
 from tests.integration.test_ingest import SOURCE
 from tests.unit.test_chunk import tokenize
 
 MODEL = "Qwen/Qwen3-Embedding-0.6B"
-REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+PROVIDER = "api.deepinfra.com"
+DIMENSIONS = 1_024
 CORPUS_CHUNKS = 29_907
 
 
@@ -29,11 +30,11 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def embedding_recipe(chunker_version="1", model=MODEL, revision=REVISION, precision="float32"):
+def embedding_recipe(chunker_version="1", provider=PROVIDER, model=MODEL, dimensions=DIMENSIONS):
     """Everything that determines a vector, as compact JSON with its keys sorted."""
     return (
-        f'{{"chunker_version":"{chunker_version}","embedding_model":"{model}",'
-        f'"embedding_precision":"{precision}","embedding_revision":"{revision}"}}'
+        f'{{"chunker_version":"{chunker_version}","embedding_dimensions":{dimensions},'
+        f'"embedding_model":"{model}","embedding_provider":"{provider}"}}'
     )
 
 
@@ -46,9 +47,9 @@ def index_recipe(embedding_version, hnsw_m=16, hnsw_ef_construction=64, hnsw_ef_
     )
 
 
-# Chunker version 1, the pinned model and revision and the weights in float32; then that
-# embedding version and HNSW built with m = 16 and ef_construction = 64 and searched with
-# ef_search = 100.
+# Chunker version 1 and the pinned model at DeepInfra's endpoint, asked for 1,024 dimensions;
+# then that embedding version and HNSW built with m = 16 and ef_construction = 64 and searched
+# with ef_search = 100.
 EMBEDDING_VERSION = sha(embedding_recipe())
 INDEX_VERSION = sha(index_recipe(EMBEDDING_VERSION))
 INDEXES = {
@@ -85,20 +86,26 @@ def unit(text):
 
 
 class Fake:
-    """Embeds a text as a unit vector seeded by its digest, counts texts, calls `during` first."""
+    """Embeds a text as a unit vector seeded by its digest, counts texts, calls `during` first.
 
-    def __init__(self, model=MODEL, revision=REVISION, precision="float32", during=None):
-        self.model, self.revision, self.precision = model, revision, precision
-        self.during, self.embedded = during, 0
+    Its tokens are the characters it embedded. Its vectors have 1,024 dimensions whatever it
+    names, since that is what the column holds.
+    """
+
+    def __init__(self, model=MODEL, provider=PROVIDER, dimensions=DIMENSIONS, during=None):
+        self.model, self.provider, self.dimensions = model, provider, dimensions
+        self.during, self.embedded, self.tokens, self.waited = during, 0, 0, None
 
     def documents(self, texts):
         if self.during:
             self.during()
         for i, text in enumerate(texts):
             self.embedded += 1
+            self.tokens += len(text)
             yield [i], unit(text)[None]
 
-    def query(self, text):
+    def query(self, text, timeout=None):
+        self.waited = timeout
         return unit(text)
 
 
@@ -133,15 +140,15 @@ def plan(conn, query, params=()):
 
 VECTOR_CHANGES = [
     ("chunker_version", "2"),
+    ("provider", "api.example.com"),
     ("model", "Qwen/Qwen3-Embedding-4B"),
-    ("revision", "0" * 40),
-    ("precision", "bfloat16"),
+    ("dimensions", 512),
 ]
 GRAPH_CHANGES = [("hnsw_m", 32), ("hnsw_ef_construction", 128), ("hnsw_ef_search", 40)]
 
 
 def test_the_embedding_version_is_the_sha256_of_what_determines_a_vector():
-    assert embedding_version("1", MODEL, REVISION, "float32") == EMBEDDING_VERSION
+    assert embedding_version("1", PROVIDER, MODEL, DIMENSIONS) == EMBEDDING_VERSION
 
 
 def test_the_index_version_is_the_sha256_of_the_embedding_version_and_the_graph_parameters():
@@ -150,7 +157,12 @@ def test_the_index_version_is_the_sha256_of_the_embedding_version_and_the_graph_
 
 @pytest.mark.parametrize(("key", "value"), VECTOR_CHANGES)
 def test_a_change_to_what_determines_a_vector_gives_new_versions(key, value):
-    inputs = {"chunker_version": "1", "model": MODEL, "revision": REVISION, "precision": "float32"}
+    inputs = {
+        "chunker_version": "1",
+        "provider": PROVIDER,
+        "model": MODEL,
+        "dimensions": DIMENSIONS,
+    }
     changed = embedding_version(**{**inputs, key: value})
     assert changed == sha(embedding_recipe(**{key: value}))
     assert changed != EMBEDDING_VERSION
@@ -165,16 +177,14 @@ def test_a_change_to_a_graph_parameter_gives_a_new_index_version_only(key, value
     assert changed != INDEX_VERSION
 
 
-def test_batches_take_the_longest_texts_first_up_to_the_token_budget():
-    # Longest first: 10 (index 1), 7 (4), 4 (2), 3 (0), 2 (5), 1 (3). Each batch takes as many
-    # texts as fit padded to its first: 12 // 10 = 1, 12 // 7 = 1, 12 // 4 = 3 (lengths 4, 3 and
-    # 2 padded to 3 * 4 = 12), and 12 // 1 = 12 for the one text left.
-    assert batches([3, 10, 4, 1, 7, 2], 12) == [[1], [4], [2, 0, 5], [3]]
+def test_an_embedder_implies_the_versions_of_its_provider_model_and_dimensions():
+    assert versions(Fake()) == (EMBEDDING_VERSION, INDEX_VERSION)
 
 
-def test_a_text_longer_than_the_budget_runs_alone_and_ties_keep_their_order():
-    # 12 // 20 = 0 texts of 20 tokens fit, so it runs alone; then 12 // 5 = 2 texts of 5 a batch.
-    assert batches([5, 20, 5, 5], 12) == [[1], [0, 2], [3]]
+@pytest.mark.parametrize(("key", "value"), VECTOR_CHANGES[1:])
+def test_each_of_an_embedders_names_enters_the_embedding_version_under_its_own_key(key, value):
+    changed = sha(embedding_recipe(**{key: value}))
+    assert versions(Fake(**{key: value})) == (changed, sha(index_recipe(changed)))
 
 
 @pytest.fixture
@@ -198,22 +208,29 @@ def test_the_fixture_is_embedded_stamped_indexed_and_searchable(scratch):
     built = build_index(scratch, fake)
     assert (built.embedding_version, built.index_version) == (EMBEDDING_VERSION, INDEX_VERSION)
     rows = scratch.execute(
-        "SELECT text, embedding::text, embedding_model, embedding_revision, embedding_version,"
+        "SELECT text, embedding::text, embedding_model, embedding_provider, embedding_version,"
         " index_version FROM chunks"
     ).fetchall()
     # Larkmoor makes 5 chunks and each of the other 11 fixture pages 1: 5 + 11 = 16, all new, so
     # all 16 are embedded and stamped.
     assert fake.embedded == built.embedded == built.restamped == len(rows) == 16
+    # The fake counts each text's characters as its tokens, so the build embedded all of theirs.
+    assert built.tokens == sum(len(text) for text, *_ in rows)
     for text, embedding, *stamped in rows:
-        assert stamped == [MODEL, REVISION, EMBEDDING_VERSION, INDEX_VERSION]
+        assert stamped == [MODEL, PROVIDER, EMBEDDING_VERSION, INDEX_VERSION]
         stored = np.array(json.loads(embedding), np.float16)
         assert np.array_equal(stored, unit(text).astype(np.float16))
     assert definitions(scratch) == INDEXES
     # Its own text is the nearest query to Larkmoor's History chunk, [2, 4); all 16 chunks come
     # back, fewer than the 50 asked for.
-    sample = sample_query(scratch, Fake(), "Larkmoor > History.\nThe hamlet grew up around a ford.")
+    sampler = Fake()
+    sample = sample_query(
+        scratch, sampler, "Larkmoor > History.\nThe hamlet grew up around a ford."
+    )
     assert sample.chunks[0] == ("9001", 2, 4)
     assert len(sample.chunks) == 16
+    # The sample query is as offline as the build, so it waits as long as a batch does, 60 s.
+    assert sampler.waited == 60.0
 
 
 @pytest.mark.db
@@ -253,7 +270,7 @@ def test_a_graph_parameter_change_restamps_and_rebuilds_but_embeds_nothing(
 
 @pytest.mark.db
 @pytest.mark.parametrize(("key", "value"), VECTOR_CHANGES[1:])
-def test_a_change_of_model_revision_or_precision_embeds_every_chunk_again(scratch, key, value):
+def test_a_change_of_provider_model_or_dimensions_embeds_every_chunk_again(scratch, key, value):
     build_index(scratch, Fake())
     changed = Fake(**{key: value})
     built = build_index(scratch, changed)
@@ -279,28 +296,29 @@ def test_a_chunk_from_another_chunker_version_fails_the_build(scratch):
 
 
 @pytest.mark.db
-def test_every_chunk_is_embedded_and_stamped_with_the_pinned_model_and_both_versions():
+def test_every_chunk_is_embedded_and_stamped_with_the_pinned_provider_model_and_both_versions():
     with db.connect() as conn:
         rows = conn.execute(
-            "SELECT embedding IS NOT NULL, embedding_model, embedding_revision, embedding_version,"
+            "SELECT embedding IS NOT NULL, embedding_model, embedding_provider, embedding_version,"
             " index_version, count(*) FROM chunks GROUP BY 1, 2, 3, 4, 5"
         ).fetchall()
-    assert [row[:5] for row in rows] == [(True, MODEL, REVISION, EMBEDDING_VERSION, INDEX_VERSION)]
+    assert [row[:5] for row in rows] == [(True, MODEL, PROVIDER, EMBEDDING_VERSION, INDEX_VERSION)]
     assert rows[0][5] > 0
 
 
 @pytest.mark.db
-def test_the_backfilled_corpus_keeps_all_its_embeddings_and_a_build_embeds_none():
+def test_the_whole_corpus_carries_the_current_versions_so_a_build_embeds_none():
     with connect() as conn, conn.transaction(force_rollback=True):
         rows = conn.execute(
             "SELECT embedding IS NOT NULL, embedding_version, index_version, count(*) FROM chunks"
             " GROUP BY 1, 2, 3"
         ).fetchall()
+        # All 29,907 chunks carry the versions of chunker 1, the pinned model at DeepInfra's
+        # endpoint at 1,024 dimensions and HNSW at 16, 64 and 100. Checked before the build,
+        # which would otherwise rewrite every stale row before the transaction rolls back.
+        assert rows == [(True, EMBEDDING_VERSION, INDEX_VERSION, CORPUS_CHUNKS)]
         fake = Fake()
         built = build_index(conn, fake)
-    # All 29,907 chunks carry the versions of chunker 1, the pinned model and revision, float32
-    # and HNSW at 16, 64 and 100, so a build with those inputs embeds and restamps none.
-    assert rows == [(True, EMBEDDING_VERSION, INDEX_VERSION, CORPUS_CHUNKS)]
     assert (fake.embedded, built.embedded, built.restamped) == (0, 0, 0)
 
 

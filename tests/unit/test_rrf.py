@@ -42,7 +42,7 @@ def scores(hits):
 
 
 class FakeEmbedder:
-    model, revision = "fake-embedder", "0" * 40
+    model = "fake-embedder"
 
 
 class FakeConnection:
@@ -209,7 +209,9 @@ def test_fusion_and_reranking_record_spans_beside_and_under_the_retrieve_span(mo
         "hybrid",
     )
     assert hybrid["rag.index.version"] == "v1"
-    assert (hybrid["embedding.model"], hybrid["embedding.revision"]) == ("fake-embedder", "0" * 40)
+    assert hybrid["embedding.model"] == "fake-embedder"
+    # A model behind an API has no revision to record.
+    assert "embedding.revision" not in hybrid
     assert dict(spans["rerank"].attributes) == {
         "openinference.span.kind": "RERANKER",
         "reranker.model_name": "fake-reranker",

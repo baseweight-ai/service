@@ -1,8 +1,8 @@
 """Tracing: one provider exporting every span over OTLP, and spans whose failures carry no text.
 
-A provider's reply and the model's own output pass through exception messages, and either can quote
-the user's question, so a span records an exception by its type and frames alone, as the API's log
-does. A question or answer is recorded only when capture is opted into, and then on the turn alone.
+A provider's reply and the model's output pass through exception messages and can quote the user's
+question, so a span records an exception's type and frames, as the API's log does, and a client span
+an error response's status. A question or answer is recorded only on opt-in, on the turn alone.
 """
 
 import json
@@ -45,11 +45,17 @@ def located(error: BaseException) -> str:
     return "\n".join(lines)
 
 
-def failed(span: Span, error: BaseException) -> None:
-    """Mark `span` failed by `error`: its status, its type and an event holding its frames."""
+def failed(span: Span, error: BaseException, client: bool = False) -> None:
+    """Mark `span` failed by `error`: its status, its type and an event holding its frames.
+
+    A `client` span also records the status of the error response that failed it, where the error
+    carries one, so that a retry can be judged by what the provider answered.
+    """
     kind, module = type(error).__qualname__, type(error).__module__
     qualified = f"{module}.{kind}" if module and module != "builtins" else kind
     span.set_attribute("error.type", kind)
+    if client and isinstance(status := getattr(error, "status", None), int):
+        span.set_attribute("http.response.status_code", status)
     span.set_status(Status(StatusCode.ERROR))
     span.add_event(
         "exception", {"exception.type": qualified, "exception.stacktrace": located(error)}
@@ -71,6 +77,7 @@ class _Spanned:
         attributes: Mapping[str, Any],
         span_kind: SpanKind,
     ):
+        self._client = span_kind is SpanKind.CLIENT
         self._opened = tracer.start_as_current_span(
             name,
             kind=span_kind,
@@ -91,7 +98,7 @@ class _Spanned:
     ) -> bool | None:
         try:
             if isinstance(error, Exception):
-                failed(self._span, error)
+                failed(self._span, error, self._client)
         finally:
             suppress = self._opened.__exit__(kind, error, frames)
         return suppress
@@ -111,6 +118,11 @@ def span(
 def capturing() -> bool:
     """Whether questions and answers are recorded, under the switch the GenAI conventions name."""
     return os.environ.get(CAPTURE, "").strip().lower() == "true"
+
+
+def provider_named(host: str | None) -> str | None:
+    """The provider the conventions name for `host`, or `host` itself where they name none."""
+    return PROVIDERS.get(host, host)
 
 
 def requested(provider: Any, body: Mapping[str, Any], prompt: tuple[str, str]) -> dict[str, Any]:
@@ -145,7 +157,7 @@ def requested(provider: Any, body: Mapping[str, Any], prompt: tuple[str, str]) -
             port = url.port or (HTTPS_PORT if url.scheme == "https" else HTTP_PORT)
         except ValueError:
             return attributes
-        called = PROVIDERS.get(url.hostname, url.hostname)
+        called = provider_named(url.hostname)
         attributes |= dict.fromkeys(("gen_ai.provider.name", "llm.provider"), called)
         attributes["server.address"] = url.hostname
         attributes["server.port"] = port

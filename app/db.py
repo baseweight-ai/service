@@ -30,7 +30,7 @@ class Index:
 
 def url() -> str:
     """The database DATABASE_URL names, refused when it is not set."""
-    if not (named := os.environ.get("DATABASE_URL")):
+    if not (named := os.environ.get("DATABASE_URL", "").strip()):
         raise RuntimeError("DATABASE_URL is not set; see .env.example")
     return named
 

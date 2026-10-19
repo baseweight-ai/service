@@ -4,6 +4,7 @@ import json
 import pickle
 import threading
 import time
+import traceback
 import unicodedata
 from contextlib import contextmanager
 from dataclasses import replace
@@ -24,7 +25,7 @@ from app.generation import (
     usage,
 )
 from app.retrieval import corpus, hybrid, prompt_chunks
-from corpora.kilt.pipeline import EMBEDDING_MODEL, EMBEDDING_REVISION
+from corpora.kilt.pipeline import embedder
 from tests.unit.test_rrf import hit
 from tests.unit.test_select_questions import committed
 
@@ -114,16 +115,21 @@ def serving(respond):
         server.server_close()
 
 
-def answering(*answers):
-    """A loopback responder that reads each request and answers the next status and body."""
+def answering(*answers, seen=None):
+    """A loopback responder that reads each request and answers the next status and body.
+
+    Each request's path, Authorization header and JSON body go to `seen`, when it is given.
+    """
     pending = list(answers)
 
     def respond(handler):
-        handler.rfile.read(int(handler.headers["Content-Length"]))
-        status, body = pending.pop(0)
+        body = handler.rfile.read(int(handler.headers["Content-Length"]))
+        if seen is not None:
+            seen.append((handler.path, handler.headers.get("Authorization"), json.loads(body)))
+        status, reply = pending.pop(0)
         handler.send_response(status)
         handler.end_headers()
-        handler.wfile.write(body)
+        handler.wfile.write(reply)
 
     return respond
 
@@ -474,7 +480,8 @@ def test_a_provider_that_never_answers_times_out_with_no_status(monkeypatch):
     ("base_url", "key", "cause"),
     [
         ("api.example.invalid/v1", "test-key", ValueError),
-        ("http://127.0.0.1:9", "test-key’", UnicodeEncodeError),
+        # Not the UnicodeEncodeError itself, whose arguments hold the whole header, key and all.
+        ("http://127.0.0.1:9", "test-key’", ValueError),
     ],
     ids=["a base url with no scheme", "a key outside latin-1"],
 )
@@ -605,9 +612,6 @@ def test_usage_a_response_does_not_report_is_none_rather_than_zero():
 @pytest.mark.network
 def test_a_real_query_cites_only_chunks_that_exist():
     """The first committed question, retrieved hybrid top 8 and answered by the configured model."""
-    # Imported here so the tests that run without the model do not load torch.
-    from ingest.embed import Embedder
-
     question = committed()[0]["question"]
     provider = OpenAICompatible.from_env()
     responses = []
@@ -617,8 +621,7 @@ def test_a_real_query_cites_only_chunks_that_exist():
         return responses[-1]
 
     with db.connect() as conn:
-        embedder = Embedder(EMBEDDING_MODEL, EMBEDDING_REVISION)
-        fused = hybrid(question, conn=conn, embedder=embedder, statistics=corpus)
+        fused = hybrid(question, conn=conn, embedder=embedder(), statistics=corpus)
         chunks = prompt_chunks(fused)
         generation = generate(question, chunks, recording)
         cited = {c.source.chunk_id for c in generation.bound.citations}
@@ -636,3 +639,31 @@ def test_a_real_query_cites_only_chunks_that_exist():
     assert len(chunks) == 8
     assert cited
     assert existing == cited
+
+
+@pytest.mark.parametrize("written", ["test-key\n", " test-key\r\n"])
+def test_the_key_goes_out_without_the_whitespace_around_it(monkeypatch, written):
+    seen = []
+    with serving(answering((200, b"{}"), seen=seen)) as base_url:
+        for name, value in {
+            "LLM_BASE_URL": base_url,
+            "LLM_API_KEY": written,
+            "LLM_MODEL": "m",
+        }.items():
+            monkeypatch.setenv(name, value)
+        OpenAICompatible.from_env()({"messages": []})
+    assert [authorization for _, authorization, _ in seen] == ["Bearer test-key"]
+
+
+@pytest.mark.parametrize(
+    "key", ["SECRET-1\r\nTAIL-2", "SECRET-1\u2028TAIL-2"], ids=["line-break", "not-latin-1"]
+)
+def test_a_key_the_header_layer_refuses_appears_in_no_error_or_anything_chained_to_it(key):
+    with pytest.raises(ProviderError) as refused:
+        OpenAICompatible("http://127.0.0.1:9", key, "m")({"messages": []})
+    # Every error in the chain, however it was chained, is read for any part of the key.
+    shown, error = "", refused.value
+    while error is not None:
+        shown += "".join(traceback.format_exception_only(error)) + repr(error.args)
+        error = error.__cause__ or error.__context__
+    assert "SECRET-1" not in shown and "TAIL-2" not in shown

@@ -1,7 +1,10 @@
 """What the KILT service says of its corpus: each citation links its Wikipedia article."""
 
+from unittest.mock import create_autospec
+
 import pytest
 
+from corpora.kilt import pipeline, service
 from corpora.kilt.service import page_url
 
 
@@ -20,3 +23,12 @@ from corpora.kilt.service import page_url
 )
 def test_a_citation_links_the_english_wikipedia_article_by_its_title(title, url):
     assert page_url("12345", title) == url
+
+
+def test_the_service_embeds_queries_through_the_pipelines_hosted_embedder(monkeypatch):
+    launched = create_autospec(service.launched)
+    monkeypatch.setattr(service, "launched", launched)
+    service.create()
+    launched.assert_called_once_with(
+        service.CORPUS, service.ATTRIBUTION, service.page_url, pipeline.embedder
+    )

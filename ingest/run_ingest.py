@@ -39,7 +39,7 @@ class Ingested:
 
 def connect() -> psycopg.Connection:
     """Connect as the role in OWNER_DATABASE_URL, in autocommit mode."""
-    url = os.environ.get(URL_VARIABLE)
+    url = os.environ.get(URL_VARIABLE, "").strip()
     if not url:
         raise RuntimeError(f"{URL_VARIABLE} is not set; see .env.example")
     return psycopg.connect(url, autocommit=True)

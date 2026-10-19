@@ -6,7 +6,6 @@ retried once and then fails, so an answer never sheds its citations in order to 
 """
 
 import hashlib
-import http.client
 import json
 import os
 import urllib.error
@@ -22,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from app import telemetry
 from app.citations import WORD, Bound, bind, labelled
 from app.retrieval import Hit
+from ingest.embed import Unredirected, error_detail, send
 
 PROMPT = Path(__file__).parent / "prompts" / "generate.txt"
 ATTEMPTS = 2
@@ -319,13 +319,6 @@ def generate(question: str, chunks: Sequence[Hit], provider: Provider) -> Genera
                 span.set_attributes(telemetry.responded(*replied(response), total))
 
 
-class Unredirected(urllib.request.HTTPRedirectHandler):
-    """Follows no redirect, so the request and its key go only to the configured endpoint."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 OPENER = urllib.request.build_opener(Unredirected)
 
 
@@ -338,11 +331,16 @@ class OpenAICompatible:
 
     @classmethod
     def from_env(cls, model_variable: str = "LLM_MODEL") -> "OpenAICompatible":
-        """The endpoint, key and model named in LLM_BASE_URL, LLM_API_KEY and `model_variable`."""
+        """The endpoint, key and model named in LLM_BASE_URL, LLM_API_KEY and `model_variable`.
+
+        Each is read without the whitespace around it, which inside the key's header would have
+        every request refused.
+        """
         names = ("LLM_BASE_URL", "LLM_API_KEY", model_variable)
-        if missing := [name for name in names if not os.environ.get(name)]:
+        values = {name: os.environ.get(name, "").strip() for name in names}
+        if missing := [name for name, value in values.items() if not value]:
             raise RuntimeError(f"{', '.join(missing)} not set; see .env.example")
-        return cls(*(os.environ[name] for name in names))
+        return cls(*values.values())
 
     def __call__(self, body: Mapping[str, Any]) -> Any:
         """The chat completion for `body` as parsed JSON, or the body's text if it is not JSON.
@@ -355,7 +353,8 @@ class OpenAICompatible:
         except ProviderError:
             raise
         except Exception as error:
-            # The failure's text, not its repr, which for a header it cannot encode holds the key.
+            # The failure's text, not its repr. A header HTTP refused arrives here from `send`,
+            # which has already left its value out.
             failure = f"{self.base_url} failed: {type(error).__name__}: {error}"
             raise ProviderError(failure) from error
         try:
@@ -377,13 +376,8 @@ class OpenAICompatible:
             },
         )
         try:
-            with OPENER.open(sent, timeout=TIMEOUT_S) as response:
+            with send(OPENER, sent, TIMEOUT_S) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
-            detail = error.read(2000)
-            # http.client returns a short read without failing, so a body cut off shows only here.
-            wanted = min(2000, int(error.headers.get("Content-Length", len(detail))))
-            if len(detail) < wanted:
-                raise http.client.IncompleteRead(detail, wanted - len(detail)) from error
-            failure = f"{self.base_url} answered {error.code}: {detail.decode(errors='replace')}"
+            failure = f"{self.base_url} answered {error.code}: {error_detail(error)}"
             raise ProviderError(failure, error.code) from error

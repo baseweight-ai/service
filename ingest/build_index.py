@@ -5,16 +5,14 @@ import json
 import time
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import psycopg
 from psycopg import sql
 
 from .chunk import CHUNKER_VERSION
+from .embed import DOCUMENTS_TIMEOUT_S, Embedder
 from .run_ingest import MIB
-
-if TYPE_CHECKING:
-    from .embed import Embedder
 
 RRF_K = 60
 RERANK_CANDIDATES = 50
@@ -31,7 +29,7 @@ PENDING = (
 )
 EMBED = (
     "UPDATE chunks SET embedding = %(embedding)s::halfvec, embedding_model = %(model)s,"
-    " embedding_revision = %(revision)s, embedding_version = %(embedding_version)s,"
+    " embedding_provider = %(provider)s, embedding_version = %(embedding_version)s,"
     " index_version = NULL WHERE id = %(id)s"
 )
 STALE = (
@@ -54,6 +52,7 @@ class Built:
     embedding_version: str
     index_version: str
     embedded: int
+    tokens: int
     restamped: int
     embed_seconds: float
     index_seconds: float
@@ -72,14 +71,14 @@ def _digest(inputs: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def embedding_version(chunker_version: str, model: str, revision: str, precision: str) -> str:
+def embedding_version(chunker_version: str, provider: str, model: str, dimensions: int) -> str:
     """The sha256 of everything that determines a chunk's vector, and nothing else."""
     return _digest(
         {
             "chunker_version": chunker_version,
+            "embedding_provider": provider,
             "embedding_model": model,
-            "embedding_revision": revision,
-            "embedding_precision": precision,
+            "embedding_dimensions": dimensions,
         }
     )
 
@@ -89,24 +88,31 @@ def index_version(embedding_version: str, hnsw: Mapping[str, int] = HNSW) -> str
     return _digest({"embedding_version": embedding_version, **hnsw})
 
 
-def build_index(conn: psycopg.Connection, embedder: "Embedder") -> Built:
+def versions(embedder: Embedder) -> tuple[str, str]:
+    """The embedding and index versions of chunks `embedder` embeds under this chunker and graph."""
+    vectors = embedding_version(
+        CHUNKER_VERSION, embedder.provider, embedder.model, embedder.dimensions
+    )
+    return vectors, index_version(vectors)
+
+
+def build_index(conn: psycopg.Connection, embedder: Embedder) -> Built:
     """Embed the chunks whose vectors are stale, then restamp and rebuild if the graph is.
 
     Batches commit without an index version, so a stopped build resumes without re-embedding and
     still rebuilds; restamp and rebuild commit together, so an index version names a built graph.
     """
-    model, revision = embedder.model, embedder.revision
-    vectors = embedding_version(CHUNKER_VERSION, model, revision, embedder.precision)
+    vectors, graph = versions(embedder)
     stamp = {
         "chunker_version": CHUNKER_VERSION,
-        "model": model,
-        "revision": revision,
+        "model": embedder.model,
+        "provider": embedder.provider,
         "embedding_version": vectors,
-        "index_version": index_version(vectors),
+        "index_version": graph,
     }
     pending = conn.execute(PENDING, stamp).fetchall()
     start = shown = time.monotonic()
-    done = 0
+    done, counted = 0, embedder.tokens
     for batch, embeddings in embedder.documents([text for _, text in pending]):
         rows = [
             {**stamp, "id": pending[i][0], "embedding": vector.tolist()}
@@ -134,18 +140,21 @@ def build_index(conn: psycopg.Connection, embedder: "Embedder") -> Built:
             _rebuild(conn, stamp)
     return Built(
         vectors,
-        stamp["index_version"],
+        graph,
         done,
+        embedder.tokens - counted,
         restamped,
         embedded - start,
         time.monotonic() - embedded,
     )
 
 
-def sample_query(conn: psycopg.Connection, embedder: "Embedder", query: str) -> Sample:
+def sample_query(conn: psycopg.Connection, embedder: Embedder, query: str) -> Sample:
     """The chunks nearest `query`, as many as are reranked, and the time to embed and search."""
     start = time.perf_counter()
-    embedding = embedder.query(query).tolist()
+    # Offline, like a batch of documents, so it waits as long as one: a served query's timeout
+    # would fail the tool after a build it had already paid for.
+    embedding = embedder.query(query, timeout=DOCUMENTS_TIMEOUT_S).tolist()
     embedded = time.perf_counter()
     with conn.transaction():
         conn.execute("SELECT set_config('hnsw.ef_search', %s, true)", (str(HNSW_EF_SEARCH),))
@@ -154,21 +163,8 @@ def sample_query(conn: psycopg.Connection, embedder: "Embedder", query: str) -> 
     return Sample(chunks, (embedded - start) * 1000, (searched - embedded) * 1000)
 
 
-def report(
-    built: Built,
-    sample: Sample,
-    gold: Mapping[str, Collection[int]],
-    size: int,
-    *,
-    budget: int,
-    limit: int,
-) -> str:
-    """The build, the sample query against its gold paragraphs, and the size on disk."""
-    ranks = [
-        str(rank)
-        for rank, (page, first, end) in enumerate(sample.chunks, 1)
-        if any(first <= i < end for i in gold.get(page, ()))
-    ]
+def report(built: Built, size: int, *, budget: int, limit: int) -> str:
+    """The build and the size on disk, which stand whatever the sample query does next."""
     graph = (
         f"restamped {built.restamped:,} chunks with the index version; HNSW (m = {HNSW['hnsw_m']},"
         f" ef_construction = {HNSW['hnsw_ef_construction']}) and GIN indexes rebuilt in"
@@ -180,16 +176,28 @@ def report(
         [
             f"embedding version: {built.embedding_version}",
             f"index version: {built.index_version}",
-            f"embedded {built.embedded:,} chunks in {built.embed_seconds:,.0f} s;"
-            " every chunk is embedded at the embedding version",
+            f"embedded {built.embedded:,} chunks, {built.tokens:,} tokens as the provider counted"
+            f" them, in {built.embed_seconds:,.0f} s; every chunk is embedded at the embedding"
+            " version",
             graph,
-            f"sample query: embedded in {sample.embed_ms:,.0f} ms, {len(sample.chunks)} chunks"
-            f" found in {sample.search_ms:,.1f} ms at ef_search {HNSW_EF_SEARCH}; chunks covering"
-            f" a gold paragraph at ranks {', '.join(ranks) or 'none'}",
             f"documents + chunks on disk, indexes included: {size / MIB:,.1f} MiB,"
             f" {size / budget:.1%} of the {budget / MIB:,.1f} MiB budget for the index, which is"
             f" {budget / limit:.0%} of the {limit / MIB:,.0f} MiB storage limit",
         ]
+    )
+
+
+def sampled(sample: Sample, gold: Mapping[str, Collection[int]]) -> str:
+    """The sample query's times, and the ranks of the chunks covering its gold paragraphs."""
+    ranks = [
+        str(rank)
+        for rank, (page, first, end) in enumerate(sample.chunks, 1)
+        if any(first <= i < end for i in gold.get(page, ()))
+    ]
+    return (
+        f"sample query: embedded in {sample.embed_ms:,.0f} ms, {len(sample.chunks)} chunks"
+        f" found in {sample.search_ms:,.1f} ms at ef_search {HNSW_EF_SEARCH}; chunks covering"
+        f" a gold paragraph at ranks {', '.join(ranks) or 'none'}"
     )
 
 

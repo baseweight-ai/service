@@ -5,6 +5,7 @@ A provider's rate limit and spend limit keep their meaning; any other failure of
 judge or their provider is an upstream error.
 """
 
+import json
 import logging
 import math
 import os
@@ -12,6 +13,7 @@ import re
 import subprocess
 import threading
 import time
+import tomllib
 import unicodedata
 import urllib.error
 import uuid
@@ -20,8 +22,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
+import numpy as np
 import psycopg
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -47,10 +50,7 @@ from app.generation import (
 )
 from app.retrieval import Corpus, CorpusCache, Hit, Ranking, hybrid, prompt_chunks
 from app.verification import JudgeFailed, JudgeTruncated, Verification, verify
-from ingest.build_index import PROMPT_CHUNKS
-
-if TYPE_CHECKING:
-    import numpy as np
+from ingest.build_index import PROMPT_CHUNKS, versions
 
 PIPELINE = "hybrid"
 ROUTE = "/v1/chat"
@@ -63,9 +63,14 @@ LICENSES = {
 MARKER = re.compile(r"\[c[0-9]+\]")
 ORIGIN = re.compile(r"(?P<scheme>https?)://[a-z0-9-]+(\.[a-z0-9-]+)*(:(?P<port>[0-9]{1,5}))?")
 DEFAULT_PORTS = {"http": "80", "https": "443"}
-WARM_QUERY = "warm"
 SPEND_LIMIT = re.compile(r'"code"\s*:\s*"blocked_api_access"')
 SECONDS = re.compile(r"[0-9]{1,9}(\.[0-9]+)?")
+PROBE = "SELECT text, embedding::text FROM chunks ORDER BY id LIMIT 1"
+FLOORS = Path(__file__).parent / "probe.toml"
+# Seconds to wait before each further attempt at the probe's call: five attempts across 30 s of
+# waiting, longer than the one burst of failed calls measured, in which every call failed for
+# about 21 s, while a lone failure is retried after 2 s.
+PROBE_WAITS_S = (2.0, 4.0, 8.0, 16.0)
 
 NO_TELEMETRY = {"tracing": False, "metrics": False, "logs": False}
 WAIT = {
@@ -123,11 +128,14 @@ class Named(Protocol):
 
 
 class Embeds(Named, Protocol):
-    """An embedder at a pinned revision, which retrieval names as it embeds the query."""
+    """A hosted embedder, which retrieval embeds the query with and whose names imply a version."""
 
-    revision: str
+    provider: str
+    dimensions: int
 
-    def query(self, text: str) -> "np.ndarray": ...
+    def query(self, text: str) -> np.ndarray: ...
+
+    def documents(self, texts: Sequence[str]) -> Iterator[tuple[list[int], np.ndarray]]: ...
 
 
 class Serves(Named, Protocol):
@@ -142,6 +150,7 @@ class Stages:
 
     A turn hands each model's stage its object, and health and meta name each model by that same
     object, so what they report is what runs. The database's stages take the request's connection.
+    `index_version` is the one the embedder implies, the only one a turn's ranking may carry.
     """
 
     connect: Callable[[], psycopg.Connection]
@@ -153,24 +162,12 @@ class Stages:
     embedder: Embeds
     generator: Serves
     judge: Serves
+    index_version: str
     clock: Callable[[], float] = time.perf_counter
 
 
-class Shared:
-    """`embedder` as concurrent requests share it: warmed by one query, then one query at a time.
-
-    Its tokenizer sets its truncation and padding in place on first use, and raises if another
-    thread is encoding meanwhile, as two chats arriving together at a cold start would be.
-    """
-
-    def __init__(self, embedder: Embeds) -> None:
-        self.model, self.revision = embedder.model, embedder.revision
-        self._embedder, self._lock = embedder, threading.Lock()
-        self.query(WARM_QUERY)
-
-    def query(self, text: str) -> "np.ndarray":
-        with self._lock:
-            return self._embedder.query(text)
+class Unverified(RuntimeError):
+    """The probe's call never completed, so the embedder is unchecked rather than found wrong."""
 
 
 class Unservable(Exception):
@@ -235,7 +232,7 @@ def configured(
 def live(load: Callable[[], Embeds]) -> Stages:
     """The real stages over DATABASE_URL, with the generator and judge LLM_* and JUDGE_MODEL name.
 
-    `load` loads the embedder, last, so that a missing variable fails before gigabytes are read.
+    `load` builds the embedder last, so a missing variable fails before the embedder is built.
     """
     generator, judge = OpenAICompatible.from_env(), OpenAICompatible.from_env("JUDGE_MODEL")
     db.url()
@@ -245,6 +242,7 @@ def live(load: Callable[[], Embeds]) -> Stages:
         with lock:
             return cache(conn)
 
+    hosted = load()
     return Stages(
         connect=db.connect,
         retrieve=lambda conn, query, embedder: hybrid(
@@ -254,17 +252,32 @@ def live(load: Callable[[], Embeds]) -> Stages:
         index=db.IndexCache(),
         generate=generate,
         verify=verify,
-        embedder=Shared(load()),
+        embedder=hosted,
         generator=generator,
         judge=judge,
+        index_version=versions(hosted)[1],
     )
 
 
-def served(versions: Collection[str | None]) -> str:
-    """The one index version in `versions`, refused if they hold none, several or a missing one."""
-    if len(versions) != 1 or None in versions:
-        raise Unservable(f"the index is not built under one version: {sorted(map(str, versions))}")
-    return next(iter(versions))
+def served(carried: Collection[str | None]) -> str:
+    """The one index version in `carried`, refused if they hold none, several or a missing one."""
+    if len(carried) != 1 or None in carried:
+        raise Unservable(f"the index is not built under one version: {sorted(map(str, carried))}")
+    return next(iter(carried))
+
+
+def matched(carried: Collection[str | None], implied: str) -> str:
+    """The one index version in `carried`, refused unless it is the one the embedder `implied`.
+
+    A query embedded by one implementation and searched against vectors from another fails
+    without an error, so only the versions can tell them apart, and a refusal names both sides.
+    """
+    if len(carried) != 1 or None in carried or next(iter(carried)) != implied:
+        raise Unservable(
+            f"the index carries versions {sorted(map(str, carried))}, but the embedder implies"
+            f" {implied}"
+        )
+    return implied
 
 
 def retry_after(error: ProviderError) -> int | None:
@@ -439,7 +452,18 @@ def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> sc
     with telemetry.span(TRACER, "chat.turn", "CHAIN", workflow(request, captured)) as span:
         with opened(stages.connect) as conn:
             fused = stages.retrieve(conn, request.query, stages.embedder)
-            index_version = served({hit.index_version for hit in fused})
+            carried = {hit.index_version for hit in fused}
+            try:
+                index_version = matched(carried, stages.index_version)
+            except Unservable:
+                # A span holds no message, so the versions an operator needs go on it themselves.
+                span.set_attributes(
+                    {
+                        "rag.index.carried_versions": sorted(map(str, carried)),
+                        "rag.index.implied_version": stages.index_version,
+                    }
+                )
+                raise
             chunks = prompt_chunks(fused, request.top_k or PROMPT_CHUNKS)
             titles = stages.titles(conn, {hit.source_doc_id for hit in chunks})
         if untitled := {hit.source_doc_id for hit in chunks} - titles.keys():
@@ -537,10 +561,82 @@ def create_app(settings: Settings, stages: Stages) -> FastAPI:
     return app
 
 
+def floor(provider: str, model: str, floors: Path = FLOORS) -> float:
+    """The probe's floor for `model` at `provider`, refused unless `floors` holds one in [0, 1]."""
+    least = tomllib.loads(floors.read_text(encoding="utf-8")).get(provider, {}).get(model)
+    if not isinstance(least, float) or not 0 <= least <= 1:
+        raise RuntimeError(f"{floors} holds no probe floor in [0, 1] for {model} at {provider}")
+    return least
+
+
+def lowest(conn: psycopg.Connection) -> tuple[str, str | None]:
+    """The lowest-id chunk's text, and its stored vector as pgvector writes it, if it has one."""
+    return conn.execute(PROBE).fetchone() or ("", None)
+
+
+def cause(error: BaseException) -> str:
+    """`error`'s type, with the status or refusal it carries, and none of its text."""
+    carried = {name: getattr(error, name, None) for name in ("status", "refusal")}
+    named = [f"{name} {value}" for name, value in carried.items() if value is not None]
+    return ", ".join([type(error).__qualname__, *named])
+
+
+def probed(
+    embedder: Embeds, text: str, stored: str, least: float, pause: Callable[[float], None]
+) -> float:
+    """The cosine of `text` embedded now with its `stored` vector, refused below `least`.
+
+    A cosine below the floor is the finding the probe exists for, and refuses at once. A failed
+    call finds nothing, so it is made again after each of PROBE_WAITS_S, and only one that never
+    completes refuses the start, as unverified.
+    """
+    for wait in (*PROBE_WAITS_S, None):
+        try:
+            [(_, vectors)] = embedder.documents([text])
+            break
+        except Exception as error:
+            if wait is None:
+                raise Unverified(
+                    f"the embedder could not be probed in {len(PROBE_WAITS_S) + 1} attempts, so it"
+                    f" is unverified, not found wrong; the last failed with {cause(error)}"
+                ) from error
+        pause(wait)
+    fresh, kept = vectors[0].astype(np.float64), np.array(json.loads(stored), np.float64)
+    cosine = float(fresh @ kept / (np.linalg.norm(fresh) * np.linalg.norm(kept)))
+    # NaN compares false either way, so only "at or above the floor" refuses it.
+    if not cosine >= least:
+        raise RuntimeError(
+            f"the embedder gives the lowest-id chunk a cosine of {cosine:.6f} with its stored"
+            f" vector, below the probe's floor of {least}"
+        )
+    return cosine
+
+
+def ready(
+    stages: Stages, floors: Path = FLOORS, pause: Callable[[float], None] = time.sleep
+) -> float:
+    """The probe's cosine, once the index carries the version the embedder implies and it passes.
+
+    Started over a version mismatch, every turn would fail while health answered ok; started over
+    a changed implementation behind the same model id, which changes no version, every turn would
+    be ranked against another's vectors. The connection closes before the probe's calls begin.
+    """
+    least = floor(stages.embedder.provider, stages.embedder.model, floors)
+    with opened(stages.connect) as conn:
+        matched({stages.index(conn).version}, stages.index_version)
+        text, stored = lowest(conn)
+    if stored is None:
+        raise RuntimeError("the lowest-id chunk has no stored vector to probe the embedder with")
+    return probed(stages.embedder, text, stored, least, pause)
+
+
 def launched(
     corpus: str, attribution: str, page_url: Callable[[str, str], str], load: Callable[[], Embeds]
 ) -> FastAPI:
-    """The API a running process serves: its commit read, its spans exported, its stages live."""
+    """The API a running process serves: its commit read, its spans exported, its stages checked."""
     git_sha = revision()
     telemetry.install(git_sha)
-    return create_app(configured(corpus, attribution, page_url, git_sha), live(load))
+    settings = configured(corpus, attribution, page_url, git_sha)
+    stages = live(load)
+    ready(stages)
+    return create_app(settings, stages)

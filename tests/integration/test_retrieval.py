@@ -1,10 +1,10 @@
-import gc
 import math
 import threading
 import time
 from functools import partial
 
 import pytest
+from opentelemetry.trace import SpanKind
 from psycopg.rows import dict_row
 
 from app import db
@@ -23,11 +23,10 @@ from app.retrieval import (
     retrieve,
 )
 from corpora.kilt.parse import parse
-from corpora.kilt.pipeline import EMBEDDING_MODEL, EMBEDDING_REVISION
+from corpora.kilt.pipeline import embedder
 from ingest.build_index import RERANK_CANDIDATES, RESTAMP, build_index
-from ingest.embed import Embedder
 from ingest.run_ingest import INSERT_CHUNK, connect, run_ingest
-from tests.integration.test_index import INDEX_VERSION, Fake, plan
+from tests.integration.test_index import INDEX_VERSION, MODEL, PROVIDER, Fake, plan
 from tests.integration.test_ingest import SOURCE
 from tests.unit.test_chunk import tokenize
 from tests.unit.test_rrf import capture
@@ -50,7 +49,7 @@ FILLERS = [
     "gamma river tower field stone gamma garden beta gamma beta meadow tower",
     "gamma gamma tower gamma beta delta stone cloud",
 ]
-STAGES = {"retrieve", "retrieve.dense", "retrieve.bm25", "retrieve.fuse", "rerank"}
+STAGES = {"retrieve", "embed", "retrieve.dense", "retrieve.bm25", "retrieve.fuse", "rerank"}
 SNAPSHOT = "retrieval_snapshot"
 
 
@@ -260,8 +259,18 @@ def test_retrieval_over_the_fixture_records_a_span_for_each_stage(indexed, monke
     ranking, spans = search(indexed, monkeypatch, "Larkmoor mills")
     assert set(spans) == STAGES
     retrieve_id = spans["retrieve"].context.span_id
-    for name in ("retrieve.dense", "retrieve.bm25", "retrieve.fuse"):
+    for name in ("embed", "retrieve.dense", "retrieve.bm25", "retrieve.fuse"):
         assert spans[name].parent.span_id == retrieve_id
+    # The query's one embedding call, a client span of its own, with nothing failed.
+    assert spans["embed"].kind is SpanKind.CLIENT
+    assert dict(spans["embed"].attributes) == {
+        "openinference.span.kind": "EMBEDDING",
+        "embedding.model": MODEL,
+        "embedding.model_name": MODEL,
+        "gen_ai.operation.name": "embeddings",
+        "gen_ai.provider.name": PROVIDER,
+        "gen_ai.request.model": MODEL,
+    }
     assert spans["rerank"].parent is None
     for name, method in (("retrieve.dense", "dense"), ("retrieve.bm25", "bm25")):
         attributes = spans[name].attributes
@@ -385,14 +394,13 @@ def test_the_dense_arm_returns_its_full_depth_from_the_real_index():
 
 
 @pytest.mark.models
+@pytest.mark.network
+@pytest.mark.paid
 def test_a_real_query_returns_a_reranked_ranking_50_deep():
-    """The first committed question, embedded, fused and reranked, one model loaded at a time."""
+    """The first committed question, embedded through the hosted API, fused and reranked."""
     question = committed()[0]["question"]
     with db.connect() as conn:
-        embedder = Embedder(EMBEDDING_MODEL, EMBEDDING_REVISION)
-        fused = hybrid(question, conn=conn, embedder=embedder, statistics=corpus)
-    del embedder
-    gc.collect()
+        fused = hybrid(question, conn=conn, embedder=embedder(), statistics=corpus)
     ranking = rerank(question, fused, Reranker())
     # Both arms find 50 chunks, so fusion keeps 50, and reranking reorders exactly those.
     assert len(fused) == 50

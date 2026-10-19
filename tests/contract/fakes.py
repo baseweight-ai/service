@@ -67,6 +67,7 @@ class Service:
     ranking = HITS
     pages = TITLES
     index = Index("v1", 2, 10)
+    implied = "v1" 
     connection = {"autocommit": True, "row_factory": tuple_row}
     embedder, generator, judge = Runs(EMBEDDER), Runs(GENERATOR), Runs(JUDGE)
 
@@ -122,6 +123,7 @@ class Service:
             embedder=self.embedder,
             generator=self.generator,
             judge=self.judge,
+            index_version=self.implied,
             clock=itertools.cycle((1.0, 1.25)).__next__,
         )
 
