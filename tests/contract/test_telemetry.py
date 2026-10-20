@@ -311,6 +311,37 @@ def test_a_rewritten_turn_embeds_once_searches_each_query_fuses_once_and_reranks
     assert response.json()["citations"][0]["score"] == 0.9
 
 
+def test_a_declined_question_is_answered_with_no_citation_no_ratio_and_no_judge_call(monkeypatch):
+    declined = "The passages do not answer the question."
+    refusal = reply({"answer": declined, "claims": []}, GENERATOR, GENERATED["usage"])
+    seen = []
+    respond = answering(*LEAD, (200, json.dumps(refusal).encode()), seen=seen)
+    response, spans = served(monkeypatch, respond=respond)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # A refusal is an ordinary answer: its sentence as written with no marker, no citation, and no
+    # ratio, since a ratio over no citations does not exist.
+    assert (body["answer"], body["citations"], body["citation_supported_ratio"]) == (
+        declined,
+        [],
+        None,
+    )
+    # Nothing cited is nothing judged: the provider saw the rewrite, the rerank and generation.
+    assert [path for path, _, _ in seen] == [
+        "/chat/completions",
+        f"/v1/inference/{retrieval.RERANKER_MODEL}",
+        "/chat/completions",
+    ]
+    assert "judge" not in {span.name for span in spans}
+    # The cost test's figures less the judge's: $0.0001173 + $0.00000027 + $0.000003 + $0.000225 is
+    # $0.00034557, and the tokens 450 + 1,000 = 1,450 in and 83 + 200 = 283 out.
+    assert body["usage"] == {
+        "input_tokens": 1450,
+        "output_tokens": 283,
+        "cost_usd": pytest.approx(0.00034557),
+    }
+
+
 def test_a_lock_refused_to_a_sub_querys_connection_fails_the_served_turn_as_internal(
     monkeypatch, caplog
 ):

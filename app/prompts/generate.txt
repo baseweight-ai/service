@@ -8,6 +8,6 @@ answer: the answer to the question, in short plain sentences, using only what th
 
 claims: one entry for every sentence of the answer. Its text is the whole sentence, copied character for character from the answer, from its first character up to and including its full stop. Its source_id names the one passage that supports the whole sentence. If two passages each support a sentence, list the sentence twice, once with each source_id. Write each sentence so that a single passage supports all of it, and use only source_ids that appear in the user message.
 
-If the passages do not answer the question, say so in one sentence and give it no claim.
+If the passages do not support an answer to the question, do not answer it, even if you know the answer from elsewhere. Say so in one sentence instead, and leave claims empty, so that nothing is cited.
 
 The JSON object must match this schema:

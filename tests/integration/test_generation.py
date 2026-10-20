@@ -700,6 +700,31 @@ def test_a_real_query_cites_only_chunks_that_exist():
     assert existing == cited
 
 
+@pytest.mark.paid
+@pytest.mark.network
+def test_a_question_the_passages_cannot_answer_is_declined_with_no_claim():
+    """The first committed question, asked of the top 8 retrieved for the second."""
+    asked, other = committed()[:2]
+    retrieved = hybrid(
+        other["question"], connect=db.connect, embedder=embedder(), statistics=corpus
+    )
+    chunks = prompt_chunks(retrieved.ranking)
+    # Irrelevant by construction: no chunk is from a page the question cites, and neither the
+    # question nor any chunk names a sonata, so a sonata in the answer comes from the model alone.
+    pages = {source["page_id"] for source in asked["provenance"]}
+    assert not pages & {hit.source_doc_id for hit in chunks}
+    texts = [asked["question"], *(hit.text for hit in chunks)]
+    assert not any("sonata" in text.lower() for text in texts)
+    generation = generate(asked["question"], chunks, OpenAICompatible.from_env())
+    print("usage:", generation.usage)
+    print("answer:", generation.answer)
+    # Nothing pins the provider's sampling, so this can fail with no fault in the code: on
+    # 2026-10-20 the model declined in 20 of 20 runs on the 8 this retrieval returned, under this
+    # prompt and the one before it.
+    assert generation.bound.citations == ()
+    assert "sonata" not in generation.answer.lower()
+
+
 @pytest.mark.parametrize("written", ["test-key\n", " test-key\r\n"])
 def test_the_key_goes_out_without_the_whitespace_around_it(monkeypatch, written):
     seen = []

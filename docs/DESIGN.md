@@ -79,6 +79,8 @@ The project owner, philipstevens, amended this section on 2026-10-17: embedding 
 
 Consumed verbatim by the `site` repo. Invariant.
 
+Invariant means that no field is removed or renamed, and none takes a new meaning, without the project owner's approval, recorded here with its date. A new optional field is additive and needs no approval: a response may carry a key this section does not list, and a consumer ignores any key it does not know. The published schema, `openapi.json`, tells the two apart. An additive change adds properties that no object lists as `required` and changes nothing else; a property removed or renamed, a change to a property's type or allowed values, or a property newly required shows there as a difference of its own and needs approval. A change of meaning keeps the name and the type, so no schema shows it: it is made only by an amendment here, dated and approved by the project owner, that names the field and says what it meant and now means. `score`'s change from the fused RRF score to the reranker's probability, a number before and after, is exactly that kind, and it needed the owner's approval, given on 2026-10-17. The project owner, philipstevens, added this paragraph on 2026-10-20.
+
 `GET /v1/health` → 200
 ```json
 {"status":"ok","git_sha":"…","index_version":"…","generator_model":"…",
@@ -109,6 +111,8 @@ A citation's `score` is the reranker's probability, from 0 to 1, that the cited 
 `trace_id` identifies the trace but is not viewable by an unauthenticated visitor, so the deployed service must also return a shareable trace URL, or `HANDOFF.md` must record that trace links are not public and the site must not offer them.
 
 A citation is `supported` when the cited chunk entails the sentence citing it. Decide this in two stages: a lexical pre-filter, where token overlap between sentence and chunk below a configured floor marks the citation unsupported outright; then the §8.4 judge on a binary rubric for everything above the floor. `citation_supported_ratio` is supported citations over total citations. The floor and the judge prompt version live in config, not code. Use this one definition everywhere — the API response, `citation_precision` and `citation_recall`.
+
+When the retrieved passages do not support an answer, the turn declines: the generator is told to say so in one sentence, not to answer from what it knows elsewhere, and to cite nothing. A decline is an ordinary 200, with no error code and no field of its own: `answer` holds that sentence with no marker, `citations` is `[]`, and `citation_supported_ratio` is `null`, since a ratio over no citations does not exist; no judge is called. Nothing in the response tells a decline from an answer the generator left uncited, which no stage verifies, so a consumer presents any answer with no citations as one that no passage supports. The project owner, philipstevens, added this paragraph on 2026-10-20.
 
 `POST /v1/chat/stream` — optional SSE. If not implemented, say so in `HANDOFF.md`; do not leave a stub route.
 

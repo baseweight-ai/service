@@ -30,7 +30,7 @@ The pin: a release, of which there is none, or a commit. Renames: a code change 
 
 **Gates.** The gates follow what is deployed. The project owner kept the reranker off the served path on 2026-10-15, as ADR 0010 records, after it took 105.8–127.6 s to rerank one question's candidates, so the served path is `hybrid`, yet §8.9 and §8.10 still made `full` both the deployed system and the gated one. The project owner amended `docs/DESIGN.md` on 2026-10-17: §3 and §5 name the path each line describes, §8.3 scores each rung's own ranking, and §8.9 and §8.10 apply §8.6's gates to `hybrid`, which ends the departure from §8.10 that ADR 0010 recorded. `full` stays in the ladder, measured and judged but never gated, because its gap to `hybrid` is what reranking buys, so `closed_book`, `hybrid` and `full` are all judged.
 
-**Superseded in part.** ADR 0017 supersedes the tree, the span kinds and the gates above. §7's tree gains `query.rewrite` and `embed` and serves `rerank`; each arm runs once per query; `embed` and `rerank` are client spans, since each calls a hosted API, and `retrieve` no longer embeds in process; and §8.9 and §8.10 gate `full` again.
+**Superseded in part.** ADR 0017 supersedes the tree, the span kinds and the gates above. §7's tree gains `query.rewrite` and `embed` and serves `rerank`; each arm runs once per query; `embed` and `rerank` are client spans, since each calls a hosted API, and `retrieve` no longer embeds in process; and §8.9 and §8.10 gate `full` again. ADR 0034 replaces `docs/trace-example.json` with the trace of `full`'s first live turn, so what **Consequences** says of that file describes the trace it replaced, `c6e775f5082f6fdc87c691da85fbe978`, which stays in the local Langfuse.
 
 ## Consequences
 
