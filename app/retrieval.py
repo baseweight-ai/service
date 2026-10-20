@@ -5,28 +5,38 @@ keeps it, because retrieval is measured over all of it; `prompt_chunks` cuts eit
 chunks afterwards. Each stage takes its collaborators as arguments and records its own span.
 """
 
+import json
+import os
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
+import numpy as np
 import psycopg
 from opentelemetry import trace
 from psycopg.rows import tuple_row
 
 from app import telemetry
 from ingest.build_index import HNSW_EF_SEARCH, PROMPT_CHUNKS, RERANK_CANDIDATES, RRF_K
-from ingest.embed import Embedder, EmbeddingFailed
+from ingest.embed import Embedder, EmbeddingFailed, Unredirected, error_detail, secured, send
 from ingest.run_ingest import TEXT_SEARCH_CONFIG
 
 BM25_K1 = 1.2
 BM25_B = 0.75
 RERANKER_MODEL = "Qwen/Qwen3-Reranker-0.6B"
-RERANKER_REVISION = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
-RERANK_BATCH = 1
+# USD per input token, as DeepInfra's model list gave it on 2026-10-19. A model missing here has
+# no known cost, which is recorded as absent: zero would count an unpriced model's spend as none.
+RERANKER_PRICES = {RERANKER_MODEL: 0.010e-6}
+# The turn fails when this fires, so it waits out the call's measured p95 at 50 candidates.
+RERANK_TIMEOUT_S = 5.5
 
 TRACER = trace.get_tracer(__name__)
+OPENER = urllib.request.build_opener(Unredirected)
 
 COLUMNS = "id, source_doc_id, paragraph_from, paragraph_to, text, index_version"
 LENGTH = "(SELECT sum(cardinality(u.positions)) FROM unnest(tsv) AS u)"
@@ -97,11 +107,14 @@ class Corpus:
 
 
 class Scorer(Protocol):
-    """A reranker: one relevance score per text for `query`, higher meaning more relevant."""
+    """A reranker: a score per text for `query`, higher meaning more relevant, and tokens billed.
+
+    The count is the provider's own, or None where it reported none.
+    """
 
     model: str
 
-    def __call__(self, query: str, texts: Sequence[str]) -> Sequence[float]: ...
+    def __call__(self, query: str, texts: Sequence[str]) -> tuple[Sequence[float], int | None]: ...
 
 
 Ranking = list[Hit]
@@ -251,42 +264,119 @@ def rrf(
     return fused
 
 
+class RerankFailed(RuntimeError):
+    """The endpoint answered an error `status`, or a reply that failed the check `refusal` names."""
+
+    def __init__(self, message: str, status: int | None = None, refusal: str | None = None):
+        super().__init__(message)
+        self.status, self.refusal = status, refusal
+
+
 class Reranker:
-    """`model` at `revision` as a cross-encoder, weights at `precision`, with its files' prompt."""
+    """`model` behind DeepInfra's inference API under `base_url`, scoring every text in one request.
 
-    precision = "float32"
+    A score is the model's probability that the text answers the query, so a reply is refused
+    unless it gives each text, in order, one finite number in [0, 1]. No instruction is sent: the
+    provider's default is the one the model's own files give.
+    """
 
-    def __init__(self, model: str = RERANKER_MODEL, revision: str = RERANKER_REVISION):
-        import torch
-        from sentence_transformers import CrossEncoder
+    def __init__(self, base_url: str, key: str, model: str = RERANKER_MODEL):
+        self.endpoint, self.model = f"{base_url.rstrip('/')}/{model}", model
+        self.provider = urlsplit(self.endpoint).hostname
+        self._key = key
 
-        self.model, self.revision = model, revision
-        self._cross_encoder = CrossEncoder(
-            model,
-            revision=revision,
-            device="cpu",
-            model_kwargs={"dtype": getattr(torch, self.precision)},
+    @classmethod
+    def from_env(cls) -> "Reranker":
+        """The pinned model under RERANKER_BASE_URL, keyed by RERANKER_API_KEY.
+
+        Only the base is configured, so the endpoint cannot name a model the span does not. Both are
+        read without the whitespace around them, which would otherwise travel inside the request.
+        """
+        names = ("RERANKER_BASE_URL", "RERANKER_API_KEY")
+        base_url, key = (os.environ.get(name, "").strip() for name in names)
+        for name, value in zip(names, (base_url, key)):
+            if not value:
+                raise RuntimeError(f"{name} is empty or not set; see .env.example")
+        return cls(secured("RERANKER_BASE_URL", base_url), key)
+
+    def __call__(self, query: str, texts: Sequence[str]) -> tuple[list[float], int | None]:
+        """Each text's score for `query`, in order, and the input tokens the provider counted."""
+        body = {"queries": [query] * len(texts), "documents": list(texts)}
+        sent = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {self._key}", "Content-Type": "application/json"},
         )
+        try:
+            response = send(OPENER, sent, RERANK_TIMEOUT_S)
+        except urllib.error.HTTPError as error:
+            failure = f"{self.endpoint} answered {error.code}: {error_detail(error)}"
+            raise RerankFailed(failure, status=error.code) from error
+        with response:
+            reply = json.load(response)
+        scores = reply["scores"]
+        if not isinstance(scores, list) or len(scores) != len(texts):
+            raise RerankFailed(
+                f"{self.endpoint} did not score each of its {len(texts)} texts once",
+                refusal="unmatched_inputs",
+            )
+        try:
+            values = np.array(scores, dtype=np.float64)
+        except (TypeError, ValueError) as error:
+            raise RerankFailed(
+                f"{self.endpoint} answered scores that are not numbers", refusal="wrong_shape"
+            ) from error
+        if values.shape != (len(texts),):
+            raise RerankFailed(
+                f"{self.endpoint} answered scores of shape {values.shape}, not {(len(texts),)}",
+                refusal="wrong_shape",
+            )
+        if not np.isfinite(values).all():
+            raise RerankFailed(
+                f"{self.endpoint} answered a score that is not a finite number",
+                refusal="not_finite",
+            )
+        if ((values < 0) | (values > 1)).any():
+            raise RerankFailed(
+                f"{self.endpoint} answered a score outside [0, 1], so not a probability",
+                refusal="out_of_range",
+            )
+        tokens = reply.get("input_tokens")
+        counted = isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0
+        return values.tolist(), tokens if counted else None
 
-    def __call__(self, query: str, texts: Sequence[str]) -> list[float]:
-        """The log-odds, from the yes and no logits, that each text is relevant to `query`."""
-        pairs = [(query, text) for text in texts]
-        return self._cross_encoder.predict(
-            pairs, batch_size=RERANK_BATCH, show_progress_bar=False
-        ).tolist()
+
+def _billed(model: str, tokens: int | None) -> dict[str, int | float]:
+    """A rerank's input tokens and their cost, each left out when it is not known, never zeroed."""
+    billed: dict[str, int | float] = {}
+    if tokens is not None:
+        billed["rag.rerank.input_tokens"] = tokens
+        if (price := RERANKER_PRICES.get(model)) is not None:
+            billed["app.cost_usd"] = tokens * price
+    return billed
 
 
 def rerank(query: str, candidates: Sequence[Hit], scorer: Scorer) -> Ranking:
-    """`candidates` scored by `scorer` and sorted best first, equal scores in their given order."""
+    """`candidates` scored by `scorer` and sorted best first, equal scores in their given order.
+
+    Scoring calls another service, so the span is a client span: a refused reply names there the
+    check that refused it, and an answered call the tokens billed and what they cost.
+    """
     ids = [str(hit.chunk_id) for hit in candidates]
     given = {
         "reranker.model_name": scorer.model,
         "rag.rerank.model": scorer.model,
         "rag.rerank.input_ids": ids,
     }
-    with telemetry.span(TRACER, "rerank", "RERANKER", given) as span:
+    with telemetry.span(TRACER, "rerank", "RERANKER", given, trace.SpanKind.CLIENT) as span:
         texts = [hit.text for hit in candidates]
-        scores = [float(score) for score in scorer(query, texts)] if texts else []
+        try:
+            answered, tokens = scorer(query, texts) if texts else ([], 0)
+        except RerankFailed as error:
+            if error.refusal is not None:
+                span.set_attribute("app.rerank.refusal", error.refusal)
+            raise
+        scores = [float(score) for score in answered]
         scored = [replace(hit, score=s) for hit, s in zip(candidates, scores, strict=True)]
         ranked = sorted(scored, key=lambda hit: -hit.score)
         span.set_attributes(
@@ -294,6 +384,7 @@ def rerank(query: str, candidates: Sequence[Hit], scorer: Scorer) -> Ranking:
                 "rag.rerank.scores": scores,
                 "rag.rerank.top_n": len(ranked),
                 "reranker.top_k": len(ranked),
+                **_billed(scorer.model, tokens),
             }
         )
     return ranked

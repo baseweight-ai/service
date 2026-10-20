@@ -10,9 +10,7 @@ dependencies = [
     "opentelemetry-sdk",
     "psycopg[binary]",
     "pydantic",
-    "sentence-transformers<6",
     "tokenizers",
-    "torch",
     "uvicorn",
 ]
 
@@ -27,14 +25,6 @@ dev = [
 package = false
 python-preference = "only-managed"
 
-[tool.uv.sources]
-torch = { index = "pytorch-cpu" }
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
-
 [tool.ruff]
 line-length = 100
 extend-exclude = ["docs", "*.md"]
@@ -48,6 +38,5 @@ pythonpath = ["."]
 markers = [
     "db: needs the migrated local Postgres at DATABASE_URL; make test deselects it",
     "network: fetches from the network; make test deselects it",
-    "models: loads the pinned reranker; needs Postgres and several GB free; make test deselects it",
-    "paid: calls DeepInfra or Groq with the keys in the environment; needs Postgres; -m 'models and not paid' leaves it out",
+    "paid: calls DeepInfra or Groq with the keys in the environment; needs Postgres",
 ]

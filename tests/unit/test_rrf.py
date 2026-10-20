@@ -56,7 +56,7 @@ class FakeConnection:
 
 
 class ByChunkId:
-    """Scores each text by the chunk id it ends with, and records the texts of every call."""
+    """Scores each text by the chunk id it ends with, bills 10 tokens a text, and records calls."""
 
     model = "fake-reranker"
 
@@ -65,7 +65,7 @@ class ByChunkId:
 
     def __call__(self, query, texts):
         self.calls.append(list(texts))
-        return [float(text.rsplit(" ", 1)[1]) for text in texts]
+        return [float(text.rsplit(" ", 1)[1]) for text in texts], 10 * len(texts)
 
 
 def run(scorer, dense=(), bm25=()):
@@ -139,7 +139,7 @@ def test_equal_rerank_scores_keep_the_fused_order():
         model = "constant"
 
         def __call__(self, query, texts):
-            return [0.5] * len(texts)
+            return [0.5] * len(texts), 1
 
     assert ids(rerank("q", arm(5, 3, 8), Constant())) == [5, 3, 8]
 
@@ -212,6 +212,7 @@ def test_fusion_and_reranking_record_spans_beside_and_under_the_retrieve_span(mo
     assert hybrid["embedding.model"] == "fake-embedder"
     # A model behind an API has no revision to record.
     assert "embedding.revision" not in hybrid
+    # Five texts at 10 tokens each; the fake model has no listed price, so no cost is recorded.
     assert dict(spans["rerank"].attributes) == {
         "openinference.span.kind": "RERANKER",
         "reranker.model_name": "fake-reranker",
@@ -220,6 +221,7 @@ def test_fusion_and_reranking_record_spans_beside_and_under_the_retrieve_span(mo
         "rag.rerank.input_ids": fused_ids,
         "rag.rerank.scores": (30.0, 20.0, 10.0, 50.0, 40.0),
         "rag.rerank.top_n": 5,
+        "rag.rerank.input_tokens": 50,
     }
 
 

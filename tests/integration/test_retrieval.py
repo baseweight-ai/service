@@ -54,12 +54,12 @@ SNAPSHOT = "retrieval_snapshot"
 
 
 class ByLength:
-    """Scores each text by its length in characters."""
+    """Scores each text by its length in characters, and bills a token a character."""
 
     model = "fake-reranker"
 
     def __call__(self, query, texts):
-        return [float(len(text)) for text in texts]
+        return [float(len(text)) for text in texts], sum(map(len, texts))
 
 
 def temporary(conn, *tables):
@@ -393,18 +393,25 @@ def test_the_dense_arm_returns_its_full_depth_from_the_real_index():
         assert len(dense(conn, "any question at all", Fake())) == RERANK_CANDIDATES
 
 
-@pytest.mark.models
 @pytest.mark.network
 @pytest.mark.paid
-def test_a_real_query_returns_a_reranked_ranking_50_deep():
-    """The first committed question, embedded through the hosted API, fused and reranked."""
+def test_a_real_query_returns_a_reranked_ranking_50_deep(monkeypatch):
+    """The first committed question, embedded and reranked through the hosted APIs."""
     question = committed()[0]["question"]
     with db.connect() as conn:
         fused = hybrid(question, conn=conn, embedder=embedder(), statistics=corpus)
-    ranking = rerank(question, fused, Reranker())
+    exporter = capture(monkeypatch)
+    ranking = rerank(question, fused, Reranker.from_env())
+    (span,) = exporter.get_finished_spans()
+    billed = span.attributes["rag.rerank.input_tokens"]
+    print("reranked:", billed, "tokens,", span.attributes["app.cost_usd"], "USD")
     # Both arms find 50 chunks, so fusion keeps 50, and reranking reorders exactly those.
     assert len(fused) == 50
     assert sorted(h.chunk_id for h in ranking) == sorted(h.chunk_id for h in fused)
     assert [h.score for h in ranking] == sorted((h.score for h in ranking), reverse=True)
+    assert all(0 <= h.score <= 1 for h in ranking)
     assert prompt_chunks(ranking) == ranking[:8]
     assert {h.index_version for h in ranking} == {INDEX_VERSION}
+    # The provider's own count for the 50 pairs, priced at its listed $0.010 per million tokens.
+    assert billed > 0
+    assert span.attributes["app.cost_usd"] == pytest.approx(billed * 0.010e-6)
