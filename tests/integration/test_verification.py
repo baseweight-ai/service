@@ -1,5 +1,7 @@
 import json
+import pickle
 import re
+import threading
 import time
 import tomllib
 import unicodedata
@@ -25,6 +27,7 @@ from app.verification import (
     PROMPTS,
     JudgeFailed,
     JudgeTruncated,
+    Verdict,
     overlap,
     verify,
 )
@@ -45,11 +48,56 @@ from tests.unit.test_rrf import capture
 from tests.unit.test_select_questions import committed
 
 YES, NO = reply({"supported": True}), reply({"supported": False})
+SUPPORTED, UNSUPPORTED = Verdict(supported=True), Verdict(supported=False)
+CLAIM = re.compile(r"<claim>(.*)</claim>", re.DOTALL)
+WAIT_S = 5
 
 
 def generated(answer, *claims):
     """A generation of `answer` whose claims, each a text and a source_id, bind to CHUNKS."""
     return Generation(answer, bind(answer, claims, labelled(CHUNKS)), "fake", Usage())
+
+
+def claimed(*claims):
+    """A generation whose answer is `claims` in turn, each claim citing c1."""
+    return generated(" ".join(claims), *((claim, "c1") for claim in claims))
+
+
+class Judge:
+    """A judge answering each request by the claim it marks, whatever order the requests come in.
+
+    `answers` holds each claim's reply, or the error to raise. Each claim in `together` waits until
+    all of them are in flight, and each in `after` until the claim it names has been answered, so
+    the order replies return in is set here. The claims answered, in order, and the most calls in
+    flight at once are recorded.
+    """
+
+    def __init__(self, answers, together=(), after=None):
+        self.answers, self.together, self.after = answers, set(together), after or {}
+        self.done = {claim: threading.Event() for claim in answers}
+        self.gathered = threading.Barrier(len(self.together) or 1, timeout=WAIT_S)
+        self.answered, self.peak, self.in_flight = [], 0, 0
+        self.lock = threading.Lock()
+
+    def __call__(self, request):
+        claim = CLAIM.search(request["messages"][1]["content"])[1]
+        with self.lock:
+            self.in_flight += 1
+            self.peak = max(self.peak, self.in_flight)
+        try:
+            if claim in self.together:
+                self.gathered.wait()
+            if claim in self.after:
+                self.done[self.after[claim]].wait(WAIT_S)
+            answer = self.answers[claim]
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+                self.answered.append(claim)
+            self.done[claim].set()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
 # c1 is "Larkmoor > History.\nThe hamlet grew up around a ford." and c2 is
@@ -113,7 +161,11 @@ def test_overlap_is_the_share_of_the_claims_content_words_the_chunk_holds(claim,
 def test_a_citation_below_the_floor_is_unsupported_without_asking_the_judge():
     provider = Fake()
     result = verify(generated(MILL, (MILL, "c1")), provider)
-    assert (result.overlaps, result.supported, result.unsupported) == ((0.0,), (False,), ("c1",))
+    assert (result.overlaps, result.verdicts, result.unsupported) == (
+        (0.0,),
+        (UNSUPPORTED,),
+        ("c1",),
+    )
     assert provider.requests == []
 
 
@@ -177,18 +229,21 @@ def test_the_judge_reads_the_claim_marked_in_place_within_the_whole_answer():
 
 def test_the_ratio_and_unsupported_markers_follow_one_verdict_per_citation():
     generation = generated(f"{FORD} {MILL}", (FORD, "c1"), (MILL, "c2"), (MILL, "c1"))
-    provider = Fake(YES, NO)
-    result = verify(generation, provider)
+    judge = Judge({FORD: YES, MILL: NO})
+    result = verify(generation, judge)
     # MILL on c1 falls below the floor, so only the first two citations are judged.
-    assert len(provider.requests) == 2
-    assert (result.supported, result.unsupported) == ((True, False, False), ("c2", "c1"))
+    assert sorted(judge.answered) == sorted([FORD, MILL])
+    assert (result.verdicts, result.unsupported) == (
+        (SUPPORTED, UNSUPPORTED, UNSUPPORTED),
+        ("c2", "c1"),
+    )
     # One supported citation of three.
     assert result.ratio == pytest.approx(1 / 3)
 
 
 def test_an_answer_citing_nothing_has_no_ratio_and_asks_the_judge_nothing():
     result = verify(generated("The passages do not say."), Fake())
-    assert (result.supported, result.ratio, result.unsupported, result.model) == (
+    assert (result.verdicts, result.ratio, result.unsupported, result.model) == (
         (),
         None,
         (),
@@ -207,14 +262,14 @@ def test_an_answer_citing_nothing_has_no_ratio_and_asks_the_judge_nothing():
     ],
     ids=["string", "extra-field", "malformed", "cut-short"],
 )
-def test_an_invalid_or_cut_verdict_fails_at_once_with_all_the_usage_spent(
+def test_an_invalid_or_cut_verdict_fails_unasked_again_with_all_the_usage_spent(
     second, error, input_tokens
 ):
-    provider = Fake(YES, second)
+    judge = Judge({FORD: YES, MILL: second})
     with pytest.raises(error) as failed:
-        verify(CORRECT, provider)
-    # FORD's verdict and then MILL's, each of 100 prompt tokens; MILL's is not asked for again.
-    assert len(provider.requests) == 2
+        verify(CORRECT, judge)
+    # FORD's verdict and MILL's, each of 100 prompt tokens; MILL's is not asked for again.
+    assert sorted(judge.answered) == sorted([FORD, MILL])
     assert failed.value.usage.input_tokens == input_tokens
 
 
@@ -226,12 +281,13 @@ def test_a_response_generation_retries_as_malformed_fails_the_verdict_at_once(ma
     assert len(provider.requests) == 1
 
 
-def test_a_judges_400_carries_its_status_and_the_usage_spent_before_it():
+def test_a_judges_400_carries_its_status_and_the_usage_the_other_call_spent():
     with serving(answering((200, json.dumps(YES).encode()), REJECTED)) as base_url:
         with pytest.raises(ProviderError) as failed:
             verify(CORRECT, OpenAICompatible(base_url, "test-key", "fake"))
     assert failed.value.status == 400
-    # FORD's verdict was paid for: 100 prompt and 20 completion tokens.
+    # The two calls go together, and whichever the server answered first was paid for: 100 prompt
+    # and 20 completion tokens.
     assert (failed.value.usage.input_tokens, failed.value.usage.output_tokens) == (100, 20)
 
 
@@ -245,9 +301,11 @@ def test_the_recording_provider_passes_a_malformed_response_on_to_be_judged():
     [RuntimeError("503"), TimeoutError("timed out"), KeyError("choices")],
     ids=["runtime", "timeout", "key"],
 )
-def test_whatever_a_provider_raises_arrives_as_one_error_with_the_usage_spent_before_it(raised):
+def test_whatever_a_provider_raises_arrives_as_one_error_with_the_usage_the_other_call_spent(
+    raised,
+):
     with pytest.raises(ProviderError) as failed:
-        verify(CORRECT, Fake(YES, raised))
+        verify(CORRECT, Judge({FORD: YES, MILL: raised}))
     assert (failed.value.__cause__, failed.value.status) == (raised, None)
     # FORD's verdict was paid for: 100 prompt and 20 completion tokens.
     assert (failed.value.usage.input_tokens, failed.value.usage.output_tokens) == (100, 20)
@@ -258,6 +316,84 @@ def test_a_200_whose_body_is_not_json_fails_the_verdict_at_once_as_malformed():
     with serving(answering((200, b"not json"))) as base_url:
         with pytest.raises(JudgeFailed):
             verify(generated(MILL, (MILL, "c2")), OpenAICompatible(base_url, "test-key", "fake"))
+
+
+def test_verdicts_keep_citation_order_whatever_order_the_judge_answers_in(monkeypatch):
+    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+    answers = {
+        "First.": reply({"supported": True}, "judge-1"),
+        "Second.": reply({"supported": False}, "judge-2"),
+        "Third.": reply({"supported": True}, "judge-3"),
+    }
+    # Each claim's call waits for the next one's, so the replies return third, second, first.
+    judge = Judge(answers, after={"First.": "Second.", "Second.": "Third."})
+    result = verify(claimed(*answers), judge)
+    assert judge.answered == ["Third.", "Second.", "First."]
+    assert result.verdicts == (SUPPORTED, UNSUPPORTED, SUPPORTED)
+    # The model reported is the one the last citation's verdict named, though it came back first.
+    assert result.model == "judge-3"
+    assert (result.ratio, result.unsupported) == (pytest.approx(2 / 3), ("c1",))
+
+
+def test_each_judge_call_runs_in_a_thread_of_its_own_under_the_verification_span(monkeypatch):
+    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+    exporter = captured(monkeypatch)
+    answers = {"First.": YES, "Second.": YES}
+    # Both calls wait until both are in flight, which only concurrent calls can be.
+    verify(claimed(*answers), Judge(answers, together=answers))
+    *judged, span = exporter.get_finished_spans()
+    assert [judge.name for judge in judged] == ["judge", "judge"]
+    # A thread does not inherit the current span, so each was handed the verification span's.
+    for judge in judged:
+        assert judge.parent is not None and judge.parent.span_id == span.context.span_id
+        assert judge.context.trace_id == span.context.trace_id
+    first, second = sorted(judged, key=lambda judge: judge.start_time)
+    assert second.start_time < first.end_time
+
+
+@pytest.mark.parametrize(
+    ("failing", "held", "error", "counts"),
+    [
+        # An invalid verdict is paid for, like each held call: 3 x 100 input and 3 x 20 output.
+        (reply({"supported": "true"}), YES, JudgeFailed, (300, 60)),
+        # A provider's error answers nothing to pay for, leaving the held calls: 2 x 100, 2 x 20.
+        (ProviderError("the provider raised", 500), YES, ProviderError, (200, 40)),
+        # A held call that reports no counts leaves the sum unknown, never adding it as zero.
+        (
+            reply({"supported": "true"}),
+            reply({"supported": True}, usage=None),
+            JudgeFailed,
+            (None, None),
+        ),
+    ],
+    ids=["invalid-verdict", "provider-error", "unreported-usage"],
+)
+def test_a_failure_is_raised_once_the_calls_in_flight_return_carrying_all_their_usage(
+    monkeypatch, failing, held, error, counts
+):
+    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+    answers = {"First.": held, "Second.": failing, "Third.": held}
+    # The first and third claims' calls wait for the second's, whose failure comes back first.
+    judge = Judge(answers, after={"First.": "Second.", "Third.": "Second."})
+    with pytest.raises(error) as failed:
+        verify(claimed(*answers), judge)
+    assert judge.answered[0] == "Second." and sorted(judge.answered) == sorted(answers)
+    spent = failed.value.usage
+    assert (spent.input_tokens, spent.output_tokens) == counts
+    if isinstance(failed.value, JudgeFailed):
+        # The judge's errors are rebuilt from their arguments, so those carry the whole cost too.
+        assert pickle.loads(pickle.dumps(failed.value)).usage == spent
+
+
+def test_six_judge_calls_run_at_once_and_a_seventh_waits_for_a_free_slot(monkeypatch):
+    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+    claims = [f"Claim {n}." for n in range(1, 9)]
+    # The first six calls wait until all six are in flight; the last two answer at once.
+    judge = Judge(dict.fromkeys(claims, YES), together=claims[:6])
+    result = verify(claimed(*claims), judge)
+    assert judge.peak == 6
+    assert sorted(judge.answered) == sorted(claims)
+    assert result.verdicts == (SUPPORTED,) * 8
 
 
 def test_the_judges_usage_is_priced_at_its_listed_prices():
@@ -323,7 +459,7 @@ def test_known_failure_a_true_paraphrase_below_the_floor_is_marked_unsupported_u
     assert 1 / 6 < OVERLAP_FLOOR
     # This verdict is wrong: c2 says the mill closed in 1901, which supports the claim. The floor
     # marks it unsupported without the judge ever seeing it, which is the cost the floor carries.
-    assert (result.supported, result.unsupported, provider.requests) == ((False,), ("c2",), [])
+    assert (result.verdicts, result.unsupported, provider.requests) == ((UNSUPPORTED,), ("c2",), [])
 
 
 @pytest.mark.paid
@@ -337,7 +473,7 @@ def test_the_real_judge_passes_a_correct_citation_and_flags_a_miscited_one(
     generation, supported, ratio
 ):
     result = verify(generation, Recording(OpenAICompatible.from_env("JUDGE_MODEL"), "judge"))
-    print("overlaps:", result.overlaps, "verdicts:", result.supported, "usage:", result.usage)
+    print("overlaps:", result.overlaps, "verdicts:", result.verdicts, "usage:", result.usage)
     # Less stop words, FORD's words larkmoor, grew, around and ford are all in c1 (4/4), and MILL's
     # are all in c2 (3/3). Of larkmoor, grew, around and mill, c1 holds three (3/4); of mill,
     # closed and 1901, c2 holds all three (3/3). Every citation is the judge's to decide.
@@ -347,7 +483,7 @@ def test_the_real_judge_passes_a_correct_citation_and_flags_a_miscited_one(
     # no flip in 40. The flips seen before came from another claim and chunk. A failure may still
     # be a flip, so measure the rate again before changing what this asserts; exact verdicts are
     # kept because the denied claim in the miscited fixture is what the judge exists to catch.
-    assert (result.supported, result.ratio) == (supported, ratio)
+    assert (tuple(v.supported for v in result.verdicts), result.ratio) == (supported, ratio)
 
 
 @pytest.mark.paid
@@ -365,12 +501,12 @@ def test_a_second_real_query_reports_a_supported_ratio():
     print("verified in", f"{time.perf_counter() - started:.2f} s", "usage:", result.usage)
     print("question:", question)
     print("answer:", generation.answer)
-    for citation, share, supported in zip(
-        generation.bound.citations, result.overlaps, result.supported, strict=True
+    for citation, share, verdict in zip(
+        generation.bound.citations, result.overlaps, result.verdicts, strict=True
     ):
         chunk_id = citation.source.chunk_id
-        print(citation.marker, chunk_id, f"{share:.3f}", supported, repr(citation.claim))
+        print(citation.marker, chunk_id, f"{share:.3f}", verdict.supported, repr(citation.claim))
     print("ratio:", result.ratio, "unsupported:", result.unsupported)
     # Supported citations over citations, and none for an answer that cites nothing.
-    verdicts = result.supported
-    assert result.ratio == (sum(verdicts) / len(verdicts) if verdicts else None)
+    supported = [verdict.supported for verdict in result.verdicts]
+    assert result.ratio == (sum(supported) / len(supported) if supported else None)

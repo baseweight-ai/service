@@ -12,7 +12,7 @@ from app.citations import bind, labelled
 from app.db import Index
 from app.generation import Generation, Usage
 from app.retrieval import Hit
-from app.verification import Verification
+from app.verification import Verdict, Verification
 from tests.integration.test_generation import FORD, MILL
 
 GOLDEN = Path(__file__).parents[2] / "openapi.json"
@@ -110,7 +110,8 @@ class Service:
         unsupported = tuple(c.marker for c, ok in zip(citations, supported) if not ok)
         ratio = generation.bound.supported_ratio(supported)
         overlaps = (1.0,) * len(citations)
-        return Verification(overlaps, supported, ratio, unsupported, JUDGE, self.verified_usage)
+        verdicts = tuple(Verdict(supported=ok) for ok in supported)
+        return Verification(overlaps, verdicts, ratio, unsupported, JUDGE, self.verified_usage)
 
     def stages(self):
         return Stages(

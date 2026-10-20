@@ -48,7 +48,7 @@ from app.generation import (
     generate,
 )
 from app.retrieval import Corpus, CorpusCache, Hit, Ranking, hybrid, prompt_chunks
-from app.verification import JudgeFailed, JudgeTruncated, Verification, verify
+from app.verification import JudgeFailed, JudgeTruncated, Verdict, Verification, verify
 from ingest.build_index import PROMPT_CHUNKS, versions
 from ingest.embed import floor
 
@@ -412,7 +412,7 @@ def marked(answer: str, ends: Sequence[int]) -> str:
 def cited(
     marker: str,
     citation: Citation[Hit],
-    supported: bool,
+    verdict: Verdict,
     titles: Mapping[str, str],
     settings: Settings,
 ) -> schemas.Citation:
@@ -427,7 +427,7 @@ def cited(
         url=settings.page_url(hit.source_doc_id, title),
         snippet=hit.text,
         score=hit.score,
-        supported=supported,
+        supported=verdict.supported,
     )
 
 
@@ -473,7 +473,7 @@ def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> sc
             raise MarkedAnswer("the answer holds citation marker syntax")
         verification = stages.verify(generation, stages.judge)
         ordered = sorted(
-            zip(generation.bound.citations, verification.supported, strict=True),
+            zip(generation.bound.citations, verification.verdicts, strict=True),
             key=lambda judged: (judged[0].end, judged[0].start),
         )
         answer = marked(generation.answer, [citation.end for citation, _ in ordered])
@@ -484,8 +484,8 @@ def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> sc
     return schemas.ChatResponse(
         answer=answer,
         citations=[
-            cited(f"c{n}", citation, supported, titles, settings)
-            for n, (citation, supported) in enumerate(ordered, 1)
+            cited(f"c{n}", citation, verdict, titles, settings)
+            for n, (citation, verdict) in enumerate(ordered, 1)
         ],
         citation_supported_ratio=verification.ratio,
         trace_id=trace_id,
