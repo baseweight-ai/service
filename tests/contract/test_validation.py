@@ -21,21 +21,20 @@ def test_a_query_holds_1_to_2000_characters(length, status):
     assert answered == status
     # The bound is what caps a query's BM25 terms, so a refused query reaches no stage.
     assert service.questions == ([query] if status == 200 else [])
-    assert len(service.connections) == (1 if status == 200 else 0)
 
 
 @pytest.mark.parametrize("top_k, status", [(0, 400), (1, 200), (8, 200), (9, 400)])
 def test_top_k_is_1_to_8_and_is_how_many_chunks_the_prompt_takes(top_k, status):
     answered, service = chat({"query": "Where is Larkmoor?", "top_k": top_k})
     assert answered == status
-    assert [len(chunks) for _, chunks, _ in service.prompts] == ([top_k] if status == 200 else [])
+    assert [len(chunks) for _, chunks in service.prompts] == ([top_k] if status == 200 else [])
 
 
 @pytest.mark.parametrize("extra", [{}, {"top_k": None}, {"session_id": "s-1"}])
 def test_without_top_k_the_prompt_takes_8_of_the_10_fused_chunks(extra):
     answered, service = chat({"query": "Where is Larkmoor?", **extra})
     assert answered == 200
-    assert [len(chunks) for _, chunks, _ in service.prompts] == [8]
+    assert [len(chunks) for _, chunks in service.prompts] == [8]
 
 
 @pytest.mark.parametrize(
@@ -55,7 +54,7 @@ def test_without_top_k_the_prompt_takes_8_of_the_10_fused_chunks(extra):
 def test_a_body_outside_the_schema_is_refused_without_coercion(body):
     answered, service = chat(body)
     assert answered == 400
-    assert service.connections == []
+    assert service.questions == []
 
 
 @pytest.mark.parametrize(
@@ -75,4 +74,4 @@ def test_a_query_postgres_text_cannot_store_is_refused_before_any_stage(query, s
 def test_a_session_id_holds_at_most_128_characters(length, status):
     answered, service = chat({"query": "Where is Larkmoor?", "session_id": "s" * length})
     assert answered == status
-    assert len(service.connections) == (1 if status == 200 else 0)
+    assert len(service.questions) == (1 if status == 200 else 0)

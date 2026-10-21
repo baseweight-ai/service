@@ -6,6 +6,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
 from app import api, retrieval
 from app.generation import GenerationFailed, Usage
+from app.rewrite import Rewrite
 from app.verification import JudgeFailed
 from tests.contract.fakes import (
     EMBEDDER,
@@ -77,20 +78,27 @@ def test_an_answer_citing_nothing_has_a_null_ratio_not_zero():
     assert body["citation_supported_ratio"] is None
 
 
-def test_usage_sums_generation_and_judging_and_an_unreported_count_stays_null():
-    # Input 1,000 + 600 = 1,600 tokens, output 200 + 12 = 212,
-    # cost $0.00027 + $0.000528 = $0.000798.
-    assert chat(Service())["usage"] == {
-        "input_tokens": 1600,
-        "output_tokens": 212,
-        "cost_usd": pytest.approx(0.000798),
+def test_usage_counts_the_language_model_tokens_and_every_calls_cost_an_unknown_staying_null():
+    # Tokens from the rewrite, generation and judging: input 450 + 1,000 + 600 = 2,050, output
+    # 83 + 200 + 12 = 295. Cost $0.0001173 for the rewrite + $0.0000024 for retrieval + $0.00027
+    # + $0.000528 = $0.0009177.
+    rewritten = Rewrite((), False, Usage(450, 0, 83, 0.0001173))
+    assert chat(Service(rewritten=rewritten, retrieved_cost=0.0000024))["usage"] == {
+        "input_tokens": 2050,
+        "output_tokens": 295,
+        "cost_usd": pytest.approx(0.0009177),
     }
+    # A rewrite its timeout cut may still have been billed, so the turn reports no figure at all.
+    cut = Rewrite((), True, Usage(None, None, None, None))
+    assert set(chat(Service(rewritten=cut))["usage"].values()) == {None}
     unreported = Service(verified_usage=Usage(600, 0, None, None))
     assert chat(unreported)["usage"] == {
         "input_tokens": 1600,
         "output_tokens": None,
         "cost_usd": None,
     }
+    # A retrieval whose cost is not known leaves the turn's unknown, whatever the rest cost.
+    assert chat(Service(retrieved_cost=None))["usage"]["cost_usd"] is None
 
 
 def test_the_response_names_the_model_that_answered_the_index_and_the_latency():
@@ -103,10 +111,18 @@ def test_the_response_names_the_model_that_answered_the_index_and_the_latency():
     assert body["model"] is None
 
 
-def test_the_prompt_takes_the_fused_ranking_in_order_and_no_connection_is_held_meanwhile():
+def test_the_prompt_takes_the_fused_ranking_in_order():
     service = Service()
     chat(service)
-    assert service.prompts == [(QUESTION["query"], HITS[:8], True)]
+    assert service.prompts == [(QUESTION["query"], HITS[:8])]
+
+
+def test_the_question_is_rewritten_then_retrieved_with_its_sub_queries_beside_it():
+    service = Service(rewritten=Rewrite(("age of the ford",), False, Usage()))
+    chat(service)
+    # The question is rewritten once, and retrieval searches it and its sub-query together.
+    assert service.rewrites == service.questions == [QUESTION["query"]]
+    assert service.sub_queries == [("age of the ford",)]
 
 
 def test_trace_id_is_null_while_nothing_records_and_the_turns_trace_once_something_does(
@@ -151,10 +167,11 @@ def test_meta_reports_models_and_licences_the_corpus_the_pipeline_and_the_limits
             "generator": {"id": GENERATOR, "license": "Apache-2.0"},
             "judge": {"id": JUDGE, "license": "Apache-2.0"},
             "embedding": {"id": EMBEDDER, "license": "Apache-2.0"},
+            "reranker": {"id": retrieval.RERANKER_MODEL, "license": "Apache-2.0"},
         },
         "corpus": "fixture-corpus",
         "attribution": "Fixture text, CC BY-SA 4.0.",
-        "pipeline": "hybrid",
+        "pipeline": "full",
         "limits": {"max_turns_per_hour": None, "max_output_tokens": 4096, "max_steps": 1},
         "public_mode": "read_only",
     }
@@ -162,23 +179,30 @@ def test_meta_reports_models_and_licences_the_corpus_the_pipeline_and_the_limits
     assert other["models"]["judge"] == {"id": "other/model", "license": None}
 
 
-def test_health_reports_the_models_its_stages_run_and_no_reranker_because_none_is_served():
+def test_health_reports_the_models_its_stages_run_the_reranker_among_them():
     assert client(Service()).get("/v1/health").json() == {
         "status": "ok",
         "git_sha": SETTINGS.git_sha,
         "index_version": "v1",
         "generator_model": GENERATOR,
         "embedding_model": EMBEDDER,
-        "reranker_model": None,
+        "reranker_model": retrieval.RERANKER_MODEL,
         "corpus": "fixture-corpus",
         "doc_count": 2,
         "chunk_count": 10,
     }
-    served = client(Service(generator=Runs("served/generator"), embedder=Runs("served/embedder")))
+    served = client(
+        Service(
+            generator=Runs("served/generator"),
+            embedder=Runs("served/embedder"),
+            scorer=Runs("served/reranker"),
+        )
+    )
     health = served.get("/v1/health").json()
-    assert (health["generator_model"], health["embedding_model"]) == (
+    assert (health["generator_model"], health["embedding_model"], health["reranker_model"]) == (
         "served/generator",
         "served/embedder",
+        "served/reranker",
     )
 
 
@@ -186,6 +210,7 @@ def test_a_turn_hands_each_model_stage_the_object_health_and_meta_name():
     service = Service()
     chat(service)
     # By identity, since an equal copy of the object that health and meta name is not what ran.
-    named = [service.embedder, service.generator, service.judge]
+    # The generator rewrites the question before it answers it.
+    named = [service.generator, service.embedder, service.scorer, service.generator, service.judge]
     assert len(service.handed) == len(named)
     assert all(handed is name for handed, name in zip(service.handed, named))

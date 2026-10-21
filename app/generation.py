@@ -8,6 +8,7 @@ retried once and then fails, so an answer never sheds its citations in order to 
 import hashlib
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -196,6 +197,10 @@ class ProviderError(RuntimeError):
         self.status, self.usage = status, None
 
 
+# The code of the 400 Groq answers every key of an organisation with once its spend limit is hit.
+SPEND_LIMIT = re.compile(r'"code"\s*:\s*"blocked_api_access"')
+
+
 Provider = Callable[[dict[str, Any]], Any]
 
 
@@ -343,14 +348,15 @@ class OpenAICompatible:
         secured("LLM_BASE_URL", values["LLM_BASE_URL"])
         return cls(*values.values())
 
-    def __call__(self, body: Mapping[str, Any]) -> Any:
+    def __call__(self, body: Mapping[str, Any], timeout_s: float | None = None) -> Any:
         """The chat completion for `body` as parsed JSON, or the body's text if it is not JSON.
 
-        Any failure raises ProviderError. Only a whole error response, its status line, headers and
-        the first 2,000 bytes of its body, gives it a status, and that response is its cause.
+        Each socket operation waits `timeout_s`, or TIMEOUT_S unless a caller sets one. Any failure
+        raises ProviderError. Only a whole error response, its status line, headers and the first
+        2,000 bytes of its body, gives it a status, and that response is its cause.
         """
         try:
-            raw = self._answered(body)
+            raw = self._answered(body, TIMEOUT_S if timeout_s is None else timeout_s)
         except ProviderError:
             raise
         except Exception as error:
@@ -364,7 +370,7 @@ class OpenAICompatible:
             # No chat completion, which the stage reading it handles as a malformed response.
             return raw.decode(errors="replace")
 
-    def _answered(self, body: Mapping[str, Any]) -> bytes:
+    def _answered(self, body: Mapping[str, Any], timeout_s: float) -> bytes:
         """The body of this endpoint's answer to `body`; an error status raises ProviderError."""
         sent = urllib.request.Request(
             f"{self.base_url}/chat/completions",
@@ -377,7 +383,7 @@ class OpenAICompatible:
             },
         )
         try:
-            with send(OPENER, sent, TIMEOUT_S) as response:
+            with send(OPENER, sent, timeout_s) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
             failure = f"{self.base_url} answered {error.code}: {error_detail(error)}"

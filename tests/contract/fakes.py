@@ -1,7 +1,7 @@
 """The API over fake stages that record what reached them: no database, model or provider."""
 
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from psycopg.rows import tuple_row
@@ -11,7 +11,8 @@ from app.api import Settings, Stages, create_app
 from app.citations import bind, labelled
 from app.db import Index
 from app.generation import Generation, Usage
-from app.retrieval import Hit
+from app.retrieval import RERANKER_MODEL, Hit, Retrieval
+from app.rewrite import Rewrite
 from app.verification import Verdict, Verification
 from tests.integration.test_generation import FORD, MILL
 
@@ -27,15 +28,18 @@ SETTINGS = Settings(
     origins=(ORIGIN,),
 )
 
-HITS = [
-    Hit(11, "7", 0, 2, "Larkmoor > History.\nThe hamlet grew up around a ford.", "v1", 0.032),
-    Hit(12, "7", 2, 4, "Larkmoor > Industry.\nThe mill closed in 1901.", "v1", 0.031),
-    *(
-        Hit(20 + i, "9", i, i + 1, f"Elsewhere > Part {i}.\nNo word on it.", "v1", 0.01)
-        for i in range(8)
-    ),
-]
 TITLES = {"7": "Larkmoor", "9": "Elsewhere"}
+HITS = [
+    replace(hit, title=TITLES[hit.source_doc_id])
+    for hit in [
+        Hit(11, "7", 0, 2, "Larkmoor > History.\nThe hamlet grew up around a ford.", "v1", 0.032),
+        Hit(12, "7", 2, 4, "Larkmoor > Industry.\nThe mill closed in 1901.", "v1", 0.031),
+        *(
+            Hit(20 + i, "9", i, i + 1, f"Elsewhere > Part {i}.\nNo word on it.", "v1", 0.01)
+            for i in range(8)
+        ),
+    ]
+]
 
 
 @dataclass(frozen=True)
@@ -64,18 +68,19 @@ class Service:
     model = GENERATOR
     generated_usage = Usage(1000, 0, 200, 0.00027)
     verified_usage = Usage(600, 0, 12, 0.000528)
-    ranking = HITS
-    pages = TITLES
+    ranking, retrieved_cost = HITS, 0.0
+    rewritten = Rewrite((), False, Usage())
     index = Index("v1", 2, 10)
     implied = "v1"
     connection = {"autocommit": True, "row_factory": tuple_row}
     embedder, generator, judge = Runs(EMBEDDER), Runs(GENERATOR), Runs(JUDGE)
+    scorer = Runs(RERANKER_MODEL)
 
     def __init__(self, fails=None, **changes):
         self.__dict__.update(changes)
         self.fails = fails or {}
         self.connections, self.questions, self.prompts, self.judged = [], [], [], []
-        self.handed = []
+        self.handed, self.rewrites, self.sub_queries = [], [], []
 
     def _fail(self, stage):
         if stage in self.fails:
@@ -85,18 +90,22 @@ class Service:
         self.connections.append(Connection(**self.connection))
         return self.connections[-1]
 
-    def retrieve(self, conn, query, embedder):
-        self.handed.append(embedder)
+    def rewrite(self, query, generator):
+        self.handed.append(generator)
+        self.rewrites.append(query)
+        self._fail("rewrite")
+        return self.rewritten
+
+    def retrieve(self, query, sub_queries, embedder, scorer):
+        self.handed.extend((embedder, scorer))
         self._fail("retrieve")
         self.questions.append(query)
-        return list(self.ranking)
-
-    def titles(self, conn, source_doc_ids):
-        return {page: self.pages[page] for page in source_doc_ids if page in self.pages}
+        self.sub_queries.append(tuple(sub_queries))
+        return Retrieval(list(self.ranking), self.retrieved_cost)
 
     def generate(self, question, chunks, generator):
         self.handed.append(generator)
-        self.prompts.append((question, list(chunks), all(c.closed for c in self.connections)))
+        self.prompts.append((question, list(chunks)))
         self._fail("generate")
         bound = bind(self.answer, self.claims, labelled(chunks))
         return Generation(self.answer, bound, self.model, self.generated_usage)
@@ -116,12 +125,13 @@ class Service:
     def stages(self):
         return Stages(
             connect=self.connect,
+            rewrite=self.rewrite,
             retrieve=self.retrieve,
-            titles=self.titles,
             index=lambda conn: self.index,
             generate=self.generate,
             verify=self.verify,
             embedder=self.embedder,
+            scorer=self.scorer,
             generator=self.generator,
             judge=self.judge,
             index_version=self.implied,

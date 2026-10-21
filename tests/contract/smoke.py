@@ -1,9 +1,8 @@
 """Exercise every route of the API running at a URL, stopping paid chats at a spend cap.
 
 Run as `python -m tests.contract.smoke URL QUESTIONS CAP_USD`. Each body is checked against the
-contract's own models. A chat reports what it cost, so no chat is asked once the dearest so far
-could take the total past the cap, or once a chat's cost went unreported; a chat not asked, like
-any other check not passed, fails the run.
+contract's own models. A chat is charged what it reported, or else the most it could have cost,
+and none is asked once a charge is unbounded or could pass the cap; one not asked fails the run.
 """
 
 import http.client
@@ -13,13 +12,14 @@ import math
 import sys
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from app import schemas
+from app import generation, retrieval, rewrite, schemas, verification
+from ingest.build_index import RERANK_CANDIDATES
 from tests.contract.fakes import GOLDEN
 
 TIMEOUT_S = 300.0
@@ -28,6 +28,15 @@ HEALTH = (
     "git_sha index_version doc_count chunk_count generator_model embedding_model reranker_model"
 )
 CHAT = "model index_version latency_ms trace_id citation_supported_ratio usage"
+# Each model's context window in tokens, which bounds what one request to it can read, as Groq's
+# model pages and DeepInfra's model records gave them on 2026-10-20. A model missing here has no
+# bound, so a chat on it whose cost went unreported stops the run.
+CONTEXT_TOKENS = {
+    "openai/gpt-oss-120b": 131_072,
+    "qwen/qwen3.8-27b": 131_072,
+    "Qwen/Qwen3-Embedding-0.6B": 32_768,
+    "Qwen/Qwen3-Reranker-0.6B": 32_768,
+}
 
 
 def parsed(raw: bytes) -> Any:
@@ -89,6 +98,43 @@ def two_questions(path: Path) -> list[str] | None:
     return found if len(found) == 2 and all(isinstance(q, str) for q in found) else None
 
 
+def _written(model: str, tokens: int) -> float | None:
+    """The most one completion by `model` bills: its whole context read and `tokens` written."""
+    price, window = generation.PRICES.get(model), CONTEXT_TOKENS.get(model)
+    if price is None or window is None:
+        return None
+    return window * price.input + tokens * price.output
+
+
+def _read(model: str, prices: Mapping[str, float], texts: int) -> float | None:
+    """The most one call by `model` bills for reading `texts` inputs, each its context long."""
+    price, window = prices.get(model), CONTEXT_TOKENS.get(model)
+    return None if price is None or window is None else texts * window * price
+
+
+def ceiling(meta: dict | None, answer: dict) -> float | None:
+    """The most the chat that gave `answer` could have cost, None if a call of it has no bound.
+
+    It counts the calls `meta` says the service makes: generation's attempts, a judge call for each
+    citation, the query's embedding, the rewrite and its sub-queries under `full`, and the rerank.
+    """
+    if meta is None:
+        return None
+    models = {role: model["id"] for role, model in meta["models"].items()}
+    full = meta["pipeline"] == "full"
+    texts = 1 + (rewrite.MAX_SUB_QUERIES if full else 0)
+    calls = [
+        *[_written(models["generator"], generation.MAX_OUTPUT_TOKENS)] * generation.ATTEMPTS,
+        *[_written(models["judge"], verification.MAX_OUTPUT_TOKENS)] * len(answer["citations"]),
+        _read(models["embedding"], retrieval.EMBEDDING_PRICES, texts),
+    ]
+    if full:
+        calls.append(_written(models["generator"], rewrite.MAX_OUTPUT_TOKENS))
+    if "reranker" in models:
+        calls.append(_read(models["reranker"], retrieval.RERANKER_PRICES, RERANK_CANDIDATES))
+    return None if None in calls else sum(calls)
+
+
 def main(
     url: str,
     questions: Path,
@@ -141,17 +187,22 @@ def main(
         asks = []
     chats = zip(asks, [{}, {"top_k": 4, "session_id": "smoke"}])
     costs: list[float | None] = []
+    charged: list[float | None] = []
     for n, (question, options) in enumerate(chats, 1):
         # A comparison NaN cannot pass, so a cost no sum can be made of stops the run too.
-        within = None not in costs and sum(costs) + max(costs, default=0.0) <= cap
+        within = None not in charged and sum(charged) + max(charged, default=0.0) <= cap
         if not within:
             failures.append(f"paid chat {n}")
-            reason = "the spend so far is unknown or could pass the cap"
+            reason = "a chat so far has no bound, or the spend could pass the cap"
             print(f"FAILED: paid chat {n} not asked: {reason}")
             break
         body = {"query": question, **options}
         answer = asked("POST", "/v1/chat", 200, schemas.ChatResponse, body)
         costs.append(answer["usage"]["cost_usd"] if answer else None)
+        # The cap is a guard, so a cost the API could not report is charged the most the chat
+        # could have cost; a chat with no answer to bound it by has no charge at all.
+        unreported = answer is not None and costs[-1] is None
+        charged.append(ceiling(meta, answer) if unreported else costs[-1])
         if answer is None:
             continue
         print(head("POST", "/v1/chat", 200) + f"question {n} of {questions.name} {options}")
@@ -164,7 +215,11 @@ def main(
             )
         print(f"{INDENT}answer: {answer['answer']}")
     total = "unknown" if None in costs else f"${sum(costs):.8f}"
-    print(f"paid: {len(costs)} chats, {total} as the API reported it, against a ${cap} cap")
+    bounded = "no bound" if None in charged else f"${sum(charged):.8f}"
+    print(
+        f"paid: {len(costs)} chats, {total} as the API reported it,"
+        f" {bounded} charged against a ${cap} cap"
+    )
     print("FAILED: " + ", ".join(failures) if failures else "every check passed")
     return 1 if failures else 0
 

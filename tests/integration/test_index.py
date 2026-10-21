@@ -104,9 +104,15 @@ class Fake:
             self.tokens += len(text)
             yield [i], unit(text)[None]
 
+    def document(self, text):
+        return unit(text), len(text)
+
     def query(self, text, timeout=None):
         self.waited = timeout
         return unit(text)
+
+    def queries(self, texts):
+        return np.array([unit(text) for text in texts]), sum(map(len, texts))
 
 
 def definitions(conn):

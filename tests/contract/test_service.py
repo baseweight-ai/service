@@ -17,9 +17,11 @@ from starlette.testclient import TestClient
 from app import api, db
 from app.api import Settings, configured, create_app, live, opened, revision
 from app.db import Index
+from app.retrieval import RERANKER_MODEL
 from ingest.embed import EmbeddingFailed
 from ingest.run_ingest import INSERT_DOCUMENT
 from tests.contract.fakes import Connection, Service
+from tests.contract.test_errors import logged
 from tests.integration.test_index import Fake, embedding_recipe, index_recipe, sha, unit
 from tests.integration.test_retrieval import restamp, temporary, write
 
@@ -29,6 +31,8 @@ ENVIRONMENT = {
     "LLM_API_KEY": "unused",
     "LLM_MODEL": "served/generator",
     "JUDGE_MODEL": "served/judge",
+    "RERANKER_BASE_URL": "http://127.0.0.1:9/v1/inference",
+    "RERANKER_API_KEY": "unused",
     "DATABASE_URL": "postgresql://unused@127.0.0.1:9/unused",
     "CORS_ORIGINS": "https://a.example, https://b.example",
 }
@@ -95,11 +99,12 @@ def test_meta_names_each_model_by_the_object_the_live_stages_run(environment):
         "generator": {"id": "served/generator", "license": None},
         "judge": {"id": "served/judge", "license": None},
         "embedding": {"id": "served/embedder", "license": None},
+        "reranker": {"id": RERANKER_MODEL, "license": "Apache-2.0"},
     }
     assert meta.headers["access-control-allow-origin"] == "https://b.example"
 
 
-@pytest.mark.parametrize("variable", ["JUDGE_MODEL", "DATABASE_URL"])
+@pytest.mark.parametrize("variable", ["JUDGE_MODEL", "RERANKER_API_KEY", "DATABASE_URL"])
 def test_a_missing_variable_fails_before_the_embedder_is_loaded(environment, variable):
     environment.delenv(variable)
     with pytest.raises(RuntimeError, match=variable):
@@ -194,9 +199,9 @@ def test_the_live_stages_carry_the_index_version_their_embedder_implies(environm
 def test_one_request_at_a_time_reads_and_stores_the_corpus_statistics(environment, monkeypatch):
     gate = Gate()
     monkeypatch.setattr(api, "CorpusCache", lambda: gate)
-    monkeypatch.setattr(api, "hybrid", lambda query, conn, embedder, statistics: statistics(conn))
+    monkeypatch.setattr(api, "retrieve", lambda query, statistics, **stages: statistics(query))
     stages = live(Fake)
-    order = gate.race(lambda name: stages.retrieve(name, "a query", stages.embedder))
+    order = gate.race(lambda name: stages.retrieve(name, (), stages.embedder, stages.scorer))
     assert order == ["first in", "first out", "second in", "second out"]
 
 
@@ -216,7 +221,7 @@ def test_a_request_connection_is_autocommit_with_tuple_rows_as_the_api_requires(
 
 
 @pytest.mark.db
-def test_index_and_titles_read_what_health_and_chat_report():
+def test_index_reads_what_health_reports():
     with db.connect() as conn, conn.transaction(force_rollback=True):
         temporary(conn, "documents", "chunks")
         pages = [("7", "Larkmoor"), ("9", "Elsewhere"), ("11", "Unchunked")]
@@ -224,7 +229,6 @@ def test_index_and_titles_read_what_health_and_chat_report():
         write(conn, ["one", "two", "three", "four"])
         restamp(conn, "v1")
         assert db.index(conn) == Index("v1", 3, 4)
-        assert db.titles(conn, {"7", "404"}) == {"7": "Larkmoor"}
         write(conn, ["five"])
         # A fifth chunk awaiting its index version: no version is carried by every chunk.
         assert db.index(conn) == Index(None, 3, 5)
@@ -249,23 +253,24 @@ def test_a_transaction_ending_anywhere_moves_the_snapshot_so_the_index_is_read_a
 
 
 class Probes:
-    """An embedder at one provider giving every document `vector`, recording what it embeds.
+    """An embedder at one provider giving every document `vector`, billed as `tokens`.
 
-    Each call notes what `closed` reports, then raises the next of `failing` while any is left.
+    Each call notes what it embeds and what `closed` reports, then raises the next of `failing`
+    while any is left. Tokens of None stand for a reply that counted none.
     """
 
     provider, model, dimensions = "api.example.com", "served/embedder", 2
 
-    def __init__(self, vector, failing=(), closed=lambda: None):
-        self.vector, self.failing, self.closed = vector, list(failing), closed
+    def __init__(self, vector, failing=(), closed=lambda: None, tokens=7):
+        self.vector, self.failing, self.closed, self.tokens = vector, list(failing), closed, tokens
         self.embedded, self.closed_at = [], []
 
-    def documents(self, texts):
-        self.embedded += texts
+    def document(self, text):
+        self.embedded.append(text)
         self.closed_at.append(self.closed())
         if self.failing:
             raise self.failing.pop(0)
-        yield list(range(len(texts))), np.array([self.vector] * len(texts), np.float32)
+        return np.array(self.vector, np.float32), self.tokens
 
 
 class Stored(Connection):
@@ -285,13 +290,14 @@ TEXT = "Larkmoor > History.\nThe hamlet grew up around a ford."
 def checks(tmp_path, built="v1", stored="[6, 8]", floor="0.97", fresh=(4, 3), **probes):
     """`ready` over a fake index built under `built`, its lowest-id chunk storing `stored`.
 
-    The embedder implies v1, raises each of `failing` before giving every document `fresh`, and
-    has `floor` in the floors file. Each wait between its calls goes to `waited`.
+    The embedder implies v1, raises each of `failing` before giving every document `fresh` billed
+    as `tokens`, and has `floor` in the floors file. Each wait between its calls goes to `waited`.
     """
     floors = tmp_path / "probe.toml"
     floors.write_text(f'["api.example.com"]\n"served/embedder" = {floor}\n')
     conn = Stored((TEXT, stored))
-    embedder = Probes(list(fresh), probes.get("failing", ()), lambda: conn.closed)
+    failing, tokens = probes.get("failing", ()), probes.get("tokens", 7)
+    embedder = Probes(list(fresh), failing, lambda: conn.closed, tokens)
     service = Service(index=Index(built, 1, 1), embedder=embedder)
     stages = replace(service.stages(), connect=lambda: conn)
     return partial(api.ready, stages, floors, probes.get("waited", []).append), embedder, conn
@@ -324,6 +330,43 @@ def test_startup_refuses_a_probe_below_its_floor_and_starts_at_the_floor(tmp_pat
     assert (embedder.embedded, waited) == ([TEXT], [])
     check, _, _ = checks(tmp_path, floor="0.96")
     assert check() == pytest.approx(0.96)
+
+
+@pytest.mark.parametrize(("tokens", "warned"), [(7, False), (None, True)], ids=["counted", "not"])
+def test_a_probe_at_its_floor_starts_whether_or_not_its_tokens_were_counted(
+    tmp_path, caplog, tokens, warned
+):
+    waited = []
+    check, embedder, _ = checks(tmp_path, floor="0.96", tokens=tokens, waited=waited)
+    # The vector is what the probe judges, and its cosine of 0.96 is at the floor, so the start
+    # goes on after one call with no wait; a reply that counted nothing is not a failed call.
+    assert check() == pytest.approx(0.96)
+    assert (embedder.embedded, waited) == ([TEXT], [])
+    # Only the cost is unknown then, and the log says so once, with what the probe found.
+    found = [(record.levelname, record.getMessage()) for record in logged(caplog)]
+    assert found == (
+        [
+            (
+                "WARNING",
+                "the embedder gave the startup probe no token count; its cosine of 0.960000 is at"
+                " or above the floor of 0.96, so the service starts, but a turn whose embedding"
+                " goes uncounted reports cost_usd as null",
+            )
+        ]
+        if warned
+        else []
+    )
+
+
+def test_a_probe_below_its_floor_refuses_the_start_whether_or_not_its_tokens_were_counted(
+    tmp_path, caplog
+):
+    # [4, 3] against [6, 8] reads 0.96, below a floor of 0.97: the vectors are wrong, which no
+    # missing count excuses, so the start is refused after the one call and nothing is warned.
+    check, embedder, _ = checks(tmp_path, floor="0.97", tokens=None)
+    with pytest.raises(RuntimeError, match="0.960000"):
+        check()
+    assert (embedder.embedded, logged(caplog)) == ([TEXT], [])
 
 
 def test_a_failed_probe_call_is_made_again_after_each_wait_until_one_completes(tmp_path):

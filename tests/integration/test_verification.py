@@ -491,8 +491,7 @@ def test_the_real_judge_passes_a_correct_citation_and_flags_a_miscited_one(
 def test_a_second_real_query_reports_a_supported_ratio():
     """The second committed question, retrieved hybrid top 8, answered, then verified."""
     question = committed()[1]["question"]
-    with db.connect() as conn:
-        fused = hybrid(question, conn=conn, embedder=embedder(), statistics=corpus)
+    fused = hybrid(question, connect=db.connect, embedder=embedder(), statistics=corpus).ranking
     generation = generate(
         question, prompt_chunks(fused), Recording(OpenAICompatible.from_env(), "generator")
     )

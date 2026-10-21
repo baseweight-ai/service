@@ -1,11 +1,14 @@
+import json
 import math
 import threading
 import time
 from functools import partial
+from types import SimpleNamespace
 
+import psycopg
 import pytest
 from opentelemetry.trace import SpanKind
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 
 from app import db
 from app.retrieval import (
@@ -13,20 +16,25 @@ from app.retrieval import (
     DENSE,
     Corpus,
     CorpusCache,
+    Hit,
     Reranker,
+    Retrieval,
+    Scored,
     bm25,
     corpus,
     dense,
     hybrid,
     prompt_chunks,
+    read,
     rerank,
     retrieve,
 )
+from corpora.kilt import page_id
 from corpora.kilt.parse import parse
 from corpora.kilt.pipeline import embedder
 from ingest.build_index import RERANK_CANDIDATES, RESTAMP, build_index
-from ingest.run_ingest import INSERT_CHUNK, connect, run_ingest
-from tests.integration.test_index import INDEX_VERSION, MODEL, PROVIDER, Fake, plan
+from ingest.run_ingest import INSERT_CHUNK, INSERT_DOCUMENT, connect, run_ingest
+from tests.integration.test_index import INDEX_VERSION, MODEL, PROVIDER, Fake, plan, unit
 from tests.integration.test_ingest import SOURCE
 from tests.unit.test_chunk import tokenize
 from tests.unit.test_rrf import capture
@@ -51,6 +59,7 @@ FILLERS = [
 ]
 STAGES = {"retrieve", "embed", "retrieve.dense", "retrieve.bm25", "retrieve.fuse", "rerank"}
 SNAPSHOT = "retrieval_snapshot"
+LOCK_TIMEOUT_S = 5
 
 
 class ByLength:
@@ -80,6 +89,13 @@ def write(conn, texts):
 
 def restamp(conn, index_version):
     conn.execute(RESTAMP, {"index_version": index_version})
+
+
+def named(conn, ranked):
+    """The page of each chunk an arm ranked, in its order, whatever `conn`'s row factory."""
+    with conn.cursor(row_factory=tuple_row) as cursor:
+        pages = dict(cursor.execute("SELECT id, source_doc_id FROM chunks").fetchall())
+    return [pages[r.chunk_id] for r in ranked]
 
 
 @pytest.fixture
@@ -125,10 +141,54 @@ def shared():
             conn.execute(f"DROP SCHEMA {SNAPSHOT} CASCADE")
 
 
-def search(conn, monkeypatch, query):
-    """The ranking `retrieve` returns for `query` over `conn`, and its spans by name."""
+def sharing():
+    """An owner connection that reads the shared schema's tables in place of public's."""
+    conn = connect()
+    conn.execute(f"SET search_path TO {SNAPSHOT}, public")
+    return conn
+
+
+def bounded():
+    """A `sharing` connection that waits at most LOCK_TIMEOUT_S for a lock, so no test hangs."""
+    conn = sharing()
+    conn.execute(f"SET lock_timeout = '{LOCK_TIMEOUT_S}s'")
+    return conn
+
+
+def queued(writer, monitor, statement):
+    """`statement` running on `writer` in a thread, once `monitor` sees it wait for a lock.
+
+    It gives up watching after 10 s or once the statement has finished, and says whether and when
+    it saw the wait; the caller joins the thread, and any error the statement raises is kept.
+    """
+    started = SimpleNamespace(failures=[], waited=False, at=None)
+
+    def run():
+        try:
+            with writer.transaction():
+                writer.execute(statement)
+        except Exception as error:
+            started.failures.append(error)
+
+    started.thread = threading.Thread(target=run)
+    started.thread.start()
+    deadline = time.monotonic() + 10
+    while started.thread.is_alive() and not started.waited and time.monotonic() < deadline:
+        state = monitor.execute(
+            "SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s",
+            (writer.info.backend_pid,),
+        ).fetchone()
+        started.waited, started.at = bool(state and state[0] == "Lock"), time.monotonic()
+        time.sleep(0 if started.waited else 0.05)
+    return started
+
+
+def search(monkeypatch, query):
+    """The ranking `retrieve` returns for `query` over the shared schema, and its spans by name."""
     exporter = capture(monkeypatch)
-    ranking = retrieve(query, conn=conn, embedder=Fake(), scorer=ByLength(), statistics=corpus)
+    ranking = retrieve(
+        query, connect=sharing, embedder=Fake(), scorer=ByLength(), statistics=corpus
+    ).ranking
     return ranking, {span.name: span for span in exporter.get_finished_spans()}
 
 
@@ -149,7 +209,9 @@ def test_bm25_ranks_chunks_by_their_hand_computed_okapi_scores(otters):
     # c3 and c5: ln(4/3) * 2.2 / (1 + 1.425) = ln(4/3) * 88/97 ≈ 0.2610 each, so the smaller chunk
     # id, c3's, goes first. c4 holds neither term.
     hits = bm25(otters, "the otter and the river", corpus(otters))
-    assert [h.source_doc_id for h in hits] == ["c1", "c2", "c3", "c5"]
+    # An arm returns each chunk's id and score alone; the rest is read once fusion has kept it.
+    assert {type(h) for h in hits} == {Scored}
+    assert named(otters, hits) == ["c1", "c2", "c3", "c5"]
     assert [h.score for h in hits] == pytest.approx(
         [
             math.log(4) * 176 / 137 + math.log(4 / 3) * 88 / 97,
@@ -166,7 +228,7 @@ def test_bm25_and_corpus_read_their_rows_correctly_on_a_dict_row_connection(otte
     otters.row_factory = dict_row
     assert corpus(otters) == Corpus(5, 2.4)
     hits = bm25(otters, "the otter and the river", corpus(otters))
-    assert [h.source_doc_id for h in hits] == ["c1", "c2", "c3", "c5"]
+    assert named(otters, hits) == ["c1", "c2", "c3", "c5"]
     assert [h.score for h in hits] == pytest.approx(
         [
             math.log(4) * 176 / 137 + math.log(4 / 3) * 88 / 97,
@@ -192,7 +254,7 @@ def test_bm25_counts_only_query_terms_whatever_weights_the_tsvector_carries(otte
         "UPDATE chunks SET tsv = setweight(tsv, 'A', '{bank}') WHERE source_doc_id = 'c2'"
     )
     hits = bm25(otters, "river", corpus(otters))
-    assert [h.source_doc_id for h in hits] == ["c2", "c1", "c3", "c5"]
+    assert named(otters, hits) == ["c2", "c1", "c3", "c5"]
     assert [h.score for h in hits] == pytest.approx(
         [math.log(4 / 3) * 44 / 41] + [math.log(4 / 3) * 88 / 97] * 3
     )
@@ -208,9 +270,9 @@ def test_bm25_puts_the_smaller_chunk_id_first_between_equal_scores(owner):
     write(owner, [TWIN, *FILLERS, TWIN])
     owner.execute("SELECT set_config('enable_hashagg', 'off', true)")
     hits = bm25(owner, "alpha beta gamma delta", corpus(owner))
-    twins = [h for h in hits if h.text == TWIN]
-    assert [h.source_doc_id for h in twins] == ["c1", "c12"]
-    assert twins[0].score == twins[1].score
+    twins = [(page, h.score) for page, h in zip(named(owner, hits), hits) if page in {"c1", "c12"}]
+    assert [page for page, _ in twins] == ["c1", "c12"]
+    assert twins[0][1] == twins[1][1]
 
 
 @pytest.mark.db
@@ -246,7 +308,9 @@ def test_the_corpus_cache_recomputes_after_a_reingest_that_keeps_the_index_versi
 def test_dense_ranks_the_fixture_by_cosine_similarity_to_the_query(indexed):
     # The query is the text of Larkmoor's History chunk, [2, 4), which `Fake` embeds as that chunk's
     # own vector, so it comes first at similarity 1. All 16 chunks come back, fewer than 50.
-    hits = dense(indexed, HISTORY, Fake())
+    ranked = dense(indexed, Fake().query(HISTORY).tolist())
+    assert {type(r) for r in ranked} == {Scored}
+    hits = read(indexed, ranked)
     assert (hits[0].source_doc_id, hits[0].paragraph_from, hits[0].paragraph_to) == ("9001", 2, 4)
     assert hits[0].score == pytest.approx(1, abs=1e-6)
     assert len(hits) == 16
@@ -255,13 +319,32 @@ def test_dense_ranks_the_fixture_by_cosine_similarity_to_the_query(indexed):
 
 
 @pytest.mark.db
-def test_retrieval_over_the_fixture_records_a_span_for_each_stage(indexed, monkeypatch):
-    ranking, spans = search(indexed, monkeypatch, "Larkmoor mills")
+def test_the_read_gives_each_ranked_chunk_its_text_page_range_version_and_title(owner):
+    temporary(owner, "documents", "chunks")
+    owner.cursor().executemany(INSERT_DOCUMENT, [("c1", "Otters"), ("c3", "Deltas")])
+    write(owner, OTTERS)
+    restamp(owner, "v1")
+    rows = owner.execute("SELECT id, source_doc_id FROM chunks").fetchall()
+    ids = {page: chunk_id for chunk_id, page in rows}
+    ranked = [Scored(ids["c3"], 0.5), Scored(ids["c1"], 0.25), Scored(ids["c2"], 0.125)]
+    # In the order and with the scores ranked, each chunk as stored; c2's page has no row in
+    # documents, so its title is None, which the turn refuses for a prompt chunk.
+    assert read(owner, ranked) == [
+        Hit(ids["c3"], "c3", 0, 1, OTTERS[2], "v1", 0.5, "Deltas"),
+        Hit(ids["c1"], "c1", 0, 1, OTTERS[0], "v1", 0.25, "Otters"),
+        Hit(ids["c2"], "c2", 0, 1, OTTERS[1], "v1", 0.125, None),
+    ]
+
+
+@pytest.mark.db
+def test_retrieval_over_the_fixture_records_a_span_for_each_stage(shared, monkeypatch):
+    ranking, spans = search(monkeypatch, "Larkmoor mills")
     assert set(spans) == STAGES
     retrieve_id = spans["retrieve"].context.span_id
     for name in ("embed", "retrieve.dense", "retrieve.bm25", "retrieve.fuse"):
         assert spans[name].parent.span_id == retrieve_id
-    # The query's one embedding call, a client span of its own, with nothing failed.
+    # The query's one embedding call, a client span of its own, with nothing failed. The fake bills
+    # a token a character, 14 for "Larkmoor mills", at $0.010 per million: 14 x 0.010 / 10^6.
     assert spans["embed"].kind is SpanKind.CLIENT
     assert dict(spans["embed"].attributes) == {
         "openinference.span.kind": "EMBEDDING",
@@ -270,6 +353,8 @@ def test_retrieval_over_the_fixture_records_a_span_for_each_stage(indexed, monke
         "gen_ai.operation.name": "embeddings",
         "gen_ai.provider.name": PROVIDER,
         "gen_ai.request.model": MODEL,
+        "gen_ai.usage.input_tokens": 14,
+        "app.cost_usd": pytest.approx(0.00000014),
     }
     assert spans["rerank"].parent is None
     for name, method in (("retrieve.dense", "dense"), ("retrieve.bm25", "bm25")):
@@ -287,11 +372,15 @@ def test_retrieval_over_the_fixture_records_a_span_for_each_stage(indexed, monke
     assert [h.chunk_id for h in ranking] == sorted(fused, key=lambda i: -len(hits[i].text))
     lexical = spans["retrieve.bm25"].attributes["rag.retrieval.doc_ids"]
     assert sorted(hits[int(i)].source_doc_id for i in lexical) == ["9001"] * 5
+    # Each chunk carries the title the fixture gives its page.
+    lines = SOURCE.read_bytes().splitlines()
+    titles = {page_id(line): json.loads(line)["wikipedia_title"] for line in lines}
+    assert [h.title for h in ranking] == [titles[h.source_doc_id] for h in ranking]
 
 
 @pytest.mark.db
-def test_a_query_of_stop_words_falls_back_to_the_dense_arm_alone(indexed, monkeypatch):
-    ranking, spans = search(indexed, monkeypatch, "the of and")
+def test_a_query_of_stop_words_falls_back_to_the_dense_arm_alone(shared, monkeypatch):
+    ranking, spans = search(monkeypatch, "the of and")
     attributes = {name: span.attributes for name, span in spans.items()}
     assert attributes["retrieve.bm25"]["rag.retrieval.doc_ids"] == ()
     dense_ids = attributes["retrieve.dense"]["rag.retrieval.doc_ids"]
@@ -301,18 +390,18 @@ def test_a_query_of_stop_words_falls_back_to_the_dense_arm_alone(indexed, monkey
 
 
 @pytest.mark.db
-def test_hybrid_and_retrieve_rank_a_query_alike_before_reranking(indexed, monkeypatch):
+def test_hybrid_and_retrieve_rank_a_query_alike_before_reranking(shared, monkeypatch):
     exporter = capture(monkeypatch)
-    fused = hybrid("Larkmoor mills", conn=indexed, embedder=Fake(), statistics=corpus)
+    fused = hybrid("Larkmoor mills", connect=sharing, embedder=Fake(), statistics=corpus).ranking
     names = sorted(span.name for span in exporter.get_finished_spans())
     kept = retrieve(
         "Larkmoor mills",
-        conn=indexed,
+        connect=sharing,
         embedder=Fake(),
         scorer=ByLength(),
         statistics=corpus,
-        rerank=lambda query, candidates, scorer: list(candidates),
-    )
+        rerank=lambda query, candidates, scorer: Retrieval(list(candidates), 0.0),
+    ).ranking
     # Every chunk is a dense neighbour, so fusion keeps all 16, and an identity rerank keeps
     # retrieve's ranking as fusion gave it. Hybrid alone records no rerank span.
     assert len(fused) == 16
@@ -321,13 +410,106 @@ def test_hybrid_and_retrieve_rank_a_query_alike_before_reranking(indexed, monkey
 
 
 @pytest.mark.db
+def test_each_query_runs_both_arms_once_under_its_own_index(shared, monkeypatch):
+    exporter = capture(monkeypatch)
+    retrieve(
+        "Larkmoor mills",
+        sub_queries=["ford", "mill"],
+        connect=sharing,
+        embedder=Fake(),
+        scorer=ByLength(),
+        statistics=corpus,
+    )
+    spans = exporter.get_finished_spans()
+    [parent] = [span.context.span_id for span in spans if span.name == "retrieve"]
+    arms = [span for span in spans if span.name in {"retrieve.dense", "retrieve.bm25"}]
+    # Index 0 is the original query; each arm runs once for it and once for each sub-query.
+    indexed = sorted((span.name, span.attributes["rag.query.index"]) for span in arms)
+    assert indexed == [(name, i) for name in ("retrieve.bm25", "retrieve.dense") for i in range(3)]
+    assert {span.parent.span_id for span in arms} == {parent}
+    assert [span.name for span in spans].count("retrieve.fuse") == 1
+
+
+@pytest.mark.db
+def test_a_reingest_queued_while_a_turn_retrieves_fails_the_turn_rather_than_hanging_it(shared):
+    # The statistics are read on the first connection once it holds its lock and has exported its
+    # snapshot, before the second takes its own lock. A reingest started there queues behind the
+    # first lock, and a second lock waiting behind the reingest would wait for the first
+    # connection, which waits for the second: a deadlock Postgres cannot see. NOWAIT refuses the
+    # second lock at once; a lock that waited would end only at the test's lock timeout.
+    with connect() as writer, connect() as monitor:
+        writer.execute(f"SET search_path TO {SNAPSHOT}, public")
+        reingests = []
+
+        def statistics(conn):
+            reingests.append(queued(writer, monitor, "TRUNCATE chunks"))
+            return corpus(conn)
+
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            try:
+                retrieve(
+                    "Larkmoor mills",
+                    sub_queries=["mill"],
+                    connect=bounded,
+                    embedder=Fake(),
+                    scorer=ByLength(),
+                    statistics=statistics,
+                )
+            finally:
+                failed = time.monotonic()
+        [reingest] = reingests
+        reingest.thread.join(timeout=30)
+    assert reingest.waited, "the reingest never queued behind the turn's lock"
+    assert failed - reingest.at < LOCK_TIMEOUT_S / 2
+    # The turn's connections closed as it failed, so the reingest went ahead.
+    assert (reingest.thread.is_alive(), reingest.failures) == (False, [])
+
+
+@pytest.mark.db
+def test_every_query_reads_the_snapshot_the_first_connection_exported(shared, monkeypatch):
+    exporter = capture(monkeypatch)
+    with connect() as writer:
+        writer.execute(f"SET search_path TO {SNAPSHOT}, public")
+        added = []
+
+        def statistics(conn):
+            # Committed once the first connection has exported its snapshot and before the second
+            # reads it: a chunk of the sub-query's own text and vector, which would top both of
+            # the sub-query's arms on any snapshot taken later.
+            with writer.transaction():
+                write(writer, ["millrace"])
+                [(chunk_id,)] = writer.execute("SELECT max(id) FROM chunks").fetchall()
+                writer.execute(
+                    "UPDATE chunks SET embedding = %s::halfvec WHERE id = %s",
+                    (unit("millrace").tolist(), chunk_id),
+                )
+            added.append(chunk_id)
+            return corpus(conn)
+
+        retrieve(
+            "Larkmoor mills",
+            sub_queries=["millrace"],
+            connect=sharing,
+            embedder=Fake(),
+            scorer=ByLength(),
+            statistics=statistics,
+        )
+        arms = [s for s in exporter.get_finished_spans() if s.name.startswith("retrieve.")]
+        [chunk_id] = added
+        # Searched now, on a snapshot of its own, the chunk tops the sub-query's dense arm.
+        assert dense(writer, unit("millrace").tolist())[0].chunk_id == chunk_id
+    found = {i for span in arms for i in span.attributes["rag.retrieval.doc_ids"]}
+    assert str(chunk_id) not in found
+
+
+@pytest.mark.db
 @pytest.mark.parametrize(
     "caller", [partial(retrieve, scorer=ByLength()), hybrid], ids=["retrieve", "hybrid"]
 )
 def test_a_reingest_cannot_land_between_the_two_arms(shared, caller):
-    # The statistics callable runs between the arms. It starts a reingest in another session and
-    # returns once that session is blocked or done, so without a lock held across both arms the
-    # reingest commits between them and BM25 reads the new rows.
+    # The BM25 arm runs after the dense arm. It starts a reingest in another session and searches
+    # once that session is blocked or done, so without a lock held across both arms the reingest
+    # commits between them and BM25 reads the new rows.
     with connect() as reader, connect() as writer, connect() as monitor:
         for conn in (reader, writer):
             conn.execute(f"SET search_path TO {SNAPSHOT}, public")
@@ -344,7 +526,7 @@ def test_a_reingest_cannot_land_between_the_two_arms(shared, caller):
 
         thread = threading.Thread(target=reingest)
 
-        def statistics(conn):
+        def lexical(conn, query, statistics, query_index):
             thread.start()
             deadline = time.monotonic() + 10
             while thread.is_alive() and not waited and time.monotonic() < deadline:
@@ -356,9 +538,11 @@ def test_a_reingest_cannot_land_between_the_two_arms(shared, caller):
                     waited.append(state)
                 else:
                     time.sleep(0.05)
-            return corpus(conn)
+            return bm25(conn, query, statistics, query_index=query_index)
 
-        ranking = caller("Larkmoor mills", conn=reader, embedder=Fake(), statistics=statistics)
+        ranking = caller(
+            "Larkmoor mills", connect=sharing, embedder=Fake(), statistics=corpus, bm25=lexical
+        ).ranking
         thread.join(timeout=30)
     assert not failures
     assert waited, "the reingest did not wait for retrieval to finish"
@@ -390,7 +574,7 @@ def test_the_bm25_query_finds_its_candidates_through_the_gin_index():
 @pytest.mark.db
 def test_the_dense_arm_returns_its_full_depth_from_the_real_index():
     with db.connect() as conn:
-        assert len(dense(conn, "any question at all", Fake())) == RERANK_CANDIDATES
+        assert len(dense(conn, Fake().query("any question at all").tolist())) == RERANK_CANDIDATES
 
 
 @pytest.mark.network
@@ -398,10 +582,9 @@ def test_the_dense_arm_returns_its_full_depth_from_the_real_index():
 def test_a_real_query_returns_a_reranked_ranking_50_deep(monkeypatch):
     """The first committed question, embedded and reranked through the hosted APIs."""
     question = committed()[0]["question"]
-    with db.connect() as conn:
-        fused = hybrid(question, conn=conn, embedder=embedder(), statistics=corpus)
+    fused = hybrid(question, connect=db.connect, embedder=embedder(), statistics=corpus).ranking
     exporter = capture(monkeypatch)
-    ranking = rerank(question, fused, Reranker.from_env())
+    ranking = rerank(question, fused, Reranker.from_env()).ranking
     (span,) = exporter.get_finished_spans()
     billed = span.attributes["rag.rerank.input_tokens"]
     print("reranked:", billed, "tokens,", span.attributes["app.cost_usd"], "USD")

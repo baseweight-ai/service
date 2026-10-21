@@ -123,6 +123,13 @@ def error_detail(error: urllib.error.HTTPError) -> str:
     return detail.decode(errors="replace")
 
 
+def _counted(usage: object) -> int | None:
+    """The input tokens a reply's `usage` counts, or None unless it gives a whole number from 0."""
+    tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    whole = isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0
+    return tokens if whole else None
+
+
 class Embedder:
     """`model` behind an OpenAI-compatible embeddings `endpoint`, asked for `dimensions` per vector.
 
@@ -140,20 +147,34 @@ class Embedder:
     def documents(self, texts: Sequence[str]) -> Iterator[tuple[list[int], np.ndarray]]:
         """Unit vectors for `texts` as documents, a request at a time, with the indices it holds.
 
-        `tokens` adds up what the provider counted for each request.
+        `tokens` adds up what the provider counted for each request, so a request it did not count
+        is refused: the build reports that total, and one with an unknown part would be a guess.
         """
         for batch in map(list, batched(range(len(texts)), BATCH_TEXTS)):
             vectors, tokens = self._embedded([texts[i] for i in batch], DOCUMENTS_TIMEOUT_S)
+            if tokens is None:
+                raise EmbeddingFailed(
+                    f"{self.endpoint} gave no token count for a batch", refusal="uncounted"
+                )
             self.tokens += tokens
             yield batch, vectors
+
+    def document(self, text: str) -> tuple[np.ndarray, int | None]:
+        """`text`'s unit vector as a document, from one request, and the tokens billed, or None."""
+        vectors, tokens = self._embedded([text], DOCUMENTS_TIMEOUT_S)
+        return vectors[0], tokens
 
     def query(self, text: str, timeout: float | None = None) -> np.ndarray:
         """The unit vector for `text` as a query, waiting `timeout` s or else QUERY_TIMEOUT_S."""
         wait = QUERY_TIMEOUT_S if timeout is None else timeout
         return self._embedded([self.query_prompt + text], wait)[0][0]
 
-    def _embedded(self, texts: list[str], timeout: float) -> tuple[np.ndarray, int]:
-        """A unit vector for each of `texts`, in order, and the tokens the provider counted."""
+    def queries(self, texts: Sequence[str]) -> tuple[np.ndarray, int | None]:
+        """Each query's unit vector, in order, from one request, and the tokens billed, or None."""
+        return self._embedded([self.query_prompt + text for text in texts], QUERY_TIMEOUT_S)
+
+    def _embedded(self, texts: list[str], timeout: float) -> tuple[np.ndarray, int | None]:
+        """A unit vector for each of `texts`, in order, and the provider's token count, if any."""
         body = {
             "model": self.model,
             "input": texts,
@@ -203,4 +224,4 @@ class Embedder:
                 f"{self.endpoint} answered a zero vector, which has no direction",
                 refusal="zero_vector",
             )
-        return (vectors / norms).astype(np.float32), reply["usage"]["prompt_tokens"]
+        return (vectors / norms).astype(np.float32), _counted(reply.get("usage"))

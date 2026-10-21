@@ -1,15 +1,23 @@
-from contextlib import nullcontext
+import threading
+from contextlib import contextmanager, nullcontext
+from dataclasses import astuple
 from itertools import permutations
+from types import SimpleNamespace
 
+import numpy as np
+import psycopg
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.trace import StatusCode
+from psycopg import sql
+from psycopg.rows import dict_row, tuple_row
 
 from app import retrieval
-from app.retrieval import Hit, dense, prompt_chunks, rerank, retrieve, rrf
+from app.retrieval import Hit, Scored, dense, hybrid, prompt_chunks, rerank, retrieve, rrf
 from ingest.build_index import HNSW_EF_SEARCH
 
 UNLIMITED = SpanLimits(
@@ -30,7 +38,7 @@ def hit(chunk_id, score=0.0):
 
 def arm(*chunk_ids):
     """A ranking of `chunk_ids`, best first, scored as an arm might score it."""
-    return [hit(chunk_id, 1 / rank) for rank, chunk_id in enumerate(chunk_ids, 1)]
+    return [Scored(chunk_id, 1 / rank) for rank, chunk_id in enumerate(chunk_ids, 1)]
 
 
 def ids(hits):
@@ -42,17 +50,61 @@ def scores(hits):
 
 
 class FakeEmbedder:
-    model = "fake-embedder"
+    """Embeds query i as [i, 1], billing 5 tokens a query, and notes each call in `events`."""
+
+    model, provider = "fake-embedder", "embedder.example"
+
+    def __init__(self, events=None):
+        self.events, self.asked = [] if events is None else events, []
+
+    def queries(self, texts):
+        self.events.append("embed")
+        self.asked.append(list(texts))
+        return np.array([[i, 1.0] for i in range(len(texts))], np.float32), 5 * len(texts)
 
 
 class FakeConnection:
-    """A connection whose transactions and statements do nothing."""
+    """A connection noting in `events`, under its `name`, each step it takes and its statements.
 
+    It exports the snapshot snap-1, reads each chunk asked for as `hit` builds it, on a page titled
+    by its id, raises what `refusing` maps a step to, and its other statements return no rows.
+    """
+
+    def __init__(self, events=None, autocommit=True, row_factory=tuple_row, name="", refusing=()):
+        self.events, self.steps = [] if events is None else events, []
+        self.autocommit, self.row_factory, self.isolation_level = autocommit, row_factory, None
+        self.name, self.refusing = name, dict(refusing)
+        self._note("connect")
+
+    def _note(self, step):
+        self.events.append(f"{self.name} {step}".strip())
+        self.steps.append(step)
+        if step in self.refusing:
+            raise self.refusing[step]
+
+    @contextmanager
     def transaction(self):
-        return nullcontext()
+        self._note("begin")
+        yield
+        self._note("commit")
+
+    def cursor(self, row_factory=None):
+        return nullcontext(self)
 
     def execute(self, query, params=None):
-        return None
+        text = query.as_string() if isinstance(query, sql.Composable) else query
+        named = {retrieval.READ: "read", retrieval.EXPORT: "export", retrieval.LOCK: "lock"}
+        named[retrieval.LOCK_NOWAIT] = "lock nowait"
+        imported = text.startswith("SET TRANSACTION SNAPSHOT")
+        self._note(f"import {text.split()[-1]}" if imported else named.get(text, text.split()[0]))
+        if text == retrieval.READ:
+            rows = [(*astuple(hit(i))[:6], f"Page {i}") for i in params["ids"]]
+        else:
+            rows = [("snap-1",)] if text == retrieval.EXPORT else []
+        return SimpleNamespace(fetchall=lambda: rows)
+
+    def close(self):
+        self._note("close")
 
 
 class ByChunkId:
@@ -68,17 +120,20 @@ class ByChunkId:
         return [float(text.rsplit(" ", 1)[1]) for text in texts], 10 * len(texts)
 
 
+def stages(dense=(), bm25=()):
+    """Retrieval's stages, with arms that return `dense` and `bm25`, best first, and no database."""
+    return {
+        "connect": FakeConnection,
+        "embedder": FakeEmbedder(),
+        "statistics": lambda conn: None,
+        "dense": lambda conn, embedding, query_index: arm(*dense),
+        "bm25": lambda conn, query, corpus, query_index: arm(*bm25),
+    }
+
+
 def run(scorer, dense=(), bm25=()):
-    """`retrieve` with arms that return `dense` and `bm25`, best first, touching no database."""
-    return retrieve(
-        "q",
-        conn=FakeConnection(),
-        embedder=FakeEmbedder(),
-        scorer=scorer,
-        statistics=lambda conn: None,
-        dense=lambda conn, query, embedder: arm(*dense),
-        bm25=lambda conn, query, corpus: arm(*bm25),
-    )
+    """The ranking `retrieve` gives over `stages`."""
+    return retrieve("q", scorer=scorer, **stages(dense, bm25)).ranking
 
 
 def capture(monkeypatch):
@@ -101,7 +156,7 @@ def test_fusion_orders_chunks_by_their_hand_computed_rrf_scores():
     fused = rrf([arm(10, 20, 30, 40), arm(30, 50, 20)])
     assert ids(fused) == [30, 20, 10, 50, 40]
     assert scores(fused) == pytest.approx([124 / 3843, 125 / 3906, 1 / 61, 1 / 62, 1 / 64])
-    assert fused[0] == hit(30, fused[0].score)
+    assert fused[0] == Scored(30, fused[0].score)
 
 
 def test_fusion_keeps_the_50_best_of_two_disjoint_arms():
@@ -141,7 +196,7 @@ def test_equal_rerank_scores_keep_the_fused_order():
         def __call__(self, query, texts):
             return [0.5] * len(texts), 1
 
-    assert ids(rerank("q", arm(5, 3, 8), Constant())) == [5, 3, 8]
+    assert ids(rerank("q", [hit(5), hit(3), hit(8)], Constant()).ranking) == [5, 3, 8]
 
 
 def test_an_empty_arm_leaves_the_other_arms_order_and_scores():
@@ -182,16 +237,237 @@ def test_the_prompt_takes_the_reranked_top_8_and_the_50_deep_ranking_survives_th
     assert ids(ranking) == list(range(50, 0, -1))
 
 
+def test_retrieval_reports_what_its_embedding_and_its_rerank_cost(monkeypatch):
+    exporter = capture(monkeypatch)
+    monkeypatch.setitem(retrieval.EMBEDDING_PRICES, FakeEmbedder.model, 0.010e-6)
+    monkeypatch.setitem(retrieval.RERANKER_PRICES, ByChunkId.model, 0.010e-6)
+    fused = hybrid("q", **stages(dense=(1, 2), bm25=(2, 3)))
+    reranked = retrieve("q", scorer=ByChunkId(), **stages(dense=(1, 2), bm25=(2, 3)))
+    # The one query bills 5 tokens at $0.010 per million: 5 x 0.010 / 10^6 = $0.00000005. Fusion
+    # keeps chunks 1, 2 and 3, which the scorer bills 10 tokens each: 30 x 0.010 / 10^6 more.
+    assert fused.cost_usd == pytest.approx(0.00000005)
+    assert reranked.cost_usd == pytest.approx(0.00000005 + 0.0000003)
+    embeds = [span.attributes for span in exporter.get_finished_spans() if span.name == "embed"]
+    assert [(e["gen_ai.usage.input_tokens"], e["app.cost_usd"]) for e in embeds] == [
+        (5, pytest.approx(0.00000005))
+    ] * 2
+
+
+@pytest.mark.parametrize(
+    "priced", [(), ("embedder",), ("reranker",)], ids=["neither", "embedder", "reranker"]
+)
+def test_a_call_whose_cost_is_not_known_leaves_retrievals_unknown_and_records_none(
+    monkeypatch, priced
+):
+    exporter = capture(monkeypatch)
+    if "embedder" in priced:
+        monkeypatch.setitem(retrieval.EMBEDDING_PRICES, FakeEmbedder.model, 0.010e-6)
+    if "reranker" in priced:
+        monkeypatch.setitem(retrieval.RERANKER_PRICES, ByChunkId.model, 0.010e-6)
+    assert retrieve("q", scorer=ByChunkId(), **stages(dense=(1,))).cost_usd is None
+    (embed,) = [span.attributes for span in exporter.get_finished_spans() if span.name == "embed"]
+    # The tokens are known whatever the price, and a cost not known is left out, never zeroed.
+    assert embed["gen_ai.usage.input_tokens"] == 5
+    assert ("app.cost_usd" in embed) == ("embedder" in priced)
+
+
+def test_retrieval_embeds_then_reads_under_its_lock_and_reranks_only_once_disconnected():
+    events = []
+
+    class Noting(ByChunkId):
+        def __call__(self, query, texts):
+            events.append("rerank")
+            return super().__call__(query, texts)
+
+    ranking = retrieve(
+        "q",
+        connect=lambda: FakeConnection(events),
+        embedder=FakeEmbedder(events),
+        scorer=Noting(),
+        statistics=lambda conn: events.append("statistics"),
+        dense=lambda conn, embedding, query_index: events.append("dense") or arm(2, 1),
+        bm25=lambda conn, query, corpus, query_index: events.append("bm25") or arm(1),
+    ).ranking
+    # No connection is open while the query is embedded or the candidates reranked. The one
+    # transaction takes its lock before any read, and reads the fused chunks whole last.
+    assert events == [
+        *("embed", "connect", "begin", "lock", "statistics", "dense", "bm25", "read"),
+        *("commit", "close", "rerank"),
+    ]
+    # Fused, chunk 1 leads with 1/61 + 1/62 against chunk 2's 1/61; reranked by id, 2 leads.
+    assert [(h.chunk_id, h.title) for h in ranking] == [(2, "Page 2"), (1, "Page 1")]
+
+
+def test_every_query_is_embedded_in_one_request_searched_by_both_arms_and_fused_once():
+    events, fused, connections = [], [], []
+    embedder = FakeEmbedder(events)
+
+    def connect():
+        connections.append(FakeConnection(events))
+        return connections[-1]
+
+    def dense_arm(conn, embedding, query_index):
+        conn.steps.append(("dense", query_index, embedding))
+        return arm(10 + query_index)
+
+    def bm25_arm(conn, query, corpus, query_index):
+        conn.steps.append(("bm25", query_index, query, corpus))
+        return arm(20 + query_index)
+
+    def fuse(rankings):
+        events.append("fuse")
+        fused.append(list(rankings))
+        return rrf(rankings)
+
+    class Asked(ByChunkId):
+        def __call__(self, query, texts):
+            events.append(("rerank", query))
+            return super().__call__(query, texts)
+
+    retrieve(
+        "q",
+        sub_queries=["s1", "s2"],
+        connect=connect,
+        embedder=embedder,
+        scorer=Asked(),
+        statistics=lambda conn: conn.steps.append("statistics") or "corpus",
+        dense=dense_arm,
+        bm25=bm25_arm,
+        fuse=fuse,
+    )
+    # One embedding request holds all three queries, before any connection opens. The leading
+    # connection locks, exports its snapshot and has the statistics read on it; the others read
+    # that snapshot and take their lock with NOWAIT. Each query's arms run on its own connection,
+    # with its own vector or text under its index, and the rerank, with every connection closed,
+    # takes the original query alone.
+    assert embedder.asked == [["q", "s1", "s2"]]
+    leading = [*("connect", "begin", "lock", "export", "statistics")]
+    leading += [("dense", 0, [0.0, 1.0]), ("bm25", 0, "q", "corpus"), "read", "commit", "close"]
+
+    def joined(i, text):
+        searched = [("dense", i, [float(i), 1.0]), ("bm25", i, text, "corpus")]
+        return ["connect", "begin", "import 'snap-1'", "lock nowait", *searched, "commit", "close"]
+
+    expected = [leading, joined(1, "s1"), joined(2, "s2")]
+    assert sorted((c.steps for c in connections), key=repr) == sorted(expected, key=repr)
+    closes = [i for i, event in enumerate(events) if event == "close"]
+    assert (events[0], len(closes), events[-1]) == ("embed", 3, ("rerank", "q"))
+    assert events.index("fuse") < min(closes)
+    # Every connection reads REPEATABLE READ, so that the others can read the first's snapshot.
+    assert {c.isolation_level for c in connections} == {psycopg.IsolationLevel.REPEATABLE_READ}
+    # Six lists, each query's dense list and then its BM25 list, enter the one fusion unmerged.
+    assert fused == [[arm(10), arm(20), arm(11), arm(21), arm(12), arm(22)]]
+
+
+@pytest.mark.parametrize(
+    "mode", [{"autocommit": False}, {"row_factory": dict_row}], ids=["transaction", "dict-rows"]
+)
+def test_retrieval_refuses_a_connection_not_in_autocommit_with_tuple_rows_and_closes_it(mode):
+    # On such a connection a read outside a transaction of retrieval's own would begin one that
+    # nothing ends, holding its lock on chunks for as long as the connection lived.
+    events = []
+    with pytest.raises(retrieval.Unservable, match="autocommit"):
+        retrieve(
+            "q",
+            connect=lambda: FakeConnection(events, **mode),
+            embedder=FakeEmbedder(events),
+            scorer=ByChunkId(),
+            statistics=lambda conn: None,
+        )
+    assert events == ["embed", "connect", "close"]
+
+
+def test_an_arm_that_fails_still_closes_the_connection_and_nothing_is_reranked():
+    events, scorer = [], ByChunkId()
+
+    def failing(conn, query, corpus, query_index):
+        raise RuntimeError("bm25 down")
+
+    with pytest.raises(RuntimeError, match="bm25 down"):
+        retrieve(
+            "q",
+            connect=lambda: FakeConnection(events),
+            embedder=FakeEmbedder(events),
+            scorer=scorer,
+            statistics=lambda conn: None,
+            dense=lambda conn, embedding, query_index: arm(1),
+            bm25=failing,
+        )
+    assert (events, scorer.calls) == (["embed", "connect", "begin", "lock", "close"], [])
+
+
+def test_a_lock_refused_to_the_later_connections_closes_every_connection_and_reranks_nothing():
+    scorer, connections = ByChunkId(), []
+    refused = psycopg.errors.LockNotAvailable('could not obtain lock on relation "chunks"')
+
+    def connect():
+        connections.append(FakeConnection(refusing={"lock nowait": refused}))
+        return connections[-1]
+
+    with pytest.raises(psycopg.errors.LockNotAvailable):
+        retrieve(
+            "q",
+            sub_queries=["s1", "s2"],
+            connect=connect,
+            embedder=FakeEmbedder(),
+            scorer=scorer,
+            statistics=lambda conn: None,
+            dense=lambda conn, embedding, query_index: [],
+            bm25=lambda conn, query, corpus, query_index: [],
+        )
+    # A reingest queued behind the leading connection's lock refuses the others theirs, so the turn
+    # fails: nothing is read or reranked, and every connection closes, the leading lock with it.
+    later = ["connect", "begin", "import 'snap-1'", "lock nowait", "close"]
+    expected = [["connect", "begin", "lock", "export", "close"], later, later]
+    assert sorted((c.steps for c in connections), key=repr) == sorted(expected, key=repr)
+    assert scorer.calls == []
+
+
+def test_the_connections_open_and_every_querys_arms_run_at_once_in_the_retrieve_span(monkeypatch):
+    capture(monkeypatch)
+    opening, searching = threading.Barrier(3, timeout=5), threading.Barrier(3, timeout=5)
+    seen = []
+
+    def connect():
+        opening.wait()
+        return FakeConnection()
+
+    def dense_arm(conn, embedding, query_index):
+        searching.wait()
+        seen.append((query_index, trace.get_current_span().name))
+        return []
+
+    retrieve(
+        "q",
+        sub_queries=["s1", "s2"],
+        connect=connect,
+        embedder=FakeEmbedder(),
+        scorer=ByChunkId(),
+        statistics=lambda conn: None,
+        dense=dense_arm,
+        bm25=lambda conn, query, corpus, query_index: [],
+    )
+    # Each barrier breaks unless all three of its calls reach it together: the three connections
+    # opening at once, then the three queries' arms in flight at once, each in a thread handed the
+    # retrieve span's context, which a thread does not inherit.
+    assert sorted(seen) == [(0, "retrieve"), (1, "retrieve"), (2, "retrieve")]
+
+
 def test_fusion_and_reranking_record_spans_beside_and_under_the_retrieve_span(monkeypatch):
     exporter = capture(monkeypatch)
     with retrieval.TRACER.start_as_current_span("chat.turn") as turn:
         run(ByChunkId(), dense=(10, 20, 30, 40), bm25=(30, 50, 20))
     spans = {span.name: span for span in exporter.get_finished_spans()}
-    assert set(spans) == {"chat.turn", "retrieve", "retrieve.fuse", "rerank"}
+    assert set(spans) == {"chat.turn", "retrieve", "embed", "retrieve.fuse", "rerank"}
     parent = {name: span.parent.span_id for name, span in spans.items() if span.parent}
     retrieve_id = spans["retrieve"].context.span_id
     turn_id = turn.get_span_context().span_id
-    assert parent == {"retrieve": turn_id, "retrieve.fuse": retrieve_id, "rerank": turn_id}
+    assert parent == {
+        "retrieve": turn_id,
+        "embed": retrieve_id,
+        "retrieve.fuse": retrieve_id,
+        "rerank": turn_id,
+    }
     # The fused order and scores are those of the hand-computed fusion test.
     fused_ids = ("30", "20", "10", "50", "40")
     fused_scores = [124 / 3843, 125 / 3906, 1 / 61, 1 / 62, 1 / 64]
@@ -228,7 +504,7 @@ def test_fusion_and_reranking_record_spans_beside_and_under_the_retrieve_span(mo
 def test_the_dense_arm_refuses_a_depth_its_index_search_cannot_return():
     # An HNSW scan returns at most hnsw.ef_search rows, so a deeper k would come back short.
     with pytest.raises(ValueError, match="ef_search"):
-        dense(None, "q", FakeEmbedder(), k=HNSW_EF_SEARCH + 1)
+        dense(None, [1.0, 0.0], k=HNSW_EF_SEARCH + 1)
 
 
 def test_span_capture_ignores_the_otel_environment(monkeypatch):
@@ -251,7 +527,7 @@ def test_a_stage_that_raises_marks_its_span_as_an_error(monkeypatch):
 
     exporter = capture(monkeypatch)
     with pytest.raises(RuntimeError, match="scorer down"):
-        rerank("q", arm(1), Down())
+        rerank("q", [hit(1)], Down())
     (span,) = exporter.get_finished_spans()
     assert span.name == "rerank"
     assert span.status.status_code is StatusCode.ERROR

@@ -377,14 +377,7 @@
             "title": "Embedding Model"
           },
           "reranker_model": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "string",
             "title": "Reranker Model"
           },
           "corpus": {
@@ -459,7 +452,7 @@
           },
           "pipeline": {
             "type": "string",
-            "const": "hybrid",
+            "const": "full",
             "title": "Pipeline"
           },
           "limits": {
@@ -517,13 +510,17 @@
           },
           "embedding": {
             "$ref": "#/components/schemas/Model"
+          },
+          "reranker": {
+            "$ref": "#/components/schemas/Model"
           }
         },
         "type": "object",
         "required": [
           "generator",
           "judge",
-          "embedding"
+          "embedding",
+          "reranker"
         ],
         "title": "Models"
       },

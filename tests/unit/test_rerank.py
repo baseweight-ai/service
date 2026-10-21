@@ -14,7 +14,7 @@ from app import retrieval
 from app.retrieval import RERANKER_MODEL, Reranker, RerankFailed, rerank
 from tests.integration.test_generation import answering, serving
 from tests.unit.test_embed import unproxied
-from tests.unit.test_rrf import arm, capture
+from tests.unit.test_rrf import capture, hit
 
 ROOT = Path(__file__).resolve().parents[2]
 TEXTS = ["A ford.", "A mill."]
@@ -210,8 +210,10 @@ def test_a_plain_http_base_url_is_refused_before_a_reranker_exists(monkeypatch):
 def test_a_rerank_records_its_input_tokens_and_their_cost_on_a_client_span(monkeypatch):
     exporter = capture(monkeypatch)
     with serving(answering(scored(0.25, 0.75, tokens=17_771))) as url:
-        ranking = rerank("where is it?", arm(1, 2), hosted(url))
-    assert [hit.chunk_id for hit in ranking] == [2, 1]
+        reranked = rerank("where is it?", [hit(1), hit(2)], hosted(url))
+    assert [hit.chunk_id for hit in reranked.ranking] == [2, 1]
+    # The cost comes back with the ranking, the figure the span records below.
+    assert reranked.cost_usd == pytest.approx(0.00017771)
     (span,) = exporter.get_finished_spans()
     assert (span.name, span.kind) == ("rerank", SpanKind.CLIENT)
     # 17,771 input tokens at DeepInfra's listed $0.010 per million: 17,771 x 0.010 / 10^6
@@ -253,7 +255,7 @@ def test_a_cost_that_is_not_known_is_left_out_and_never_recorded_as_zero(
     monkeypatch, model, tokens, billed
 ):
     exporter = capture(monkeypatch)
-    rerank("where is it?", arm(1), Billed(model, tokens))
+    assert rerank("where is it?", [hit(1)], Billed(model, tokens)).cost_usd is None
     (span,) = exporter.get_finished_spans()
     keys = ("rag.rerank.input_tokens", "app.cost_usd")
     assert {key: span.attributes[key] for key in keys if key in span.attributes} == billed
@@ -270,7 +272,7 @@ def test_a_cost_that_is_not_known_is_left_out_and_never_recorded_as_zero(
 def test_a_failed_rerank_records_its_cause_on_its_client_span(monkeypatch, answer, cause):
     exporter = capture(monkeypatch)
     with serving(answering(answer)) as url, pytest.raises(RerankFailed):
-        rerank("where is it?", arm(1, 2), hosted(url))
+        rerank("where is it?", [hit(1), hit(2)], hosted(url))
     (span,) = exporter.get_finished_spans()
     assert (span.name, span.kind, span.status.status_code) == (
         "rerank",
@@ -300,7 +302,7 @@ def test_a_rerank_that_times_out_records_its_type_and_how_long_it_waited(monkeyp
     with serving(stall) as url:
         try:
             with pytest.raises(TimeoutError):
-                rerank("where is it?", arm(1), hosted(url))
+                rerank("where is it?", [hit(1)], hosted(url))
         finally:
             answer.set()
     (span,) = exporter.get_finished_spans()

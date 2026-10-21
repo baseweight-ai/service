@@ -498,6 +498,22 @@ def test_a_provider_that_never_answers_times_out_with_no_status(monkeypatch):
     assert (failed.value.status, type(failed.value.__cause__)) == (None, TimeoutError)
 
 
+def test_a_call_waits_the_timeout_it_is_given_and_generations_otherwise(monkeypatch):
+    waited = []
+
+    def refusing(opener, request, timeout):
+        waited.append(timeout)
+        raise ConnectionRefusedError("a test sends nothing")
+
+    monkeypatch.setattr("app.generation.send", refusing)
+    provider = OpenAICompatible("http://127.0.0.1:9", "test-key", "fake")
+    for given in ({}, {"timeout_s": 1.25}):
+        with pytest.raises(ProviderError):
+            provider({"messages": []}, **given)
+    # Generation waits 60 s on each socket operation; a caller such as the rewrite can wait less.
+    assert waited == [60.0, 1.25]
+
+
 @pytest.mark.parametrize(
     ("base_url", "key", "cause"),
     [
@@ -663,11 +679,11 @@ def test_a_real_query_cites_only_chunks_that_exist():
         responses.append(provider(request))
         return responses[-1]
 
+    fused = hybrid(question, connect=db.connect, embedder=embedder(), statistics=corpus).ranking
+    chunks = prompt_chunks(fused)
+    generation = generate(question, chunks, recording)
+    cited = {c.source.chunk_id for c in generation.bound.citations}
     with db.connect() as conn:
-        fused = hybrid(question, conn=conn, embedder=embedder(), statistics=corpus)
-        chunks = prompt_chunks(fused)
-        generation = generate(question, chunks, recording)
-        cited = {c.source.chunk_id for c in generation.bound.citations}
         found = conn.execute("SELECT id FROM chunks WHERE id = ANY(%s)", (sorted(cited),))
         existing = {chunk_id for (chunk_id,) in found}
     for response in responses:

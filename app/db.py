@@ -1,7 +1,7 @@
 """Postgres access as the RLS-bound app role in DATABASE_URL, one tenant per transaction."""
 
 import os
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -15,7 +15,6 @@ SELECT CASE WHEN count(index_version) = count(*) AND min(index_version) = max(in
     (SELECT count(*) FROM documents), count(*)
 FROM chunks
 """
-TITLES = "SELECT source_doc_id, title FROM documents WHERE source_doc_id = ANY(%s)"
 SNAPSHOT = "SELECT pg_current_snapshot()::text"
 
 
@@ -64,11 +63,6 @@ class IndexCache:
         if cached is None or cached[0] != key:
             cached = self._cached = (key, index(conn))
         return cached[1]
-
-
-def titles(conn: psycopg.Connection, source_doc_ids: Collection[str]) -> dict[str, str]:
-    """The title of each of `source_doc_ids` that `documents` holds; one it lacks is left out."""
-    return dict(conn.execute(TITLES, (list(source_doc_ids),)).fetchall())
 
 
 @contextmanager

@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from opentelemetry.trace import SpanKind, StatusCode
 
-from app.retrieval import dense
+from app.retrieval import hybrid
 from ingest import embed
 from ingest.embed import Embedder, EmbeddingFailed, secured
 from tests.integration.test_generation import answering, cut_off, serving
@@ -30,6 +30,15 @@ def embedded(*vectors, tokens=7, indices=None):
 
 def hosted(url):
     return Embedder(f"{url}/v1/openai/embeddings", "served/embedder", PROMPT, "test-key", 2)
+
+
+def unconnected(*args):
+    raise AssertionError("retrieval reached the database though the query's embedding failed")
+
+
+def retrieving(url):
+    """Retrieval of one question embedded at `url`, refused if it reaches the database."""
+    return hybrid("where is it?", connect=unconnected, embedder=hosted(url), statistics=unconnected)
 
 
 def test_a_query_is_sent_behind_the_prompt_and_a_document_as_written():
@@ -51,6 +60,18 @@ def test_a_query_is_sent_behind_the_prompt_and_a_document_as_written():
             {**expected, "input": ["Larkmoor > History.\nA ford."]},
         ),
     ]
+
+
+def test_queries_go_in_one_request_behind_the_prompt_and_come_back_in_their_order():
+    requests = []
+    with serving(answering(embedded([0, 1], [3, 4], indices=[1, 0]), seen=requests)) as url:
+        vectors, tokens = hosted(url).queries(["where is it?", "what closed?"])
+    asked = [f"{PROMPT}where is it?", f"{PROMPT}what closed?"]
+    assert [body["input"] for _, _, body in requests] == [asked]
+    # The reply lists the second input first; by index the first is [3, 4], 5 long, so [0.6, 0.8].
+    assert vectors.tolist() == [pytest.approx([0.6, 0.8]), pytest.approx([0.0, 1.0])]
+    # The tokens are the 7 the one request's reply counted.
+    assert tokens == 7
 
 
 def test_the_provider_is_the_endpoints_host():
@@ -83,6 +104,69 @@ def test_documents_go_a_batch_at_a_time_and_their_tokens_are_counted(monkeypatch
     assert batches == [[0, 1], [2, 3], [4]]
     assert [body["input"] for _, _, body in requests] == [["a", "b"], ["c", "d"], ["e"]]
     assert embedder.tokens == 12
+
+
+# Replies whose usage gives no whole count of at least 0: no usage, a null or empty one, then a
+# count that is null, a string, negative, a fraction, or true, which Python takes for the int 1.
+UNCOUNTED = [
+    {},
+    {"usage": None},
+    {"usage": {}},
+    {"usage": {"prompt_tokens": None}},
+    {"usage": {"prompt_tokens": "42"}},
+    {"usage": {"prompt_tokens": -1}},
+    {"usage": {"prompt_tokens": 4.5}},
+    {"usage": {"prompt_tokens": True}},
+]
+UNCOUNTED_IDS = ["none", "null", "empty", "null-count", "string", "negative", "fraction", "true"]
+
+
+def uncounted(usage):
+    """A reply embedding one input as [1, 0], with `usage`'s fields where a count would be."""
+    body = {"data": [{"index": 0, "embedding": [1, 0]}], "model": "served/embedder", **usage}
+    return 200, json.dumps(body).encode()
+
+
+@pytest.mark.parametrize("usage", UNCOUNTED, ids=UNCOUNTED_IDS)
+def test_a_query_reply_with_no_whole_count_keeps_its_vectors_and_its_count_unknown(usage):
+    with serving(answering(uncounted(usage))) as url:
+        vectors, tokens = hosted(url).queries(["where is it?"])
+    # The vectors arrived whole, so the query is served; what it billed is unknown, never a guess.
+    assert vectors.tolist() == [[1.0, 0.0]]
+    assert tokens is None
+
+
+@pytest.mark.parametrize("usage", UNCOUNTED, ids=UNCOUNTED_IDS)
+def test_a_batch_of_documents_with_no_whole_count_is_refused_as_uncounted(usage):
+    with (
+        serving(answering(uncounted(usage))) as url,
+        pytest.raises(EmbeddingFailed, match="token count") as refused,
+    ):
+        list(hosted(url).documents(["first"]))
+    # The build reports the tokens it embedded, and a total with an unknown part is unknown.
+    assert (refused.value.refusal, refused.value.status) == ("uncounted", None)
+
+
+@pytest.mark.parametrize(
+    ("reply", "billed"),
+    [(embedded([1, 0], tokens=9), 9), (uncounted({}), None)],
+    ids=["counted", "uncounted"],
+)
+def test_one_document_is_sent_as_written_and_returned_with_its_count_or_none(reply, billed):
+    requests = []
+    with serving(answering(reply, seen=requests)) as url:
+        vector, tokens = hosted(url).document("Larkmoor > History.\nA ford.")
+    # It is compared with a stored document's vector, so no query prompt goes with it, and a reply
+    # that counted nothing still gives its vector.
+    assert [body["input"] for _, _, body in requests] == [["Larkmoor > History.\nA ford."]]
+    assert (vector.tolist(), tokens) == ([1.0, 0.0], billed)
+
+
+def test_one_document_waits_as_long_as_a_batch_of_documents(monkeypatch):
+    opener = Opener()
+    monkeypatch.setattr(embed, "OPENER", opener)
+    hosted("http://127.0.0.1:9").document("Larkmoor > History.\nA ford.")
+    assert opener.timeouts == [60.0]
 
 
 @pytest.mark.parametrize(
@@ -168,10 +252,12 @@ def test_a_query_waits_for_its_measured_p95_and_a_batch_of_documents_longer(monk
     monkeypatch.setattr(embed, "OPENER", opener)
     embedder = hosted("http://127.0.0.1:9")
     embedder.query("where is it?")
+    embedder.queries(["where is it?", "what closed?"])
     list(embedder.documents(["Larkmoor > History.\nA ford."]))
     # The p95 of 756 single query embeddings measured in two runs, 4,778 ms, rounded up to the
-    # next quarter second, 5,000 ms. A batch of documents is offline and keeps 60 s.
-    assert opener.timeouts == [5.0, 60.0]
+    # next quarter second, 5,000 ms, for one query or several. A batch of documents is offline
+    # and keeps 60 s.
+    assert opener.timeouts == [5.0, 5.0, 60.0]
 
 
 @pytest.mark.parametrize(
@@ -185,8 +271,11 @@ def test_a_query_waits_for_its_measured_p95_and_a_batch_of_documents_longer(monk
 def test_a_failed_query_embedding_records_its_cause_on_a_span_of_its_own(monkeypatch, reply, cause):
     exporter = capture(monkeypatch)
     with serving(answering(reply)) as url, pytest.raises(EmbeddingFailed):
-        dense(None, "where is it?", hosted(url))
-    (span,) = exporter.get_finished_spans()
+        retrieving(url)
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    # The embedding comes before any connection, so retrieval failed with no arm run.
+    assert set(spans) == {"retrieve", "embed"}
+    span = spans["embed"]
     assert (span.name, span.kind, span.status.status_code) == (
         "embed",
         SpanKind.CLIENT,
@@ -217,10 +306,10 @@ def test_a_query_embedding_that_times_out_records_its_type_and_how_long_it_waite
     with serving(stall) as url:
         try:
             with pytest.raises(TimeoutError):
-                dense(None, "where is it?", hosted(url))
+                retrieving(url)
         finally:
             answer.set()
-    (span,) = exporter.get_finished_spans()
+    span = {span.name: span for span in exporter.get_finished_spans()}["embed"]
     # No status line came within the 0.1 s timeout, so the span lasted at least 100,000,000 ns.
     assert span.attributes["error.type"] == "TimeoutError"
     assert span.end_time - span.start_time >= 100_000_000

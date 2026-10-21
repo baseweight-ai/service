@@ -22,6 +22,7 @@ from app.generation import (
     Usage,
     generate,
 )
+from app.rewrite import rewrite
 from app.verification import JudgeFailed, JudgeTruncated
 from tests.contract.fakes import HITS, ORIGIN, QUESTION, SETTINGS, Service, client, posted
 from tests.integration.test_generation import serving
@@ -236,6 +237,26 @@ def test_a_provider_error_through_the_real_client_keeps_its_meaning(
 
 
 @pytest.mark.parametrize(
+    "status, body, headers, answered, code",
+    [
+        (429, {"error": {"message": SECRET}}, [("Retry-After", "3")], 429, "rate_limited"),
+        (400, {"error": SPENT}, (), 503, "budget_exhausted"),
+    ],
+)
+def test_the_rewrites_rate_limit_and_spend_limit_fail_the_turn_as_generations_do(
+    status, body, headers, answered, code
+):
+    with serving(replying(status, body, headers)) as url:
+        provider = OpenAICompatible(url, "key", "fake")
+        service = Service(rewrite=rewrite, generator=provider)
+        response = posted(service)
+    enveloped(response, answered, code)
+    assert response.headers.get("Retry-After") == dict(headers).get("Retry-After")
+    # Neither refusal falls back: the turn ends before anything is retrieved.
+    assert service.questions == []
+
+
+@pytest.mark.parametrize(
     "stage, error",
     [
         ("generate", GenerationFailed([f"invalid reply: {SECRET}"] * 2, Usage())),
@@ -249,7 +270,6 @@ def test_a_provider_error_through_the_real_client_keeps_its_meaning(
 def test_a_generator_judge_or_provider_failure_is_an_upstream_error_never_an_answer(stage, error):
     service = Service(fails={stage: error})
     enveloped(posted(service), 502, "upstream_error")
-    assert all(connection.closed for connection in service.connections)
 
 
 @pytest.mark.parametrize(
@@ -273,13 +293,11 @@ def test_an_unexpected_failure_is_internal_and_says_nothing_of_it():
         {"autocommit": True, "row_factory": dict_row},
     ],
 )
-def test_a_connection_not_in_autocommit_with_tuple_rows_is_refused_and_closed(connection):
+def test_health_refuses_a_connection_not_in_autocommit_with_tuple_rows_and_closes_it(connection):
+    # A chat's connection is retrieval's own, which refuses such a connection the same way.
     service = Service(connection=connection)
-    api = client(service)
-    enveloped(api.post("/v1/chat", json=QUESTION), 500, "internal")
-    enveloped(api.get("/v1/health"), 500, "internal")
-    assert service.questions == []
-    assert len(service.connections) == 2
+    enveloped(client(service).get("/v1/health"), 500, "internal")
+    assert len(service.connections) == 1
     assert all(c.closed for c in service.connections)
 
 
@@ -297,7 +315,6 @@ def test_a_chat_over_an_index_its_embedder_cannot_serve_is_internal_and_unpaid(c
     service = Service(**changes)
     enveloped(posted(service), 500, "internal")
     assert service.prompts == []
-    assert all(c.closed for c in service.connections)
 
 
 def test_health_over_an_index_not_built_under_one_version_is_internal():
@@ -319,7 +336,7 @@ def test_the_app_refuses_to_start_without_origins_or_with_a_wildcard(origins):
 
 
 def test_a_prompt_chunk_whose_page_has_no_title_is_refused_before_anything_is_paid_for():
-    service = Service(pages={"7": "Larkmoor"})
+    service = Service(ranking=[*HITS[:2], *(replace(hit, title=None) for hit in HITS[2:])])
     enveloped(posted(service), 500, "internal")
     assert service.prompts == []
 

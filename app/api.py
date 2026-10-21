@@ -1,8 +1,8 @@
-"""The HTTP API: health, meta and cited chat over the served hybrid pipeline.
+"""The HTTP API: health, meta and cited chat over the served pipeline, `full`.
 
 Every response that is not a 2xx is one error envelope, and no failure is ever served as an answer.
-A provider's rate limit and spend limit keep their meaning; any other failure of the generator, the
-judge or their provider is an upstream error.
+A provider's rate limit and spend limit keep their meaning; any other failure of generation, the
+judge or their provider is an upstream error, while the rewrite's falls back to the query alone.
 """
 
 import json
@@ -16,8 +16,7 @@ import time
 import unicodedata
 import urllib.error
 import uuid
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -31,7 +30,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from opentelemetry import trace
-from psycopg.rows import tuple_row
 from starlette.exceptions import HTTPException
 
 from app import db, schemas, telemetry
@@ -39,31 +37,45 @@ from app.citations import Citation
 from app.db import Index
 from app.generation import (
     MAX_OUTPUT_TOKENS,
+    SPEND_LIMIT,
     Generation,
     GenerationFailed,
     GenerationTruncated,
     OpenAICompatible,
     Provider,
     ProviderError,
+    Usage,
     generate,
 )
-from app.retrieval import Corpus, CorpusCache, Hit, Ranking, hybrid, prompt_chunks
+from app.retrieval import (
+    Corpus,
+    CorpusCache,
+    Hit,
+    Reranker,
+    Retrieval,
+    Scorer,
+    Unservable,
+    opened,
+    prompt_chunks,
+    retrieve,
+)
+from app.rewrite import Rewrite, rewrite
 from app.verification import JudgeFailed, JudgeTruncated, Verdict, Verification, verify
 from ingest.build_index import PROMPT_CHUNKS, versions
 from ingest.embed import floor
 
-PIPELINE = "hybrid"
+PIPELINE = "full"
 ROUTE = "/v1/chat"
 MAX_STEPS = 1
 LICENSES = {
     "openai/gpt-oss-120b": "Apache-2.0",
     "qwen/qwen3.8-27b": "Apache-2.0",
     "Qwen/Qwen3-Embedding-0.6B": "Apache-2.0",
+    "Qwen/Qwen3-Reranker-0.6B": "Apache-2.0",
 }
 MARKER = re.compile(r"\[c[0-9]+\]")
 ORIGIN = re.compile(r"(?P<scheme>https?)://[a-z0-9-]+(\.[a-z0-9-]+)*(:(?P<port>[0-9]{1,5}))?")
 DEFAULT_PORTS = {"http": "80", "https": "443"}
-SPEND_LIMIT = re.compile(r'"code"\s*:\s*"blocked_api_access"')
 SECONDS = re.compile(r"[0-9]{1,9}(\.[0-9]+)?")
 PROBE = "SELECT text, embedding::text FROM chunks ORDER BY id LIMIT 1"
 FLOORS = Path(__file__).parent / "probe.toml"
@@ -128,14 +140,14 @@ class Named(Protocol):
 
 
 class Embeds(Named, Protocol):
-    """A hosted embedder, which retrieval embeds the query with and whose names imply a version."""
+    """A hosted embedder, which retrieval embeds queries with and whose names imply a version."""
 
     provider: str
     dimensions: int
 
-    def query(self, text: str) -> np.ndarray: ...
+    def queries(self, texts: Sequence[str]) -> tuple[np.ndarray, int | None]: ...
 
-    def documents(self, texts: Sequence[str]) -> Iterator[tuple[list[int], np.ndarray]]: ...
+    def document(self, text: str) -> tuple[np.ndarray, int | None]: ...
 
 
 class Serves(Named, Protocol):
@@ -149,17 +161,18 @@ class Stages:
     """The pipeline's stages, each replaceable, and the objects that run its models.
 
     A turn hands each model's stage its object, and health and meta name each model by that same
-    object, so what they report is what runs. The database's stages take the request's connection.
-    `index_version` is the one the embedder implies, the only one a turn's ranking may carry.
+    object, so what they report is what runs. Retrieval opens its own connection, the others use
+    `connect`. `index_version` is the one the embedder implies, the only one a ranking may carry.
     """
 
     connect: Callable[[], psycopg.Connection]
-    retrieve: Callable[[psycopg.Connection, str, Embeds], Ranking]
-    titles: Callable[[psycopg.Connection, Collection[str]], Mapping[str, str]]
+    rewrite: Callable[[str, Serves], Rewrite]
+    retrieve: Callable[[str, Sequence[str], Embeds, Scorer], Retrieval]
     index: Callable[[psycopg.Connection], Index]
     generate: Callable[[str, Sequence[Hit], Provider], Generation]
     verify: Callable[[Generation, Provider], Verification]
     embedder: Embeds
+    scorer: Scorer
     generator: Serves
     judge: Serves
     index_version: str
@@ -168,10 +181,6 @@ class Stages:
 
 class Unverified(RuntimeError):
     """The probe's call never completed, so the embedder is unchecked rather than found wrong."""
-
-
-class Unservable(Exception):
-    """The request cannot be served from what the database holds, or how it was reached."""
 
 
 class MarkedAnswer(Exception):
@@ -185,22 +194,6 @@ UPSTREAM = {
     JudgeTruncated: "the citation judge's verdict was cut short at its token limit",
     MarkedAnswer: "the generator's answer held citation marker syntax",
 }
-
-
-@contextmanager
-def opened(connect: Callable[[], psycopg.Connection]) -> Iterator[psycopg.Connection]:
-    """A connection for one request, closed after it, refused unless autocommit with tuple rows.
-
-    On any other connection a read outside retrieval's own transaction would begin one that nothing
-    ends, holding its lock on chunks for as long as the connection lived.
-    """
-    conn = connect()
-    try:
-        if not conn.autocommit or conn.row_factory is not tuple_row:
-            raise Unservable("the connection is not in autocommit mode with tuple rows")
-        yield conn
-    finally:
-        conn.close()
 
 
 def revision(root: Path = Path(__file__).parent) -> str:
@@ -230,11 +223,12 @@ def configured(
 
 
 def live(load: Callable[[], Embeds]) -> Stages:
-    """The real stages over DATABASE_URL, with the generator and judge LLM_* and JUDGE_MODEL name.
+    """The real stages over DATABASE_URL, with the models LLM_*, JUDGE_MODEL and RERANKER_* name.
 
     `load` builds the embedder last, so a missing variable fails before the embedder is built.
     """
     generator, judge = OpenAICompatible.from_env(), OpenAICompatible.from_env("JUDGE_MODEL")
+    scorer = Reranker.from_env()
     db.url()
     cache, lock = CorpusCache(), threading.Lock()
 
@@ -245,14 +239,20 @@ def live(load: Callable[[], Embeds]) -> Stages:
     hosted = load()
     return Stages(
         connect=db.connect,
-        retrieve=lambda conn, query, embedder: hybrid(
-            query, conn=conn, embedder=embedder, statistics=statistics
+        rewrite=rewrite,
+        retrieve=lambda query, sub_queries, embedder, scorer: retrieve(
+            query,
+            sub_queries=sub_queries,
+            connect=db.connect,
+            embedder=embedder,
+            scorer=scorer,
+            statistics=statistics,
         ),
-        titles=db.titles,
         index=db.IndexCache(),
         generate=generate,
         verify=verify,
         embedder=hosted,
+        scorer=scorer,
         generator=generator,
         judge=judge,
         index_version=versions(hosted)[1],
@@ -413,18 +413,16 @@ def cited(
     marker: str,
     citation: Citation[Hit],
     verdict: Verdict,
-    titles: Mapping[str, str],
     settings: Settings,
 ) -> schemas.Citation:
     """`citation` as the response gives it, under `marker`."""
     hit = citation.source
-    title = titles[hit.source_doc_id]
     return schemas.Citation(
         marker=marker,
         chunk_id=str(hit.chunk_id),
         source_doc_id=hit.source_doc_id,
-        page_title=title,
-        url=settings.page_url(hit.source_doc_id, title),
+        page_title=hit.title,
+        url=settings.page_url(hit.source_doc_id, hit.title),
         snippet=hit.text,
         score=hit.score,
         supported=verdict.supported,
@@ -446,27 +444,29 @@ def workflow(request: schemas.ChatRequest, captured: bool) -> dict[str, str]:
 
 
 def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> schemas.ChatResponse:
-    """One cited answer: retrieve, cut to the prompt, generate, refuse forged markers, verify."""
+    """One cited answer: rewrite, retrieve, cut to the prompt, generate, refuse markers, verify."""
     started = stages.clock()
     captured = telemetry.capturing()
     with telemetry.span(TRACER, "chat.turn", "CHAIN", workflow(request, captured)) as span:
-        with opened(stages.connect) as conn:
-            fused = stages.retrieve(conn, request.query, stages.embedder)
-            carried = {hit.index_version for hit in fused}
-            try:
-                index_version = matched(carried, stages.index_version)
-            except Unservable:
-                # A span holds no message, so the versions an operator needs go on it themselves.
-                span.set_attributes(
-                    {
-                        "rag.index.carried_versions": sorted(map(str, carried)),
-                        "rag.index.implied_version": stages.index_version,
-                    }
-                )
-                raise
-            chunks = prompt_chunks(fused, request.top_k or PROMPT_CHUNKS)
-            titles = stages.titles(conn, {hit.source_doc_id for hit in chunks})
-        if untitled := {hit.source_doc_id for hit in chunks} - titles.keys():
+        rewritten = stages.rewrite(request.query, stages.generator)
+        retrieved = stages.retrieve(
+            request.query, rewritten.sub_queries, stages.embedder, stages.scorer
+        )
+        ranking = retrieved.ranking
+        carried = {hit.index_version for hit in ranking}
+        try:
+            index_version = matched(carried, stages.index_version)
+        except Unservable:
+            # A span holds no message, so the versions an operator needs go on it themselves.
+            span.set_attributes(
+                {
+                    "rag.index.carried_versions": sorted(map(str, carried)),
+                    "rag.index.implied_version": stages.index_version,
+                }
+            )
+            raise
+        chunks = prompt_chunks(ranking, request.top_k or PROMPT_CHUNKS)
+        if untitled := {hit.source_doc_id for hit in chunks if hit.title is None}:
             raise Unservable(f"no title for the pages {sorted(untitled)}")
         generation = stages.generate(request.query, chunks, stages.generator)
         if MARKER.search(unicodedata.normalize("NFKC", generation.answer)):
@@ -480,11 +480,15 @@ def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> sc
         if captured:
             span.set_attribute("output.value", answer)
         trace_id = format(span.get_span_context().trace_id, "032x") if span.is_recording() else None
-    spent = generation.usage + verification.usage
+    # Tokens count the language-model calls alone, the rewrite among them, and the cost adds
+    # retrieval's calls to theirs.
+    spent = (
+        rewritten.usage + Usage(cost_usd=retrieved.cost_usd) + generation.usage + verification.usage
+    )
     return schemas.ChatResponse(
         answer=answer,
         citations=[
-            cited(f"c{n}", citation, verdict, titles, settings)
+            cited(f"c{n}", citation, verdict, settings)
             for n, (citation, verdict) in enumerate(ordered, 1)
         ],
         citation_supported_ratio=verification.ratio,
@@ -527,7 +531,7 @@ def create_app(settings: Settings, stages: Stages) -> FastAPI:
             index_version=served({index.version}),
             generator_model=stages.generator.model,
             embedding_model=stages.embedder.model,
-            reranker_model=None,
+            reranker_model=stages.scorer.model,
             corpus=settings.corpus,
             doc_count=index.documents,
             chunk_count=index.chunks,
@@ -538,6 +542,7 @@ def create_app(settings: Settings, stages: Stages) -> FastAPI:
             generator=licensed(stages.generator.model),
             judge=licensed(stages.judge.model),
             embedding=licensed(stages.embedder.model),
+            reranker=licensed(stages.scorer.model),
         ),
         corpus=settings.corpus,
         attribution=settings.attribution,
@@ -580,11 +585,11 @@ def probed(
 
     A cosine below the floor is the finding the probe exists for, and refuses at once. A failed
     call finds nothing, so it is made again after each of PROBE_WAITS_S, and only one that never
-    completes refuses the start, as unverified.
+    completes refuses the start, as unverified. A reply with no token count is no failed call.
     """
     for wait in (*PROBE_WAITS_S, None):
         try:
-            [(_, vectors)] = embedder.documents([text])
+            vector, tokens = embedder.document(text)
             break
         except Exception as error:
             if wait is None:
@@ -593,13 +598,23 @@ def probed(
                     f" is unverified, not found wrong; the last failed with {cause(error)}"
                 ) from error
         pause(wait)
-    fresh, kept = vectors[0].astype(np.float64), np.array(json.loads(stored), np.float64)
+    fresh, kept = vector.astype(np.float64), np.array(json.loads(stored), np.float64)
     cosine = float(fresh @ kept / (np.linalg.norm(fresh) * np.linalg.norm(kept)))
     # NaN compares false either way, so only "at or above the floor" refuses it.
     if not cosine >= least:
         raise RuntimeError(
             f"the embedder gives the lowest-id chunk a cosine of {cosine:.6f} with its stored"
             f" vector, below the probe's floor of {least}"
+        )
+    if tokens is None:
+        # The vector passed, so only the cost is unknown, which a turn already reports as null:
+        # the start goes on, and the log says why turns may report no cost.
+        LOG.warning(
+            "the embedder gave the startup probe no token count; its cosine of %.6f is at or above"
+            " the floor of %s, so the service starts, but a turn whose embedding goes uncounted"
+            " reports cost_usd as null",
+            cosine,
+            least,
         )
     return cosine
 

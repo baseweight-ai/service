@@ -48,7 +48,7 @@ class Citation(Body):
 
 
 class Usage(Body):
-    """What the turn's generation and judging cost; a count or cost left unreported is null."""
+    """Tokens of the turn's language-model calls, USD of every call; a figure unreported is null."""
 
     input_tokens: int | None
     output_tokens: int | None
@@ -69,14 +69,14 @@ class ChatResponse(Body):
 
 
 class Health(Body):
-    """What is served and from which index; the reranker is null because none is in the path."""
+    """What is served and from which index."""
 
     status: Literal["ok"]
     git_sha: str
     index_version: str
     generator_model: str
     embedding_model: str
-    reranker_model: str | None
+    reranker_model: str
     corpus: str
     doc_count: int
     chunk_count: int
@@ -95,6 +95,7 @@ class Models(Body):
     generator: Model
     judge: Model
     embedding: Model
+    reranker: Model
 
 
 class Limits(Body):
@@ -111,7 +112,7 @@ class Meta(Body):
     models: Models
     corpus: str
     attribution: str
-    pipeline: Literal["hybrid"]
+    pipeline: Literal["full"]
     limits: Limits
     public_mode: Literal["read_only"]
 

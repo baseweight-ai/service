@@ -8,6 +8,7 @@ import os
 import time
 from types import SimpleNamespace
 
+import psycopg
 import pytest
 from opentelemetry import trace
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
@@ -15,14 +16,15 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.util._once import Once
+from psycopg import sql
 from psycopg.rows import tuple_row
 from starlette.testclient import TestClient
 
-from app import api, db, generation, retrieval, telemetry, verification
+from app import api, db, generation, retrieval, rewrite, telemetry, verification
 from app.api import create_app, live
 from app.generation import OpenAICompatible
 from tests.contract.fakes import GENERATOR, JUDGE, SETTINGS
-from tests.contract.test_errors import SECRET, logged
+from tests.contract.test_errors import SECRET, enveloped, logged
 from tests.contract.test_service import ENVIRONMENT
 from tests.integration.test_generation import FORD, MILL, answering, reply, serving
 from tests.integration.test_index import INDEX_VERSION, Fake
@@ -32,12 +34,17 @@ QUESTION = "Where did Larkmoor grow up?"
 FORDED = (11, "7", 0, 2, f"Larkmoor > History.\n{FORD}", INDEX_VERSION)
 MILLED = (12, "7", 2, 4, f"Larkmoor > Industry.\n{MILL}", INDEX_VERSION)
 ROWS = {
-    retrieval.DENSE: [(*FORDED, 0.9), (*MILLED, 0.8)],
-    retrieval.BM25: [(*MILLED, 2.0), (*FORDED, 1.5)],
+    retrieval.DENSE: [(11, 0.9), (12, 0.8)],
+    retrieval.BM25: [(12, 2.0), (11, 1.5)],
     retrieval.CORPUS_KEY: [(INDEX_VERSION, 11, 12)],
     retrieval.CORPUS: [(2, 9.0)],
-    db.TITLES: [("7", "Larkmoor")],
+    retrieval.READ: [(*FORDED, "Larkmoor"), (*MILLED, "Larkmoor")],
+    retrieval.EXPORT: [("snap-1",)],
 }
+# The question needs one search, so the rewrite adds none, and the reranker keeps 11 before 12.
+REWRITTEN = reply({"sub_queries": []}, GENERATOR, {"prompt_tokens": 450, "completion_tokens": 83})
+RERANKED = {"scores": [0.9, 0.4], "input_tokens": 300}
+LEAD = ((200, json.dumps(REWRITTEN).encode()), (200, json.dumps(RERANKED).encode()))
 GENERATED = reply(
     {"answer": FORD, "claims": [{"text": FORD, "source_id": "c1"}]},
     GENERATOR,
@@ -48,14 +55,16 @@ GENERATED = reply(
     },
 )
 JUDGED = reply({"supported": True}, JUDGE, {"prompt_tokens": 400, "completion_tokens": 6})
-ANSWERS = ((200, json.dumps(GENERATED).encode()), (200, json.dumps(JUDGED).encode()))
+ANSWERS = (*LEAD, (200, json.dumps(GENERATED).encode()), (200, json.dumps(JUDGED).encode()))
 TREE = [
     ("chat.turn", None),
+    ("query.rewrite", "chat.turn"),
     ("retrieve", "chat.turn"),
     ("embed", "retrieve"),
     ("retrieve.dense", "retrieve"),
     ("retrieve.bm25", "retrieve"),
     ("retrieve.fuse", "retrieve"),
+    ("rerank", "chat.turn"),
     ("generate", "chat.turn"),
     ("verify.citations", "chat.turn"),
     ("judge", "verify.citations"),
@@ -76,7 +85,8 @@ class Database:
         return contextlib.nullcontext(self)
 
     def execute(self, statement, params=None):
-        rows = ROWS.get(statement, [])
+        text = statement.as_string() if isinstance(statement, sql.Composable) else statement
+        rows = ROWS.get(text, [])
         return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: rows[0] if rows else None)
 
     def close(self):
@@ -97,7 +107,7 @@ def unset(monkeypatch):
     cleared(monkeypatch)
     monkeypatch.setattr(trace, "_TRACER_PROVIDER", None)
     monkeypatch.setattr(trace, "_TRACER_PROVIDER_SET_ONCE", Once())
-    for module in (api, retrieval, generation, verification):
+    for module in (api, retrieval, rewrite, generation, verification):
         monkeypatch.setattr(module.TRACER, "_real_tracer", None)
 
 
@@ -123,22 +133,35 @@ def served(monkeypatch, **chat):
     cleared(monkeypatch)
     exporter = InMemorySpanExporter()
     tracing = telemetry.provider(SETTINGS.git_sha, SimpleSpanProcessor(exporter))
-    for module in (api, retrieval, generation, verification):
+    for module in (api, retrieval, rewrite, generation, verification):
         monkeypatch.setattr(module, "TRACER", tracing.get_tracer(module.__name__))
     return chatted(monkeypatch, **chat), exporter.get_finished_spans()
 
 
-def chatted(monkeypatch, answers=ANSWERS, capture=False, base_url=None, **fields):
+def chatted(
+    monkeypatch,
+    answers=ANSWERS,
+    capture=False,
+    base_url=None,
+    respond=None,
+    database=Database,
+    **fields,
+):
     """The response to one chat about `QUESTION` through the live wiring, traced as the process is.
 
     Only what lies past the process is faked: the database's rows, the provider behind a loopback
-    server, and an embedder that loads no model.
+    server answering `answers` unless `respond` answers instead, and an embedder loading no model.
     """
     if capture:
         monkeypatch.setenv(telemetry.CAPTURE, "true")
-    monkeypatch.setattr(db, "connect", Database)
-    with serving(answering(*answers)) as url:
-        provider = {"LLM_BASE_URL": base_url or url, "LLM_MODEL": GENERATOR, "JUDGE_MODEL": JUDGE}
+    monkeypatch.setattr(db, "connect", database)
+    with serving(respond or answering(*answers)) as url:
+        provider = {
+            "LLM_BASE_URL": base_url or url,
+            "LLM_MODEL": GENERATOR,
+            "JUDGE_MODEL": JUDGE,
+            "RERANKER_BASE_URL": f"{url}/v1/inference",
+        }
         for name, value in {**ENVIRONMENT, **provider}.items():
             monkeypatch.setenv(name, value)
         client = TestClient(create_app(SETTINGS, live(Fake)))
@@ -167,23 +190,27 @@ def test_every_span_carries_openinference_and_each_genai_operation_gen_ai_too(mo
     attributes = {name: span.attributes for name, span in named(spans).items()}
     assert {name: found["openinference.span.kind"] for name, found in attributes.items()} == {
         "chat.turn": "CHAIN",
+        "query.rewrite": "LLM",
         "retrieve": "RETRIEVER",
         "embed": "EMBEDDING",
         "retrieve.dense": "RETRIEVER",
         "retrieve.bm25": "RETRIEVER",
         "retrieve.fuse": "CHAIN",
+        "rerank": "RERANKER",
         "generate": "LLM",
         "verify.citations": "EVALUATOR",
         "judge": "LLM",
     }
-    # Fusing two rankings and judging a whole answer are no GenAI operation the conventions name.
+    # Fusing rankings, reranking and judging a whole answer are no operation the conventions name.
     assert {name: found.get("gen_ai.operation.name") for name, found in attributes.items()} == {
         "chat.turn": "invoke_workflow",
+        "query.rewrite": "chat",
         "retrieve": "retrieval",
         "embed": "embeddings",
         "retrieve.dense": "retrieval",
         "retrieve.bm25": "retrieval",
         "retrieve.fuse": None,
+        "rerank": None,
         "generate": "chat",
         "verify.citations": None,
         "judge": "chat",
@@ -192,9 +219,17 @@ def test_every_span_carries_openinference_and_each_genai_operation_gen_ai_too(mo
 
 def test_each_call_to_another_service_is_a_client_span_and_every_other_span_internal(monkeypatch):
     _, spans = served(monkeypatch)
-    # The provider's model for generate and each judge, the embedding endpoint for the query's
-    # vector, and Postgres for each retrieval arm.
-    calls = {"generate", "judge", "embed", "retrieve.dense", "retrieve.bm25"}
+    # The provider's model for the rewrite, generate and each judge, the embedding endpoint for the
+    # query's vector, the reranking one for the candidates, and Postgres for each retrieval arm.
+    calls = {
+        "query.rewrite",
+        "generate",
+        "judge",
+        "embed",
+        "rerank",
+        "retrieve.dense",
+        "retrieve.bm25",
+    }
     assert {name: span.kind for name, span in named(spans).items()} == {
         name: SpanKind.CLIENT if name in calls else SpanKind.INTERNAL for name, _ in TREE
     }
@@ -202,13 +237,13 @@ def test_each_call_to_another_service_is_a_client_span_and_every_other_span_inte
 
 def test_the_query_is_embedded_once_under_retrieve_not_in_the_dense_arm(monkeypatch):
     embedded_under = []
-    query = Fake.query
+    queries = Fake.queries
 
-    def watched(self, text):
+    def watched(self, texts):
         embedded_under.append(getattr(trace.get_current_span(), "name", None))
-        return query(self, text)
+        return queries(self, texts)
 
-    monkeypatch.setattr(Fake, "query", watched)
+    monkeypatch.setattr(Fake, "queries", watched)
     _, spans = served(monkeypatch)
     names = {span.context.span_id: span.name for span in spans}
     # Nothing warms a hosted embedder as the stages are built, so the turn's query is the only one,
@@ -217,11 +252,96 @@ def test_the_query_is_embedded_once_under_retrieve_not_in_the_dense_arm(monkeypa
     assert names[named(spans)["embed"].parent.span_id] == "retrieve"
 
 
+def test_no_database_connection_is_open_while_a_turn_calls_another_service(monkeypatch):
+    open_during = []
+
+    class Counted(Database):
+        """A fake connection counting how many of its kind are open."""
+
+        open = 0
+
+        def __init__(self):
+            super().__init__()
+            Counted.open += 1
+
+        def close(self):
+            Counted.open -= 1
+
+    queries, answer = Fake.queries, answering(*ANSWERS)
+
+    def embedding(self, texts):
+        open_during.append(("embed", Counted.open))
+        return queries(self, texts)
+
+    def respond(handler):
+        open_during.append(("provider", Counted.open))
+        answer(handler)
+
+    monkeypatch.setattr(Fake, "queries", embedding)
+    response = chatted(monkeypatch, respond=respond, database=Counted)
+    assert response.status_code == 200, response.text
+    # The rewrite, the query's embedding, the rerank, generation and the one judge call, each with
+    # no connection open.
+    assert open_during == [("provider", 0), ("embed", 0), *[("provider", 0)] * 3]
+
+
+def test_a_rewritten_turn_embeds_once_searches_each_query_fuses_once_and_reranks_the_question(
+    monkeypatch,
+):
+    split = reply({"sub_queries": ["age of the ford"]}, GENERATOR, REWRITTEN["usage"])
+    embedded, seen, queries = [], [], Fake.queries
+
+    def embedding(self, texts):
+        embedded.append(list(texts))
+        return queries(self, texts)
+
+    monkeypatch.setattr(Fake, "queries", embedding)
+    answers = ((200, json.dumps(split).encode()), *ANSWERS[1:])
+    response, spans = served(monkeypatch, respond=answering(*answers, seen=seen))
+    assert response.status_code == 200, response.text
+    # One embedding request for both queries, both arms for each under its index, one fusion, and
+    # a rerank of the fused chunks against the question alone, whose score a citation gives.
+    assert embedded == [[QUESTION, "age of the ford"]]
+    names = ("retrieve.bm25", "retrieve.dense")
+    arms = sorted((s.name, s.attributes["rag.query.index"]) for s in spans if s.name in names)
+    assert arms == [(name, index) for name in names for index in (0, 1)]
+    assert [s.name for s in spans].count("retrieve.fuse") == 1
+    [reranked] = [body for path, _, body in seen if path.startswith("/v1/inference/")]
+    assert set(reranked["queries"]) == {QUESTION}
+    assert response.json()["citations"][0]["score"] == 0.9
+
+
+def test_a_lock_refused_to_a_sub_querys_connection_fails_the_served_turn_as_internal(
+    monkeypatch, caplog
+):
+    class Queued(Database):
+        """A reingest waits behind the leading connection's lock, so each later one is refused."""
+
+        def execute(self, statement, params=None):
+            if statement == retrieval.LOCK_NOWAIT:
+                raise psycopg.errors.LockNotAvailable('could not obtain lock on relation "chunks"')
+            return super().execute(statement, params)
+
+    split = reply({"sub_queries": ["age of the ford"]}, GENERATOR, REWRITTEN["usage"])
+    seen = []
+    respond = answering((200, json.dumps(split).encode()), seen=seen)
+    response, spans = served(monkeypatch, respond=respond, database=Queued)
+    # Neither the request nor a provider failed: the service's own index is changing beneath it.
+    enveloped(response, 500, "internal")
+    [record] = logged(caplog)
+    assert record.getMessage().splitlines()[0].endswith("answered 500 internal LockNotAvailable")
+    [retrieved] = [span for span in spans if span.name == "retrieve"]
+    assert retrieved.attributes["error.type"] == "LockNotAvailable"
+    # The turn fails rather than going on without its sub-query: the rewrite is the only call that
+    # reached a provider, so nothing was reranked, generated or judged.
+    assert [path for path, _, _ in seen] == ["/chat/completions"]
+
+
 def test_the_turn_names_its_workflow_route_and_session(monkeypatch):
     _, spans = served(monkeypatch, session_id="s-1")
     turn = named(spans)["chat.turn"].attributes
     expected = {
-        "gen_ai.workflow.name": "hybrid",
+        "gen_ai.workflow.name": "full",
         "app.route": "/v1/chat",
         "session.id": "s-1",
         "gen_ai.conversation.id": "s-1",
@@ -293,7 +413,7 @@ def test_generate_records_both_attempts_usage_when_the_retry_reports_none(monkey
     )
     unreported = reply({"answer": FORD, "claims": [{"text": FORD, "source_id": "c1"}]}, None, None)
     answers = [(200, json.dumps(unbound).encode()), (200, json.dumps(unreported).encode())]
-    response, spans = served(monkeypatch, answers=[*answers, ANSWERS[1]])
+    response, spans = served(monkeypatch, answers=[*LEAD, *answers, ANSWERS[-1]])
     assert response.status_code == 200, response.text
     attributes = named(spans)["generate"].attributes
     # The first reply cites an id no chunk has, so the second is asked for, and it reports no
@@ -316,6 +436,46 @@ def test_generate_records_both_attempts_usage_when_the_retry_reports_none(monkey
         "output_tokens": None,
         "cost_usd": None,
     }
+
+
+def test_a_turns_cost_adds_its_rewrite_embedding_and_rerank_to_generation_and_judging(monkeypatch):
+    response, spans = served(monkeypatch)
+    assert response.status_code == 200, response.text
+    # Per million tokens: the rewrite 450 x $0.15 + 83 x $0.60, $0.0001173; the embedding 27 x
+    # $0.010, $0.00000027, the fake counting the question's 27 characters; the rerank 300 x
+    # $0.010, $0.000003; generation 400 x $0.15 + 600 cached x $0.075 + 200 x $0.60, $0.000225;
+    # the judge 400 x $0.80 + 6 x $4.00, $0.000344. They sum to $0.00068957. The tokens count the
+    # language-model calls alone: 450 + 1,000 + 400 = 1,850 in and 83 + 200 + 6 = 289 out.
+    assert response.json()["usage"] == {
+        "input_tokens": 1850,
+        "output_tokens": 289,
+        "cost_usd": pytest.approx(0.00068957),
+    }
+    embed = named(spans)["embed"].attributes
+    assert (embed["gen_ai.usage.input_tokens"], embed["app.cost_usd"]) == (
+        27,
+        pytest.approx(0.00000027),
+    )
+
+
+def test_a_turn_whose_embedding_went_uncounted_is_served_with_its_cost_unknown(monkeypatch):
+    queries = Fake.queries
+
+    def uncounted(self, texts):
+        return queries(self, texts)[0], None
+
+    monkeypatch.setattr(Fake, "queries", uncounted)
+    response, spans = served(monkeypatch)
+    assert response.status_code == 200, response.text
+    # The tokens count the language-model calls as before, but the cost has an unknown part, so it
+    # is unknown, and the embed span records neither figure rather than a zero.
+    assert response.json()["usage"] == {
+        "input_tokens": 1850,
+        "output_tokens": 289,
+        "cost_usd": None,
+    }
+    embed = named(spans)["embed"].attributes
+    assert {"gen_ai.usage.input_tokens", "app.cost_usd"}.isdisjoint(embed)
 
 
 def test_each_judge_call_is_an_llm_span_with_its_own_cost(monkeypatch):
@@ -368,7 +528,7 @@ def test_every_span_names_the_pinned_genai_schema_and_the_commit(monkeypatch):
 
 
 def test_a_failure_is_recorded_by_type_and_frames_as_the_log_records_it(monkeypatch, caplog):
-    response, spans = served(monkeypatch, answers=FAILING)
+    response, spans = served(monkeypatch, answers=(*LEAD, *FAILING))
     assert response.status_code == 502
     [record] = logged(caplog)
     frames = record.getMessage().split("\n", 1)[1]
@@ -396,7 +556,7 @@ def test_a_failure_is_recorded_by_type_and_frames_as_the_log_records_it(monkeypa
 
 
 @pytest.mark.parametrize(
-    ("answers", "called"), [(FAILING, "generate"), ((ANSWERS[0], *FAILING), "judge")]
+    ("answers", "called"), [((*LEAD, *FAILING), "generate"), ((*ANSWERS[:3], *FAILING), "judge")]
 )
 def test_a_client_span_records_the_status_of_the_error_response_that_failed_it(
     monkeypatch, answers, called
@@ -431,7 +591,7 @@ def test_capture_opted_into_records_the_question_and_answer_on_the_turn_alone(mo
 
 
 def test_capture_keeps_the_question_of_a_turn_that_fails(monkeypatch):
-    response, spans = served(monkeypatch, answers=FAILING, capture=True)
+    response, spans = served(monkeypatch, answers=(*LEAD, *FAILING), capture=True)
     assert response.status_code == 502
     turn = named(spans)["chat.turn"].attributes
     assert (turn.get("input.value"), turn.get("output.value")) == (QUESTION, None)
@@ -466,7 +626,8 @@ def test_the_provider_is_named_by_the_host_it_calls(url, name, host, port):
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:99999/v1", "https://[::1/v1"])
 def test_a_provider_url_that_does_not_parse_fails_as_the_provider_failing(monkeypatch, url):
-    response, spans = served(monkeypatch, base_url=url)
+    # The rewrite reaches no server, falls back, and leaves the rest of the answers to the others.
+    response, spans = served(monkeypatch, base_url=url, answers=ANSWERS[1:])
     assert (response.status_code, response.json()["error"]["code"]) == (502, "upstream_error")
     assert named(spans)["generate"].attributes["error.type"] == "ProviderError"
 
