@@ -13,6 +13,9 @@ CONTRACT = {
     "Health": "status git_sha index_version generator_model embedding_model reranker_model corpus"
     " doc_count chunk_count",
     "Limits": "max_turns_per_hour max_output_tokens max_steps",
+    "CompareRequest": "query session_id",
+    "CompareResponse": "rungs trace_id latency_ms",
+    "Rung": "name label answer citations passage_titles latency_ms usage error",
     "Envelope": "error",
     "Error": "code message request_id",
 }
@@ -26,7 +29,7 @@ def test_the_generated_schema_is_the_committed_golden_file():
 def test_the_golden_file_holds_the_contracts_routes_and_fields():
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     shapes = golden["components"]["schemas"]
-    assert set(golden["paths"]) == {"/v1/health", "/v1/meta", "/v1/chat"}
+    assert set(golden["paths"]) == {"/v1/health", "/v1/meta", "/v1/chat", "/v1/compare"}
     for name, listed in CONTRACT.items():
         assert set(shapes[name]["properties"]) == set(listed.split()), name
     assert set(shapes["Error"]["properties"]["code"]["enum"]) == set(CODES.split())

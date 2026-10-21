@@ -1,0 +1,279 @@
+"""The service's own limits: a daily cap on what every request's calls spend, and on each client.
+
+A call whose cost went unreported is counted at the most it could have cost, since a cap that
+counted it as nothing would let an unpriced spend through unseen: the text the service sent it,
+read a token to a byte, and its output limit written. The counts live in this process, so a
+restart starts them again.
+"""
+
+import math
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from typing import Any
+
+from app import generation, rewrite, verification
+from app.citations import Citation, labelled
+from app.generation import (
+    SERVED,
+    GenerationFailed,
+    GenerationTruncated,
+    Prompt,
+    ProviderError,
+)
+from app.retrieval import EMBEDDING_PRICES, RERANKER_PRICES, Hit
+from app.verification import JudgeFailed, JudgeTruncated
+
+DAILY_CAP_USD = 0.15
+CHATS_PER_HOUR = 20
+# What 20 chats an hour spend buys in comparisons of four rungs: over four questions on 2026-10-20
+# the means were $0.00463359 a comparison and $0.00175760 a chat, and 20 x that ratio = 7.586.
+COMPARISONS_PER_HOUR = 7
+HOUR_S = 3600.0
+# The tokens DeepInfra's reranker billed for one one-byte candidate beside a one-byte query, on
+# 2026-10-20: the template it wraps every pair in, with a token over for each of the two texts.
+RERANK_PAIR_TOKENS = 74
+
+
+def _summed(*costs: float | None) -> float | None:
+    """The sum of `costs`, None if any one of them is."""
+    return None if None in costs else sum(costs)
+
+
+def _bytes(text: str) -> int:
+    """The UTF-8 bytes of `text`."""
+    return len(text.encode())
+
+
+def sent(body: Mapping[str, Any]) -> int:
+    """The bytes of a chat request's messages, as many as the tokens it can be billed for reading.
+
+    A tokenizer reads every byte of a text into a token and no token from no byte, so a text is
+    never more tokens than bytes. The template a provider wraps around the messages is covered
+    too: each fixed prompt's bytes outnumber its tokens and the template's together, as measured
+    calls show.
+    """
+    return sum(_bytes(message["content"]) for message in body["messages"])
+
+
+def completion(model: str, body: Mapping[str, Any]) -> float | None:
+    """The most a request `body` to `model` bills: its bytes read and its output limit written."""
+    price = generation.PRICES.get(model)
+    if price is None:
+        return None
+    return sent(body) * price.input + body["max_completion_tokens"] * price.output
+
+
+@dataclass(frozen=True)
+class Ceilings:
+    """The most each stage of a chat can bill, from the requests it sends to the models named.
+
+    Each is None where a model it calls has no price on record.
+    """
+
+    generator: str
+    judge: str
+    embedding: str
+    reranker: str
+    query_prompt: str
+
+    def rewrite(self, query: str) -> float | None:
+        """The rewrite's request for `query`."""
+        return completion(self.generator, rewrite.request_body(query))
+
+    def retrieval(
+        self, queries: Sequence[str], ranking: Sequence[Hit] | None = None
+    ) -> float | None:
+        """The embedding of `queries`, and the rerank of `ranking` once it has been read.
+
+        Each query is read behind the embedder's prompt with an end-of-text token, and each
+        candidate beside the first query in the reranker's template. Without a ranking no rerank
+        call was made, since retrieval reads its candidates before it reranks them.
+        """
+        texts = sum(_bytes(self.query_prompt + query) + 1 for query in queries)
+        embedded = (
+            None if (price := EMBEDDING_PRICES.get(self.embedding)) is None else texts * price
+        )
+        if ranking is None:
+            return embedded
+        pairs = sum(RERANK_PAIR_TOKENS + _bytes(queries[0]) + _bytes(hit.text) for hit in ranking)
+        reranked = None if (price := RERANKER_PRICES.get(self.reranker)) is None else pairs * price
+        return _summed(embedded, reranked)
+
+    def generation(
+        self, question: str, chunks: Sequence[Hit], prompt: Prompt = SERVED
+    ) -> float | None:
+        """Generation's request for `question` over `chunks` under `prompt`, sent twice at most."""
+        sources = labelled(chunks)
+        once = completion(self.generator, generation.request_body(question, sources, prompt.system))
+        return None if once is None else once * generation.ATTEMPTS
+
+    def verification(self, answer: str, citations: Sequence[Citation[Hit]]) -> float | None:
+        """The judge's request for each of `citations` in `answer`, as each may be judged."""
+        requests = (verification.request_body(answer, citation) for citation in citations)
+        return _summed(*(completion(self.judge, body) for body in requests))
+
+    def bounded(self) -> "Ceilings":
+        """These ceilings, refused where a role's model has no price on record."""
+        priced = {
+            "the generator": self.generator in generation.PRICES,
+            "the judge": self.judge in generation.PRICES,
+            "the embedder": self.embedding in EMBEDDING_PRICES,
+            "the reranker": self.reranker in RERANKER_PRICES,
+        }
+        if unbounded := [role for role, on_record in priced.items() if not on_record]:
+            raise RuntimeError(
+                f"the daily cap cannot bound {' and '.join(unbounded)}: no price is on record"
+                " for its model"
+            )
+        return self
+
+
+class Exhausted(Exception):
+    """The day's charges have reached the cap, so no request that could spend more is started."""
+
+
+def _now() -> datetime:
+    """The time now, in UTC."""
+    return datetime.now(UTC)
+
+
+class DailyCap:
+    """What the requests charged since midnight UTC spent, admitting more only while under `usd`.
+
+    A request is charged when it ends, so those in flight as the cap is reached take the day past
+    it by what they cost.
+    """
+
+    def __init__(self, usd: float = DAILY_CAP_USD, now: Callable[[], datetime] = _now):
+        self.usd, self._now = usd, now
+        self._lock = threading.Lock()
+        self._day: date | None = None
+        self._spent = 0.0
+
+    def _today(self) -> float:
+        """The day's charges, begun again whenever the UTC date has changed since the last read."""
+        if (day := self._now().astimezone(UTC).date()) != self._day:
+            self._day, self._spent = day, 0.0
+        return self._spent
+
+    def spent(self) -> float:
+        """What the requests charged so far today spent."""
+        with self._lock:
+            return self._today()
+
+    def admit(self) -> None:
+        """Refuse a request with Exhausted once the day's charges have reached the cap."""
+        with self._lock:
+            if self._today() >= self.usd:
+                raise Exhausted(f"the day's charges have reached the cap of ${self.usd}")
+
+    def charge(self, usd: float) -> None:
+        """Add what a request spent to the day's charges."""
+        with self._lock:
+            self._spent = self._today() + usd
+
+
+class Limited(Exception):
+    """A client has made all the requests its window allows: `retry_after` whole seconds remain."""
+
+    def __init__(self, retry_after: int):
+        super().__init__(retry_after)
+        self.retry_after = retry_after
+
+
+class Limiter:
+    """At most `limit` requests from each client in any `window_s`, counted as they are admitted.
+
+    A refused request is not counted, so asking again while refused does not lengthen the wait,
+    and a client none of whose admissions is still in the window is forgotten.
+    """
+
+    def __init__(
+        self, limit: int, window_s: float = HOUR_S, clock: Callable[[], float] = time.monotonic
+    ):
+        self.limit, self.window_s, self._clock = limit, window_s, clock
+        self._lock = threading.Lock()
+        self._admitted: dict[str, deque[float]] = {}
+
+    def admit(self, client: str) -> None:
+        """Count a request from `client`, or refuse it with Limited once its window is full."""
+        with self._lock:
+            now = self._clock()
+            # An admission exactly one window old has left it.
+            since = now - self.window_s
+            for times in self._admitted.values():
+                while times and times[0] <= since:
+                    times.popleft()
+            self._admitted = {key: times for key, times in self._admitted.items() if times}
+            times = self._admitted.setdefault(client, deque())
+            if len(times) >= self.limit:
+                raise Limited(math.ceil(times[0] - since))
+            times.append(now)
+
+
+def billed(error: Exception) -> float | None:
+    """What a failed stage's error shows it spent, None where a call may have billed unseen.
+
+    A whole error response bills nothing, so a provider's refusal costs what came before it, and a
+    stage that failed on what a model said was answered, and counted, by every call it made.
+    """
+    if isinstance(error, ProviderError):
+        return error.usage.cost_usd if error.status is not None and error.usage else None
+    if isinstance(error, GenerationFailed | GenerationTruncated | JudgeFailed | JudgeTruncated):
+        return error.usage.cost_usd
+    return None
+
+
+@dataclass
+class Bill:
+    """What a stage reports it cost, and its ceiling, which it may change as it learns more."""
+
+    ceiling: float | None
+    cost: float | None = None
+
+    def __call__(self, cost: float | None) -> None:
+        self.cost = cost
+
+
+class Tab:
+    """What one request spent, stage by stage."""
+
+    def __init__(self) -> None:
+        self.usd = 0.0
+
+    @contextmanager
+    def stage(self, ceiling: float | None) -> Iterator[Bill]:
+        """A stage's block, which reports its cost by calling the bill it is given.
+
+        A cost left unreported, or a failure whose error does not show what it cost, is counted at
+        the bill's ceiling, and as infinite where there is none, so the cap refuses what it cannot
+        bound.
+        """
+        bill = Bill(ceiling)
+        try:
+            yield bill
+        except Exception as error:
+            self._add(billed(error), bill.ceiling)
+            raise
+        self._add(bill.cost, bill.ceiling)
+
+    def _add(self, cost: float | None, ceiling: float | None) -> None:
+        """Count `cost`, or where it is unknown `ceiling`, or where that is too, infinity."""
+        if cost is None:
+            cost = math.inf if ceiling is None else ceiling
+        self.usd += cost
+
+
+@dataclass(frozen=True)
+class Limits:
+    """What a request is held to: its ceilings, the daily cap, and its client's hourly limits."""
+
+    ceilings: Ceilings
+    cap: DailyCap = field(default_factory=DailyCap)
+    chats: Limiter = field(default_factory=lambda: Limiter(CHATS_PER_HOUR))
+    comparisons: Limiter = field(default_factory=lambda: Limiter(COMPARISONS_PER_HOUR))

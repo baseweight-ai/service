@@ -564,6 +564,31 @@ def hybrid(
     return Retrieval(fused, cost)
 
 
+def lexical(
+    query: str,
+    *,
+    connect: Callable[[], psycopg.Connection],
+    statistics: Callable[[psycopg.Connection], Corpus],
+    bm25: Callable[..., list[Scored]] = bm25,
+) -> Retrieval:
+    """`query`'s BM25 ranking alone, read whole: no embedding, so no call to another service.
+
+    One connection reads the statistics, the arm and the chunks in one transaction under ACCESS
+    SHARE on `chunks`, so a reingest waits for it rather than landing between them.
+    """
+    with telemetry.span(
+        TRACER, "retrieve", "RETRIEVER", _searched("bm25", RERANK_CANDIDATES)
+    ) as span:
+        with ExitStack() as held:
+            conn = held.enter_context(opened(connect))
+            _leading(held, conn, export=False)
+            ranked = read(conn, bm25(conn, query, statistics(conn), query_index=0))
+        span.set_attributes(_found(ranked))
+        if len(versions := {hit.index_version for hit in ranked}) == 1 and None not in versions:
+            span.set_attribute("rag.index.version", versions.pop())
+    return Retrieval(ranked, 0.0)
+
+
 def retrieve(
     query: str,
     *,
@@ -576,10 +601,13 @@ def retrieve(
     bm25: Callable[..., list[Scored]] = bm25,
     fuse: Callable[[Sequence[Sequence[Scored]]], list[Scored]] = rrf,
     rerank: Callable[[str, Sequence[Hit], Scorer], Retrieval] = rerank,
+    reranking: Callable[[Sequence[Hit]], None] = lambda candidates: None,
 ) -> Retrieval:
     """The hybrid ranking of `query` and its `sub_queries`, reranked against `query` alone.
 
-    Its cost is the embedding's and the rerank's together, unknown if either one's is.
+    Its cost is the embedding's and the rerank's together, unknown if either one's is. The
+    candidates are handed to `reranking`, read whole, before the rerank is called with them, so a
+    caller holds the text of any rerank call made, however the call ends.
     """
     fused = hybrid(
         query,
@@ -591,6 +619,7 @@ def retrieve(
         bm25=bm25,
         fuse=fuse,
     )
+    reranking(fused.ranking)
     reranked = rerank(query, fused.ranking, scorer)
     cost = None
     if fused.cost_usd is not None and reranked.cost_usd is not None:

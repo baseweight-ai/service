@@ -172,7 +172,7 @@ def test_meta_reports_models_and_licences_the_corpus_the_pipeline_and_the_limits
         "corpus": "fixture-corpus",
         "attribution": "Fixture text, CC BY-SA 4.0.",
         "pipeline": "full",
-        "limits": {"max_turns_per_hour": None, "max_output_tokens": 4096, "max_steps": 1},
+        "limits": {"max_turns_per_hour": 20, "max_output_tokens": 4096, "max_steps": 1},
         "public_mode": "read_only",
     }
     other = client(Service(judge=Runs("other/model"))).get("/v1/meta").json()

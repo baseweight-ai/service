@@ -14,7 +14,9 @@ import pytest
 
 from app import db
 from app.generation import (
+    CLOSED_BOOK,
     MAX_OUTPUT_TOKENS,
+    SERVED,
     Answer,
     Claim,
     GenerationFailed,
@@ -332,6 +334,26 @@ def test_a_sentence_no_claim_covers_is_reported_not_rejected():
     generation, provider = ask(reply(output))
     assert len(provider.requests) == 1
     assert generation.bound.uncited == (MILL,)
+
+
+def test_closed_book_asks_with_its_own_prompt_and_the_question_alone_and_cites_nothing():
+    provider = Fake(reply({"answer": FORD, "claims": []}))
+    generation = generate(QUESTION, [], provider, CLOSED_BOOK)
+    [(system, user)] = messages(provider)
+    # Its own instructions before the same schema, and the question with no passage after it.
+    assert system == CLOSED_BOOK.system != SERVED.system
+    assert system.endswith(json.dumps(Answer.model_json_schema()))
+    assert user == f"Question: {QUESTION}\n\n"
+    assert (generation.answer, generation.bound.citations) == (FORD, ())
+    assert (CLOSED_BOOK.name, SERVED.name) == ("closed_book", "generate")
+
+
+def test_a_closed_book_claim_can_cite_no_passage_so_it_is_invalid_and_retried():
+    cited = reply({"answer": FORD, "claims": [{"text": FORD, "source_id": "c1"}]})
+    provider = Fake(cited, cited)
+    with pytest.raises(GenerationFailed, match="unknown ids"):
+        generate(QUESTION, [], provider, CLOSED_BOOK)
+    assert len(provider.requests) == 2
 
 
 INVALID = {

@@ -95,6 +95,8 @@ class Fake:
     def __init__(self, model=MODEL, provider=PROVIDER, dimensions=DIMENSIONS, during=None):
         self.model, self.provider, self.dimensions = model, provider, dimensions
         self.during, self.embedded, self.tokens, self.waited = during, 0, 0, None
+        # Its queries are embedded as written, behind no prompt.
+        self.query_prompt = ""
 
     def documents(self, texts):
         if self.during:

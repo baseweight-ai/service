@@ -55,6 +55,9 @@ GENERATED = reply(
     },
 )
 JUDGED = reply({"supported": True}, JUDGE, {"prompt_tokens": 400, "completion_tokens": 6})
+RECALLED = reply(
+    {"answer": FORD, "claims": []}, GENERATOR, {"prompt_tokens": 500, "completion_tokens": 80}
+)
 ANSWERS = (*LEAD, (200, json.dumps(GENERATED).encode()), (200, json.dumps(JUDGED).encode()))
 TREE = [
     ("chat.turn", None),
@@ -70,6 +73,41 @@ TREE = [
     ("judge", "verify.citations"),
 ]
 FAILING = ((500, json.dumps({"error": {"message": SECRET}}).encode()),)
+# A rung's answer and its check, under the rung's span.
+ANSWERING = [("generate", "compare.rung"), ("verify.citations", "compare.rung")]
+ANSWERING.append(("judge", "verify.citations"))
+FUSING = [("retrieve", "compare.rung"), ("embed", "retrieve"), ("retrieve.dense", "retrieve")]
+FUSING += [("retrieve.bm25", "retrieve"), ("retrieve.fuse", "retrieve")]
+RUNG_STAGES = {
+    "closed_book": [("generate", "compare.rung")],
+    "bm25": [("retrieve", "compare.rung"), ("retrieve.bm25", "retrieve"), *ANSWERING],
+    "hybrid": [*FUSING, *ANSWERING],
+    "full": [("query.rewrite", "compare.rung"), *FUSING, ("rerank", "compare.rung"), *ANSWERING],
+}
+COMPARED = [(None, "compare.turn", None)] + [
+    (rung, name, parent)
+    for rung, stages in RUNG_STAGES.items()
+    for name, parent in [("compare.rung", "compare.turn"), *stages]
+]
+
+
+def by_shape(handler):
+    """A loopback provider answering each request by what it asks, in whatever order they come."""
+    body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+    if "documents" in body:
+        reply = {"scores": [0.9, 0.4][: len(body["documents"])], "input_tokens": 300}
+    elif body["response_format"]["type"] == "json_object":
+        reply = JUDGED
+    elif body["response_format"]["json_schema"]["name"] == "sub_queries":
+        reply = REWRITTEN
+    elif "<untrusted" not in body["messages"][1]["content"]:
+        # A question with no passage is closed_book's, which cites nothing.
+        reply = RECALLED
+    else:
+        reply = GENERATED
+    handler.send_response(200)
+    handler.end_headers()
+    handler.wfile.write(json.dumps(reply).encode())
 
 
 class Database:
@@ -145,9 +183,10 @@ def chatted(
     base_url=None,
     respond=None,
     database=Database,
+    route="/v1/chat",
     **fields,
 ):
-    """The response to one chat about `QUESTION` through the live wiring, traced as the process is.
+    """The response to `QUESTION` posted to `route` through the live wiring, traced as it runs.
 
     Only what lies past the process is faked: the database's rows, the provider behind a loopback
     server answering `answers` unless `respond` answers instead, and an embedder loading no model.
@@ -165,7 +204,7 @@ def chatted(
         for name, value in {**ENVIRONMENT, **provider}.items():
             monkeypatch.setenv(name, value)
         client = TestClient(create_app(SETTINGS, live(Fake)))
-        return client.post("/v1/chat", json={"query": QUESTION, **fields})
+        return client.post(route, json={"query": QUESTION, **fields})
 
 
 def named(spans):
@@ -183,6 +222,39 @@ def test_one_turn_records_the_span_tree_the_served_pipeline_runs(monkeypatch):
     assert sorted(tree) == sorted(TREE)
     assert len({span.context.trace_id for span in spans}) == 1
     assert response.json()["trace_id"] == format(spans[0].context.trace_id, "032x")
+
+
+def test_one_comparison_is_one_trace_with_each_rungs_stages_under_a_span_of_its_own(monkeypatch):
+    response, spans = served(monkeypatch, route="/v1/compare", respond=by_shape)
+    assert response.status_code == 200, response.text
+    by_id = {span.context.span_id: span for span in spans}
+
+    def rung(span):
+        """The rung whose span `span` is or lies under, None above the rungs."""
+        while span is not None and span.name != "compare.rung":
+            span = by_id[span.parent.span_id] if span.parent else None
+        return span.attributes["app.rung"] if span else None
+
+    parent = {
+        span.context.span_id: by_id[span.parent.span_id].name for span in spans if span.parent
+    }
+    tree = [(rung(span), span.name, parent.get(span.context.span_id)) for span in spans]
+    assert sorted(tree, key=repr) == sorted(COMPARED, key=repr)
+    assert len({span.context.trace_id for span in spans}) == 1
+    assert response.json()["trace_id"] == format(spans[0].context.trace_id, "032x")
+    for rung_span in (span for span in spans if span.name == "compare.rung"):
+        assert rung_span.attributes["gen_ai.workflow.name"] == rung_span.attributes["app.rung"]
+        assert rung_span.attributes["openinference.span.kind"] == "CHAIN"
+        assert rung_span.attributes["app.cost_usd"] > 0
+    prompts = {
+        rung(span): span.attributes["app.prompt.name"] for span in spans if span.name == "generate"
+    }
+    assert prompts == {
+        "closed_book": "closed_book",
+        "bm25": "generate",
+        "hybrid": "generate",
+        "full": "generate",
+    }
 
 
 def test_every_span_carries_openinference_and_each_genai_operation_gen_ai_too(monkeypatch):

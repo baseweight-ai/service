@@ -47,6 +47,8 @@ class Runs:
     """A stand-in for whatever runs a model, named by the model it runs."""
 
     model: str
+    # As an embedder's, the prompt put before each query: none, as nothing is embedded.
+    query_prompt: str = ""
 
 
 class Connection:
@@ -68,6 +70,8 @@ class Service:
     model = GENERATOR
     generated_usage = Usage(1000, 0, 200, 0.00027)
     verified_usage = Usage(600, 0, 12, 0.000528)
+    recalled_answer = "Larkmoor is a hamlet that grew up around a ford."
+    recalled_usage = Usage(500, 0, 80, 0.000123)
     ranking, retrieved_cost = HITS, 0.0
     rewritten = Rewrite((), False, Usage())
     index = Index("v1", 2, 10)
@@ -80,7 +84,8 @@ class Service:
         self.__dict__.update(changes)
         self.fails = fails or {}
         self.connections, self.questions, self.prompts, self.judged = [], [], [], []
-        self.handed, self.rewrites, self.sub_queries = [], [], []
+        self.handed, self.rewrites, self.sub_queries, self.searched = [], [], [], []
+        self.recalled = []
 
     def _fail(self, stage):
         if stage in self.fails:
@@ -96,11 +101,25 @@ class Service:
         self._fail("rewrite")
         return self.rewritten
 
-    def retrieve(self, query, sub_queries, embedder, scorer):
+    def retrieve(self, query, sub_queries, embedder, scorer, reranking):
         self.handed.extend((embedder, scorer))
         self._fail("retrieve")
         self.questions.append(query)
         self.sub_queries.append(tuple(sub_queries))
+        # As the real stage does, the candidates are handed out before they are reranked.
+        reranking(list(self.ranking))
+        self._fail("rerank")
+        return Retrieval(list(self.ranking), self.retrieved_cost)
+
+    def lexical(self, query):
+        self._fail("lexical")
+        self.searched.append(("lexical", query))
+        return Retrieval(list(self.ranking), 0.0)
+
+    def fused(self, query, embedder):
+        self.handed.append(embedder)
+        self._fail("fused")
+        self.searched.append(("fused", query))
         return Retrieval(list(self.ranking), self.retrieved_cost)
 
     def generate(self, question, chunks, generator):
@@ -109,6 +128,13 @@ class Service:
         self._fail("generate")
         bound = bind(self.answer, self.claims, labelled(chunks))
         return Generation(self.answer, bound, self.model, self.generated_usage)
+
+    def closed_book(self, question, generator):
+        self.handed.append(generator)
+        self.recalled.append(question)
+        self._fail("closed_book")
+        bound = bind(self.recalled_answer, (), {})
+        return Generation(self.recalled_answer, bound, self.model, self.recalled_usage)
 
     def verify(self, generation, judge):
         self.handed.append(judge)
@@ -127,6 +153,9 @@ class Service:
             connect=self.connect,
             rewrite=self.rewrite,
             retrieve=self.retrieve,
+            lexical=self.lexical,
+            fused=self.fused,
+            closed_book=self.closed_book,
             index=lambda conn: self.index,
             generate=self.generate,
             verify=self.verify,
@@ -139,9 +168,9 @@ class Service:
         )
 
 
-def client(service, settings=SETTINGS):
+def client(service, settings=SETTINGS, limits=None):
     """A test client of the API over `service`'s stages; an exception escaping it fails the test."""
-    return TestClient(create_app(settings, service.stages()))
+    return TestClient(create_app(settings, service.stages(), limits))
 
 
 def posted(service, body=QUESTION, settings=SETTINGS, **headers):

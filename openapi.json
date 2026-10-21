@@ -97,10 +97,10 @@
             }
           },
           "429": {
-            "description": "rate_limited: the model provider is rate limiting the service",
+            "description": "rate_limited: this client's hourly limit is reached, or the model provider is rate limiting the service",
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait, when the provider gave them",
+                "description": "Seconds to wait: always for this client's own limit, for the provider's when it gave them",
                 "schema": {
                   "type": "integer"
                 }
@@ -135,7 +135,83 @@
             }
           },
           "503": {
-            "description": "budget_exhausted: the model spend limit is reached, which is not an outage",
+            "description": "budget_exhausted: the service's daily spend cap or the model provider's spend limit is reached, which is not an outage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/compare": {
+      "post": {
+        "summary": "Compare",
+        "operationId": "compare_v1_compare_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompareResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request: the body is not one the request schema allows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited: this client's hourly limit is reached, or the model provider is rate limiting the service",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait: always for this client's own limit, for the provider's when it gave them",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal: the service failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "budget_exhausted: the service's daily spend cap or the model provider's spend limit is reached, which is not an outage",
             "content": {
               "application/json": {
                 "schema": {
@@ -310,6 +386,68 @@
           "supported"
         ],
         "title": "Citation"
+      },
+      "CompareRequest": {
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "pattern": "^[^\\x00]*$",
+            "title": "Query"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "title": "CompareRequest"
+      },
+      "CompareResponse": {
+        "properties": {
+          "rungs": {
+            "items": {
+              "$ref": "#/components/schemas/Rung"
+            },
+            "type": "array",
+            "title": "Rungs"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "title": "Latency Ms"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rungs",
+          "trace_id",
+          "latency_ms"
+        ],
+        "title": "CompareResponse"
       },
       "Envelope": {
         "properties": {
@@ -523,6 +661,78 @@
           "reranker"
         ],
         "title": "Models"
+      },
+      "Rung": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "closed_book",
+              "bm25",
+              "hybrid",
+              "full"
+            ],
+            "title": "Name"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "answer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer"
+          },
+          "citations": {
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            },
+            "type": "array",
+            "title": "Citations"
+          },
+          "passage_titles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Passage Titles"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "title": "Latency Ms"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "label",
+          "answer",
+          "citations",
+          "passage_titles",
+          "latency_ms",
+          "usage",
+          "error"
+        ],
+        "title": "Rung"
       },
       "Usage": {
         "properties": {

@@ -1,8 +1,9 @@
-"""Exercise every route of the API running at a URL, stopping paid chats at a spend cap.
+"""Exercise every route of the API running at a URL, stopping paid requests at a spend cap.
 
 Run as `python -m tests.contract.smoke URL QUESTIONS CAP_USD`. Each body is checked against the
-contract's own models. A chat is charged what it reported, or else the most it could have cost,
-and none is asked once a charge is unbounded or could pass the cap; one not asked fails the run.
+contract's own models. Two chats and a comparison are asked, each charged what it reported or else
+the most it could have cost, rung by rung for the comparison, and none is asked once a charge is
+unbounded or could pass the cap; one not asked, or a rung that failed, fails the run.
 """
 
 import http.client
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import BaseModel, ValidationError
 
@@ -28,6 +29,8 @@ HEALTH = (
     "git_sha index_version doc_count chunk_count generator_model embedding_model reranker_model"
 )
 CHAT = "model index_version latency_ms trace_id citation_supported_ratio usage"
+# The rungs a comparison answers with, as the contract names them.
+RUNGS = get_args(schemas.Rung.model_fields["name"].annotation)
 # Each model's context window in tokens, which bounds what one request to it can read, as Groq's
 # model pages and DeepInfra's model records gave them on 2026-10-20. A model missing here has no
 # bound, so a chat on it whose cost went unreported stops the run.
@@ -112,6 +115,14 @@ def _read(model: str, prices: Mapping[str, float], texts: int) -> float | None:
     return None if price is None or window is None else texts * window * price
 
 
+def _answering(models: Mapping[str, str], citations: list) -> list[float | None]:
+    """The most each call of an answer bills: generation's attempts and a judge call a citation."""
+    return [
+        *[_written(models["generator"], generation.MAX_OUTPUT_TOKENS)] * generation.ATTEMPTS,
+        *[_written(models["judge"], verification.MAX_OUTPUT_TOKENS)] * len(citations),
+    ]
+
+
 def ceiling(meta: dict | None, answer: dict) -> float | None:
     """The most the chat that gave `answer` could have cost, None if a call of it has no bound.
 
@@ -124,14 +135,30 @@ def ceiling(meta: dict | None, answer: dict) -> float | None:
     full = meta["pipeline"] == "full"
     texts = 1 + (rewrite.MAX_SUB_QUERIES if full else 0)
     calls = [
-        *[_written(models["generator"], generation.MAX_OUTPUT_TOKENS)] * generation.ATTEMPTS,
-        *[_written(models["judge"], verification.MAX_OUTPUT_TOKENS)] * len(answer["citations"]),
+        *_answering(models, answer["citations"]),
         _read(models["embedding"], retrieval.EMBEDDING_PRICES, texts),
     ]
     if full:
         calls.append(_written(models["generator"], rewrite.MAX_OUTPUT_TOKENS))
     if "reranker" in models:
         calls.append(_read(models["reranker"], retrieval.RERANKER_PRICES, RERANK_CANDIDATES))
+    return None if None in calls else sum(calls)
+
+
+def rung_ceiling(meta: dict | None, rung: dict) -> float | None:
+    """The most a comparison's `rung` could have cost, None if it failed or a call has no bound.
+
+    `full` is the chat's pipeline; `hybrid` embeds the query alone before answering, and `bm25`
+    searches with no call at all. A rung that failed lists no citations to count judge calls by.
+    """
+    if meta is None or rung["error"] is not None:
+        return None
+    if rung["name"] == "full":
+        return ceiling(meta, rung)
+    models = {role: model["id"] for role, model in meta["models"].items()}
+    calls = _answering(models, rung["citations"])
+    if rung["name"] == "hybrid":
+        calls.append(_read(models["embedding"], retrieval.EMBEDDING_PRICES, 1))
     return None if None in calls else sum(calls)
 
 
@@ -214,11 +241,39 @@ def main(
                 f" ({c['page_title']}), score {c['score']:.6f}, {supported}"
             )
         print(f"{INDENT}answer: {answer['answer']}")
+
+    chatted, compared = len(costs), None
+    # A comparison answers with every rung, so the dearest chat so far stands in for each one.
+    within = None not in charged and sum(charged) + len(RUNGS) * max(charged, default=0.0) <= cap
+    if asks and not within:
+        failures.append("paid comparison")
+        reason = "a chat so far has no bound, or the spend could pass the cap"
+        print(f"FAILED: paid comparison not asked: {reason}")
+    elif asks:
+        body = {"query": asks[0]}
+        compared = asked("POST", "/v1/compare", 200, schemas.CompareResponse, body)
+        rungs = compared["rungs"] if compared else []
+        reported = [rung["usage"]["cost_usd"] for rung in rungs]
+        each = [rung_ceiling(meta, r) if c is None else c for r, c in zip(rungs, reported)]
+        costs.append(None if not rungs or None in reported else sum(reported))
+        charged.append(None if not rungs or None in each else sum(each))
+    if compared:
+        print(head("POST", "/v1/compare", 200) + f"question 1 of {questions.name}")
+        print(INDENT + fields(compared, "latency_ms trace_id"))
+        for rung in compared["rungs"]:
+            if rung["error"] is not None:
+                failures.append(f"rung {rung['name']}")
+            outcome = "answered" if rung["error"] is None else f"FAILED: {rung['error']['code']}"
+            print(
+                f"{INDENT}{rung['name']}: {outcome}, {len(rung['passage_titles'])} passages,"
+                f" {len(rung['citations'])} citations, latency_ms={rung['latency_ms']},"
+                f" cost_usd={rung['usage']['cost_usd']}"
+            )
     total = "unknown" if None in costs else f"${sum(costs):.8f}"
     bounded = "no bound" if None in charged else f"${sum(charged):.8f}"
     print(
-        f"paid: {len(costs)} chats, {total} as the API reported it,"
-        f" {bounded} charged against a ${cap} cap"
+        f"paid: {chatted} chats and {len(costs) - chatted} comparison, {total} as the API reported"
+        f" it, {bounded} charged against a ${cap} cap"
     )
     print("FAILED: " + ", ".join(failures) if failures else "every check passed")
     return 1 if failures else 0

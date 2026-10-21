@@ -201,7 +201,9 @@ def test_one_request_at_a_time_reads_and_stores_the_corpus_statistics(environmen
     monkeypatch.setattr(api, "CorpusCache", lambda: gate)
     monkeypatch.setattr(api, "retrieve", lambda query, statistics, **stages: statistics(query))
     stages = live(Fake)
-    order = gate.race(lambda name: stages.retrieve(name, (), stages.embedder, stages.scorer))
+    order = gate.race(
+        lambda name: stages.retrieve(name, (), stages.embedder, stages.scorer, lambda hits: None)
+    )
     assert order == ["first in", "first out", "second in", "second out"]
 
 

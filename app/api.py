@@ -1,4 +1,4 @@
-"""The HTTP API: health, meta and cited chat over the served pipeline, `full`.
+"""The HTTP API: health, meta, cited chat over the served pipeline, `full`, and rung comparisons.
 
 Every response that is not a 2xx is one error envelope, and no failure is ever served as an answer.
 A provider's rate limit and spend limit keep their meaning; any other failure of generation, the
@@ -17,6 +17,7 @@ import unicodedata
 import urllib.error
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -29,13 +30,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from opentelemetry import trace
+from opentelemetry import context, trace
 from starlette.exceptions import HTTPException
 
-from app import db, schemas, telemetry
+from app import budget, db, schemas, telemetry
 from app.citations import Citation
 from app.db import Index
 from app.generation import (
+    CLOSED_BOOK,
     MAX_OUTPUT_TOKENS,
     SPEND_LIMIT,
     Generation,
@@ -51,10 +53,13 @@ from app.retrieval import (
     Corpus,
     CorpusCache,
     Hit,
+    Ranking,
     Reranker,
     Retrieval,
     Scorer,
     Unservable,
+    hybrid,
+    lexical,
     opened,
     prompt_chunks,
     retrieve,
@@ -66,6 +71,9 @@ from ingest.embed import floor
 
 PIPELINE = "full"
 ROUTE = "/v1/chat"
+COMPARE = "/v1/compare"
+# Where Fly's proxy puts the address of the client it took a request from.
+CLIENT_HEADER = "Fly-Client-IP"
 MAX_STEPS = 1
 LICENSES = {
     "openai/gpt-oss-120b": "Apache-2.0",
@@ -86,19 +94,22 @@ PROBE_WAITS_S = (2.0, 4.0, 8.0, 16.0)
 
 NO_TELEMETRY = {"tracing": False, "metrics": False, "logs": False}
 WAIT = {
-    "description": "Seconds to wait, when the provider gave them",
+    "description": "Seconds to wait: always for this client's own limit, for the provider's when"
+    " it gave them",
     "schema": {"type": "integer"},
 }
 DOCUMENTED = {
     400: {"description": "invalid_request: the body is not one the request schema allows"},
     429: {
-        "description": "rate_limited: the model provider is rate limiting the service",
+        "description": "rate_limited: this client's hourly limit is reached, or the model provider"
+        " is rate limiting the service",
         "headers": {"Retry-After": WAIT},
     },
     500: {"description": "internal: the service failed"},
     502: {"description": "upstream_error: the generator, the judge or their provider failed"},
     503: {
-        "description": "budget_exhausted: the model spend limit is reached, which is not an outage"
+        "description": "budget_exhausted: the service's daily spend cap or the model provider's"
+        " spend limit is reached, which is not an outage"
     },
 }
 TRACER = trace.get_tracer(__name__)
@@ -144,6 +155,7 @@ class Embeds(Named, Protocol):
 
     provider: str
     dimensions: int
+    query_prompt: str
 
     def queries(self, texts: Sequence[str]) -> tuple[np.ndarray, int | None]: ...
 
@@ -162,14 +174,21 @@ class Stages:
 
     A turn hands each model's stage its object, and health and meta name each model by that same
     object, so what they report is what runs. Retrieval opens its own connection, the others use
-    `connect`. `index_version` is the one the embedder implies, the only one a ranking may carry.
+    `connect`, and hands its last argument the candidates before it reranks them. `lexical` and
+    `fused` are the lower rungs' searches, and `closed_book` answers with no passage at all.
+    `index_version` is the one the embedder implies.
     """
 
     connect: Callable[[], psycopg.Connection]
     rewrite: Callable[[str, Serves], Rewrite]
-    retrieve: Callable[[str, Sequence[str], Embeds, Scorer], Retrieval]
+    retrieve: Callable[
+        [str, Sequence[str], Embeds, Scorer, Callable[[Sequence[Hit]], None]], Retrieval
+    ]
+    lexical: Callable[[str], Retrieval]
+    fused: Callable[[str, Embeds], Retrieval]
     index: Callable[[psycopg.Connection], Index]
     generate: Callable[[str, Sequence[Hit], Provider], Generation]
+    closed_book: Callable[[str, Provider], Generation]
     verify: Callable[[Generation, Provider], Verification]
     embedder: Embeds
     scorer: Scorer
@@ -240,16 +259,22 @@ def live(load: Callable[[], Embeds]) -> Stages:
     return Stages(
         connect=db.connect,
         rewrite=rewrite,
-        retrieve=lambda query, sub_queries, embedder, scorer: retrieve(
+        retrieve=lambda query, sub_queries, embedder, scorer, reranking: retrieve(
             query,
             sub_queries=sub_queries,
             connect=db.connect,
             embedder=embedder,
             scorer=scorer,
             statistics=statistics,
+            reranking=reranking,
+        ),
+        lexical=lambda query: lexical(query, connect=db.connect, statistics=statistics),
+        fused=lambda query, embedder: hybrid(
+            query, connect=db.connect, embedder=embedder, statistics=statistics
         ),
         index=db.IndexCache(),
         generate=generate,
+        closed_book=lambda question, provider: generate(question, [], provider, CLOSED_BOOK),
         verify=verify,
         embedder=hosted,
         scorer=scorer,
@@ -320,6 +345,11 @@ def answered(error: Exception) -> tuple[int, schemas.Code, str, Mapping[str, str
         if error.status == 400 and SPEND_LIMIT.search(str(error)):
             return 503, "budget_exhausted", "the model provider's spend limit is reached", {}
         return 502, "upstream_error", "the model provider failed", {}
+    if isinstance(error, budget.Exhausted):
+        return 503, "budget_exhausted", "the service's daily spend cap is reached", {}
+    if isinstance(error, budget.Limited):
+        wait = {"Retry-After": str(error.retry_after)}
+        return 429, "rate_limited", "this client's hourly limit is reached", wait
     for kind, message in UPSTREAM.items():
         if isinstance(error, kind):
             return 502, "upstream_error", message, {}
@@ -338,15 +368,13 @@ def enveloped(
     return JSONResponse(schemas.Envelope(error=error).model_dump(), status, headers)
 
 
-def failed(error: Exception) -> JSONResponse:
-    """The envelope for `error`; a failure not the client's is logged by type, code and frames.
+def logged(error: Exception, request_id: str, status: int, code: schemas.Code) -> None:
+    """Log a failure that is not the client's by its type, code and frames.
 
     The frames name each file, line and function, but no message or argument is logged, since a
     provider's reply or the model's output can quote the query; the turn's span records the same.
     """
-    status, code, message, headers = answered(error)
-    request_id = uuid.uuid4().hex
-    if code != "invalid_request":
+    if code != "invalid_request" and not isinstance(error, budget.Limited):
         failure = type(error).__qualname__
         LOG.error(
             "request %s answered %s %s %s\n%s",
@@ -356,6 +384,13 @@ def failed(error: Exception) -> JSONResponse:
             failure,
             telemetry.located(error),
         )
+
+
+def failed(error: Exception) -> JSONResponse:
+    """The envelope for `error`, logged under the request id the envelope names."""
+    status, code, message, headers = answered(error)
+    request_id = uuid.uuid4().hex
+    logged(error, request_id, status, code)
     return enveloped(status, code, message, headers, request_id)
 
 
@@ -429,12 +464,17 @@ def cited(
     )
 
 
-def workflow(request: schemas.ChatRequest, captured: bool) -> dict[str, str]:
-    """The turn's attributes as it opens: pipeline, route, any session, and any captured query."""
+def workflow(
+    request: schemas.ChatRequest | schemas.CompareRequest,
+    captured: bool,
+    name: str = PIPELINE,
+    route: str = ROUTE,
+) -> dict[str, str]:
+    """A request's attributes as it opens: workflow, route, any session, and any captured query."""
     attributes = {
         "gen_ai.operation.name": "invoke_workflow",
-        "gen_ai.workflow.name": PIPELINE,
-        "app.route": ROUTE,
+        "gen_ai.workflow.name": name,
+        "app.route": route,
     }
     if request.session_id is not None:
         attributes |= dict.fromkeys(("session.id", "gen_ai.conversation.id"), request.session_id)
@@ -443,66 +483,292 @@ def workflow(request: schemas.ChatRequest, captured: bool) -> dict[str, str]:
     return attributes
 
 
-def turn(request: schemas.ChatRequest, settings: Settings, stages: Stages) -> schemas.ChatResponse:
-    """One cited answer: rewrite, retrieve, cut to the prompt, generate, refuse markers, verify."""
-    started = stages.clock()
-    captured = telemetry.capturing()
-    with telemetry.span(TRACER, "chat.turn", "CHAIN", workflow(request, captured)) as span:
-        rewritten = stages.rewrite(request.query, stages.generator)
+def client(request: Request) -> str:
+    """The address a request came from: Fly's proxy names it in Fly-Client-IP, else the peer's."""
+    peer = request.client.host if request.client else ""
+    return request.headers.get(CLIENT_HEADER) or peer
+
+
+def ceilings(stages: Stages) -> budget.Ceilings:
+    """The most each stage of a chat can bill, on the models `stages` run."""
+    models = (stages.generator, stages.judge, stages.embedder, stages.scorer)
+    return budget.Ceilings(*(runs.model for runs in models), stages.embedder.query_prompt)
+
+
+@dataclass(frozen=True)
+class Answered:
+    """An answer, its citations, the titles of its passages, and what writing it cost.
+
+    `index_version` is None for an answer that read no index.
+    """
+
+    answer: str
+    citations: list[schemas.Citation]
+    ratio: float | None
+    model: str | None
+    index_version: str | None
+    titles: list[str]
+    usage: Usage
+
+
+def searched_full(
+    question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilings
+) -> tuple[Ranking, Usage]:
+    """The served search: `question` rewritten, then retrieved and reranked, and its cost."""
+    with tab.stage(most.rewrite(question)) as paid:
+        rewritten = stages.rewrite(question, stages.generator)
+        paid(rewritten.usage.cost_usd)
+    queries = [question, *rewritten.sub_queries]
+    # No rerank call is made until retrieval hands over the candidates it will send, so until
+    # then the embedding alone bounds the stage, and from then on their text bounds the rerank.
+    with tab.stage(most.retrieval(queries)) as paid:
+
+        def reranking(candidates: Sequence[Hit]) -> None:
+            paid.ceiling = most.retrieval(queries, candidates)
+
         retrieved = stages.retrieve(
-            request.query, rewritten.sub_queries, stages.embedder, stages.scorer
+            question, rewritten.sub_queries, stages.embedder, stages.scorer, reranking
         )
-        ranking = retrieved.ranking
-        carried = {hit.index_version for hit in ranking}
-        try:
-            index_version = matched(carried, stages.index_version)
-        except Unservable:
-            # A span holds no message, so the versions an operator needs go on it themselves.
-            span.set_attributes(
-                {
-                    "rag.index.carried_versions": sorted(map(str, carried)),
-                    "rag.index.implied_version": stages.index_version,
-                }
-            )
-            raise
-        chunks = prompt_chunks(ranking, request.top_k or PROMPT_CHUNKS)
-        if untitled := {hit.source_doc_id for hit in chunks if hit.title is None}:
-            raise Unservable(f"no title for the pages {sorted(untitled)}")
-        generation = stages.generate(request.query, chunks, stages.generator)
-        if MARKER.search(unicodedata.normalize("NFKC", generation.answer)):
-            raise MarkedAnswer("the answer holds citation marker syntax")
-        verification = stages.verify(generation, stages.judge)
-        ordered = sorted(
-            zip(generation.bound.citations, verification.verdicts, strict=True),
-            key=lambda judged: (judged[0].end, judged[0].start),
-        )
-        answer = marked(generation.answer, [citation.end for citation, _ in ordered])
-        if captured:
-            span.set_attribute("output.value", answer)
-        trace_id = format(span.get_span_context().trace_id, "032x") if span.is_recording() else None
+        paid(retrieved.cost_usd)
     # Tokens count the language-model calls alone, the rewrite among them, and the cost adds
     # retrieval's calls to theirs.
-    spent = (
-        rewritten.usage + Usage(cost_usd=retrieved.cost_usd) + generation.usage + verification.usage
+    return retrieved.ranking, rewritten.usage + Usage(cost_usd=retrieved.cost_usd)
+
+
+def searched_hybrid(
+    question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilings
+) -> tuple[Ranking, Usage]:
+    """`question` searched by dense and BM25 fused, with no rewrite and no rerank, and its cost."""
+    with tab.stage(most.retrieval([question])) as paid:
+        retrieved = stages.fused(question, stages.embedder)
+        paid(retrieved.cost_usd)
+    return retrieved.ranking, Usage(cost_usd=retrieved.cost_usd)
+
+
+def searched_bm25(
+    question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilings
+) -> tuple[Ranking, Usage]:
+    """`question` searched by BM25 alone, which calls no other service, so costs nothing."""
+    with tab.stage(0.0) as paid:
+        retrieved = stages.lexical(question)
+        paid(retrieved.cost_usd)
+    return retrieved.ranking, Usage(cost_usd=retrieved.cost_usd)
+
+
+def cited_answer(
+    question: str,
+    ranking: Ranking,
+    top_k: int,
+    settings: Settings,
+    stages: Stages,
+    tab: budget.Tab,
+    most: budget.Ceilings,
+    span: trace.Span,
+) -> Answered:
+    """`question` answered from `ranking`'s first `top_k`: generated, refused if marked, verified.
+
+    Each stage is charged to `tab` as it ends, by its cost or else the most its requests could bill.
+    """
+    carried = {hit.index_version for hit in ranking}
+    try:
+        index_version = matched(carried, stages.index_version)
+    except Unservable:
+        # A span holds no message, so the versions an operator needs go on it themselves.
+        span.set_attributes(
+            {
+                "rag.index.carried_versions": sorted(map(str, carried)),
+                "rag.index.implied_version": stages.index_version,
+            }
+        )
+        raise
+    chunks = prompt_chunks(ranking, top_k)
+    if untitled := {hit.source_doc_id for hit in chunks if hit.title is None}:
+        raise Unservable(f"no title for the pages {sorted(untitled)}")
+    with tab.stage(most.generation(question, chunks)) as paid:
+        generation = stages.generate(question, chunks, stages.generator)
+        paid(generation.usage.cost_usd)
+    if MARKER.search(unicodedata.normalize("NFKC", generation.answer)):
+        raise MarkedAnswer("the answer holds citation marker syntax")
+    # A judge call for each citation at most, since the overlap floor judges some unasked.
+    judging = most.verification(generation.answer, generation.bound.citations)
+    with tab.stage(judging) as paid:
+        verification = stages.verify(generation, stages.judge)
+        paid(verification.usage.cost_usd)
+    ordered = sorted(
+        zip(generation.bound.citations, verification.verdicts, strict=True),
+        key=lambda judged: (judged[0].end, judged[0].start),
     )
-    return schemas.ChatResponse(
-        answer=answer,
+    return Answered(
+        answer=marked(generation.answer, [citation.end for citation, _ in ordered]),
         citations=[
             cited(f"c{n}", citation, verdict, settings)
             for n, (citation, verdict) in enumerate(ordered, 1)
         ],
-        citation_supported_ratio=verification.ratio,
-        trace_id=trace_id,
+        ratio=verification.ratio,
         model=generation.model,
         index_version=index_version,
-        usage=schemas.Usage.model_validate(spent, from_attributes=True),
+        titles=[hit.title for hit in chunks],
+        usage=generation.usage + verification.usage,
+    )
+
+
+def turn(
+    request: schemas.ChatRequest,
+    settings: Settings,
+    stages: Stages,
+    tab: budget.Tab,
+    most: budget.Ceilings,
+) -> schemas.ChatResponse:
+    """One cited answer: rewrite, retrieve, cut to the prompt, generate, refuse markers, verify."""
+    started = stages.clock()
+    captured = telemetry.capturing()
+    with telemetry.span(TRACER, "chat.turn", "CHAIN", workflow(request, captured)) as span:
+        ranking, searching = searched_full(request.query, stages, tab, most)
+        top_k = request.top_k or PROMPT_CHUNKS
+        done = cited_answer(request.query, ranking, top_k, settings, stages, tab, most, span)
+        if captured:
+            span.set_attribute("output.value", done.answer)
+        trace_id = format(span.get_span_context().trace_id, "032x") if span.is_recording() else None
+    return schemas.ChatResponse(
+        answer=done.answer,
+        citations=done.citations,
+        citation_supported_ratio=done.ratio,
+        trace_id=trace_id,
+        model=done.model,
+        index_version=done.index_version,
+        usage=schemas.Usage.model_validate(searching + done.usage, from_attributes=True),
         latency_ms=round((stages.clock() - started) * 1000),
     )
 
 
-def create_app(settings: Settings, stages: Stages) -> FastAPI:
-    """The API over `stages`, reporting `settings`."""
+def recalled(question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilings) -> Answered:
+    """`question` answered from what the model knows, with no passage to cite or judge."""
+    with tab.stage(most.generation(question, [], CLOSED_BOOK)) as paid:
+        generation = stages.closed_book(question, stages.generator)
+        paid(generation.usage.cost_usd)
+    if MARKER.search(unicodedata.normalize("NFKC", generation.answer)):
+        raise MarkedAnswer("the answer holds citation marker syntax")
+    return Answered(generation.answer, [], None, generation.model, None, [], generation.usage)
 
+
+# Each rung served, in ladder order: the plain words it is labelled with, and how it searches;
+# closed_book does not.
+RUNGS = {
+    "closed_book": (
+        "No search: the model answers from what it learned in training, and cites nothing.",
+        None,
+    ),
+    "bm25": (
+        "Keyword search: the passages sharing most of the question's words, ranked by BM25.",
+        searched_bm25,
+    ),
+    "hybrid": (
+        "Keyword and meaning search: BM25 and embedding similarity fused, with no rewrite or"
+        " rerank.",
+        searched_hybrid,
+    ),
+    "full": (
+        "The served pipeline: the question split into searches, keyword and meaning search fused,"
+        " then reranked.",
+        searched_full,
+    ),
+}
+UNKNOWN = schemas.Usage(input_tokens=None, output_tokens=None, cost_usd=None)
+
+
+def rung(
+    name: str,
+    question: str,
+    settings: Settings,
+    stages: Stages,
+    tab: budget.Tab,
+    most: budget.Ceilings,
+    captured: bool,
+) -> schemas.Rung:
+    """One rung's answer to `question`, or its failure named and logged as a failed request's is."""
+    label, search = RUNGS[name]
+    started = stages.clock()
+    attributes = {"gen_ai.operation.name": "invoke_workflow", "gen_ai.workflow.name": name}
+    try:
+        with telemetry.span(
+            TRACER, "compare.rung", "CHAIN", {**attributes, "app.rung": name}
+        ) as span:
+            if search is None:
+                done = recalled(question, stages, tab, most)
+                spent = done.usage
+            else:
+                ranking, searching = search(question, stages, tab, most)
+                done = cited_answer(
+                    question, ranking, PROMPT_CHUNKS, settings, stages, tab, most, span
+                )
+                spent = searching + done.usage
+            if spent.cost_usd is not None:
+                span.set_attribute("app.cost_usd", spent.cost_usd)
+            if captured:
+                span.set_attribute("output.value", done.answer)
+    except Exception as error:
+        status, code, message, _ = answered(error)
+        request_id = uuid.uuid4().hex
+        logged(error, request_id, status, code)
+        return schemas.Rung(
+            name=name,
+            label=label,
+            answer=None,
+            citations=[],
+            passage_titles=[],
+            latency_ms=round((stages.clock() - started) * 1000),
+            usage=UNKNOWN,
+            error=schemas.Error(code=code, message=message, request_id=request_id),
+        )
+    return schemas.Rung(
+        name=name,
+        label=label,
+        answer=done.answer,
+        citations=done.citations,
+        passage_titles=done.titles,
+        latency_ms=round((stages.clock() - started) * 1000),
+        usage=schemas.Usage.model_validate(spent, from_attributes=True),
+        error=None,
+    )
+
+
+def comparison(
+    request: schemas.CompareRequest,
+    settings: Settings,
+    stages: Stages,
+    most: budget.Ceilings,
+    tabs: list[budget.Tab],
+) -> schemas.CompareResponse:
+    """Each rung's answer to `request`, the rungs run at once, each charged to a tab in `tabs`.
+
+    Each rung runs in a thread handed this comparison's span, which a thread does not inherit, so
+    every rung's spans fall in the comparison's one trace.
+    """
+    started = stages.clock()
+    captured = telemetry.capturing()
+    opening = workflow(request, captured, "compare", COMPARE)
+    with telemetry.span(TRACER, "compare.turn", "CHAIN", opening) as span:
+        current = context.get_current()
+        tabs.extend(budget.Tab() for _ in RUNGS)
+
+        def run(name: str, tab: budget.Tab) -> schemas.Rung:
+            token = context.attach(current)
+            try:
+                return rung(name, request.query, settings, stages, tab, most, captured)
+            finally:
+                context.detach(token)
+
+        with ThreadPoolExecutor(len(RUNGS)) as pool:
+            answers = list(pool.map(run, RUNGS, tabs))
+        trace_id = format(span.get_span_context().trace_id, "032x") if span.is_recording() else None
+    return schemas.CompareResponse(
+        rungs=answers, trace_id=trace_id, latency_ms=round((stages.clock() - started) * 1000)
+    )
+
+
+def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None = None) -> FastAPI:
+    """The API over `stages`, reporting `settings`, enforcing `limits` or else the service's own."""
+    limits = limits or budget.Limits(ceilings(stages))
     app = FastAPI(
         title="service",
         version="1",
@@ -547,9 +813,11 @@ def create_app(settings: Settings, stages: Stages) -> FastAPI:
         corpus=settings.corpus,
         attribution=settings.attribution,
         pipeline=PIPELINE,
-        # No rate limiter exists, so no hourly limit is claimed.
+        # Taken from the limiter the chat route admits by, so the limit reported is the one held.
         limits=schemas.Limits(
-            max_turns_per_hour=None, max_output_tokens=MAX_OUTPUT_TOKENS, max_steps=MAX_STEPS
+            max_turns_per_hour=limits.chats.limit,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
+            max_steps=MAX_STEPS,
         ),
         public_mode="read_only",
     )
@@ -559,8 +827,26 @@ def create_app(settings: Settings, stages: Stages) -> FastAPI:
         return about
 
     @app.post(ROUTE, responses=documented(400, 429, 500, 502, 503))
-    def chat(request: schemas.ChatRequest) -> schemas.ChatResponse:
-        return turn(request, settings, stages)
+    def chat(request: schemas.ChatRequest, http: Request) -> schemas.ChatResponse:
+        # The day first, so a chat the spent day refuses uses none of its client's hour.
+        limits.cap.admit()
+        limits.chats.admit(client(http))
+        tab = budget.Tab()
+        try:
+            return turn(request, settings, stages, tab, limits.ceilings)
+        finally:
+            limits.cap.charge(tab.usd)
+
+    @app.post(COMPARE, responses=documented(400, 429, 500, 503))
+    def compare(request: schemas.CompareRequest, http: Request) -> schemas.CompareResponse:
+        # A rung's failure is its own answer, so the request fails only at the cap or the limit.
+        limits.cap.admit()
+        limits.comparisons.admit(client(http))
+        tabs: list[budget.Tab] = []
+        try:
+            return comparison(request, settings, stages, limits.ceilings, tabs)
+        finally:
+            limits.cap.charge(sum(tab.usd for tab in tabs))
 
     app.openapi = partial(contract, app)
     return app
@@ -640,10 +926,14 @@ def ready(
 def launched(
     corpus: str, attribution: str, page_url: Callable[[str, str], str], load: Callable[[], Embeds]
 ) -> FastAPI:
-    """The API a running process serves: its commit read, its spans exported, its stages checked."""
+    """The API a running process serves: its commit read, its spans exported, its stages checked.
+
+    A model whose spend the daily cap cannot bound refuses the start before the probe's paid call.
+    """
     git_sha = revision()
     telemetry.install(git_sha)
     settings = configured(corpus, attribution, page_url, git_sha)
     stages = live(load)
+    limits = budget.Limits(ceilings(stages).bounded())
     ready(stages)
-    return create_app(settings, stages)
+    return create_app(settings, stages, limits)

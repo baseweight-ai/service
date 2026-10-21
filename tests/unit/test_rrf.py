@@ -17,7 +17,17 @@ from psycopg import sql
 from psycopg.rows import dict_row, tuple_row
 
 from app import retrieval
-from app.retrieval import Hit, Scored, dense, hybrid, prompt_chunks, rerank, retrieve, rrf
+from app.retrieval import (
+    Hit,
+    Scored,
+    dense,
+    hybrid,
+    lexical,
+    prompt_chunks,
+    rerank,
+    retrieve,
+    rrf,
+)
 from ingest.build_index import HNSW_EF_SEARCH
 
 UNLIMITED = SpanLimits(
@@ -287,15 +297,37 @@ def test_retrieval_embeds_then_reads_under_its_lock_and_reranks_only_once_discon
         statistics=lambda conn: events.append("statistics"),
         dense=lambda conn, embedding, query_index: events.append("dense") or arm(2, 1),
         bm25=lambda conn, query, corpus, query_index: events.append("bm25") or arm(1),
+        reranking=lambda candidates: events.append(("candidates", ids(candidates))),
     ).ranking
     # No connection is open while the query is embedded or the candidates reranked. The one
-    # transaction takes its lock before any read, and reads the fused chunks whole last.
+    # transaction takes its lock before any read, and reads the fused chunks whole last; they are
+    # handed out, in fused order, before the scorer is called with them.
     assert events == [
         *("embed", "connect", "begin", "lock", "statistics", "dense", "bm25", "read"),
-        *("commit", "close", "rerank"),
+        *("commit", "close", ("candidates", [1, 2]), "rerank"),
     ]
     # Fused, chunk 1 leads with 1/61 + 1/62 against chunk 2's 1/61; reranked by id, 2 leads.
     assert [(h.chunk_id, h.title) for h in ranking] == [(2, "Page 2"), (1, "Page 1")]
+
+
+def test_bm25_alone_reads_its_ranking_whole_under_its_lock_and_embeds_nothing(monkeypatch):
+    exporter, events = capture(monkeypatch), []
+    found = lexical(
+        "q",
+        connect=lambda: FakeConnection(events),
+        statistics=lambda conn: events.append("statistics") or "corpus",
+        bm25=lambda conn, query, corpus, query_index: events.append((query, corpus)) or arm(2, 1),
+    )
+    # One connection reads the statistics and the arm under its lock, and the ranking whole last.
+    assert events == [
+        *("connect", "begin", "lock", "statistics", ("q", "corpus"), "read", "commit", "close")
+    ]
+    assert [(h.chunk_id, h.title) for h in found.ranking] == [(2, "Page 2"), (1, "Page 1")]
+    # It calls no other service, so it costs nothing.
+    assert found.cost_usd == 0.0
+    [span] = exporter.get_finished_spans()
+    assert (span.name, span.attributes["rag.retrieval.method"]) == ("retrieve", "bm25")
+    assert list(span.attributes["rag.retrieval.doc_ids"]) == ["2", "1"]
 
 
 def test_every_query_is_embedded_in_one_request_searched_by_both_arms_and_fused_once():
@@ -378,7 +410,7 @@ def test_retrieval_refuses_a_connection_not_in_autocommit_with_tuple_rows_and_cl
 
 
 def test_an_arm_that_fails_still_closes_the_connection_and_nothing_is_reranked():
-    events, scorer = [], ByChunkId()
+    events, scorer, handed = [], ByChunkId(), []
 
     def failing(conn, query, corpus, query_index):
         raise RuntimeError("bm25 down")
@@ -392,8 +424,11 @@ def test_an_arm_that_fails_still_closes_the_connection_and_nothing_is_reranked()
             statistics=lambda conn: None,
             dense=lambda conn, embedding, query_index: arm(1),
             bm25=failing,
+            reranking=handed.append,
         )
     assert (events, scorer.calls) == (["embed", "connect", "begin", "lock", "close"], [])
+    # No candidate was read, so none is handed out and no rerank call can have been made.
+    assert handed == []
 
 
 def test_a_lock_refused_to_the_later_connections_closes_every_connection_and_reranks_nothing():

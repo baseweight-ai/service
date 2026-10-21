@@ -68,6 +68,18 @@ class ChatResponse(Body):
     latency_ms: int
 
 
+class CompareRequest(Body):
+    """A question for each rung of the ladder to answer; nothing else, and no coercion.
+
+    Every rung passes its top 8 to the generator, as the eval's rungs do, so no `top_k` is taken.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    query: str = Field(min_length=1, max_length=QUERY_CHARACTERS, pattern=NO_NUL)
+    session_id: str | None = Field(default=None, max_length=SESSION_ID_CHARACTERS)
+
+
 class Health(Body):
     """What is served and from which index."""
 
@@ -129,3 +141,27 @@ class Envelope(Body):
     """The body of every response that is not a 2xx."""
 
     error: Error
+
+
+class Rung(Body):
+    """One rung's cited answer, the titles of the passages it took, its latency and its usage.
+
+    A rung that failed has no answer, citations, titles or usage, and names its failure in `error`.
+    """
+
+    name: Literal["closed_book", "bm25", "hybrid", "full"]
+    label: str
+    answer: str | None
+    citations: list[Citation]
+    passage_titles: list[str]
+    latency_ms: int
+    usage: Usage
+    error: Error | None
+
+
+class CompareResponse(Body):
+    """Each rung's answer to one question, in ladder order, from one trace."""
+
+    rungs: list[Rung]
+    trace_id: str | None
+    latency_ms: int

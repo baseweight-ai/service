@@ -94,6 +94,8 @@ Meta also names the pipeline it serves, `"full"`, and lists the reranker with it
 
 `max_steps` is the real limit of the pipeline that exists, not an aspiration: 1 where there is no agent loop. §9's step limit of 8 applies only once a loop exists.
 
+`max_turns_per_hour` is how many chats one client may start in any hour, a client being the address Fly's proxy gives in `Fly-Client-IP`, or the connection's own without it. The next chat is answered `429` `rate_limited`, with `Retry-After` the seconds until that client's earliest chat in the hour leaves it, and a chat the spent day refuses counts against no client's hour. The project owner, philipstevens, set this limit on 2026-10-20; until then the field was `null`, since no limit was enforced.
+
 `POST /v1/chat` → 200. Request `{"query": str 1..2000, "session_id": str?, "top_k": int? 1..8}`
 ```json
 {"answer":"string with inline [c1] markers",
@@ -114,6 +116,22 @@ A citation is `supported` when the cited chunk entails the sentence citing it. D
 
 When the retrieved passages do not support an answer, the turn declines: the generator is told to say so in one sentence, not to answer from what it knows elsewhere, and to cite nothing. A decline is an ordinary 200, with no error code and no field of its own: `answer` holds that sentence with no marker, `citations` is `[]`, and `citation_supported_ratio` is `null`, since a ratio over no citations does not exist; no judge is called. Nothing in the response tells a decline from an answer the generator left uncited, which no stage verifies, so a consumer presents any answer with no citations as one that no passage supports. The project owner, philipstevens, added this paragraph on 2026-10-20.
 
+`POST /v1/compare` → 200. Request `{"query": str 1..2000, "session_id": str?}`, with no `top_k`: every rung passes its top 8 to the generator, as the eval's rungs do.
+```json
+{"rungs":[{"name":"closed_book|bm25|hybrid|full","label":"…","answer":"string with inline [c1] markers",
+           "citations":[…],"passage_titles":["…"],"latency_ms":0,
+           "usage":{"input_tokens":0,"output_tokens":0,"cost_usd":0.0},"error":null}],
+ "trace_id":"…","latency_ms":0}
+```
+
+One question answered by each rung of §8.10's ladder that is served, in ladder order, the rungs run at once in one trace: `closed_book`, `bm25`, `hybrid` and `full`, the last being `/v1/chat`'s pipeline. `closed_book` searches nothing: the generator answers from what it knows, under a prompt of its own that has it cite nothing, so its `citations` and `passage_titles` are always empty and the site presents its answer as one no passage supports. A rung's `name` is its §8.10 config, the name its measured results carry, and `label` says in plain words what it does. `answer` and `citations` take `/v1/chat`'s shapes, `passage_titles` are the titles of the passages its prompt took, in rank order, and `latency_ms` and `usage` are the rung's own. A citation's `score` is the score of the rung's own ranking: the reranker's probability for `full`, the fused RRF score for `hybrid` and the Okapi BM25 score for `bm25`, so scores do not compare across rungs. A rung that fails is answered in place, its `answer` null, its `citations` and `passage_titles` empty, its `usage` all null, and `error` the envelope's error object, while the other rungs answer as usual; the request itself fails only when it is invalid, when its client has started 7 comparisons in the hour, answered `429` with `Retry-After`, or when the day's cap is reached, answered `503`. The daily cap counts every rung, and a client's comparisons are limited apart from its chats.
+
+Only a rung that reads the one index the eval measures can be served, since §4 gives the demo no second storage or retrieval path: a rung needing vectors of its own, from another embedder, another chunking or any index of its own, cannot be. `dense` and `hybrid_rerank` read that index but are not served.
+
+A comparison is one question, an anecdote, not a measurement. The evidence is the measured results, each rung's metrics and the deltas between rungs with their intervals, under the same config names in `results/latest.json` (§8.9); a comparison illustrates them. The site labels each rung by its `label`, presents a comparison as one question, and sets beside it no figure derived from comparisons; until a measured run exists, it has no measured figure to show. A rung's latency was taken with the other rungs running beside it on the same machine, so it is neither a chat's latency nor the gated p95.
+
+The project owner, philipstevens, approved this addition on 2026-10-20; `/v1/chat`'s contract is unchanged. `closed_book` joined the rungs the same day, adding a value to `name`, within that approval, which named all four.
+
 `POST /v1/chat/stream` — optional SSE. If not implemented, say so in `HANDOFF.md`; do not leave a stub route.
 
 `GET /openapi.json` — generated from the running app, also committed at the repo root.
@@ -124,6 +142,8 @@ Errors — one envelope for every non-2xx:
           "message":"…","request_id":"…"}}
 ```
 `429` carries `Retry-After` in seconds when a delay is known, and omits it otherwise; the service never invents a value. `503` with `budget_exhausted` is the daily-cap response and must be distinguishable from a generic outage.
+
+The daily cap counts what every request's calls cost since midnight UTC, a call whose cost went unreported at the most it could have cost, never at zero. Once the day's charges reach the cap, a request that would call a model is answered `503` `budget_exhausted` before it calls any, until the next midnight UTC; requests already running finish, and can take the day past the cap. The project owner, philipstevens, added this paragraph on 2026-10-20, when the service gained a cap of its own; until then `budget_exhausted` came only from the model provider's spend limit.
 
 CORS restricted to configured origins; no wildcard. Any required key is server-to-server only; state that in `HANDOFF.md`.
 
@@ -168,6 +188,16 @@ chat.turn CHAIN      : session.id, app.route,
                        and gen_ai.request.temperature
   errors             : span status ERROR + error.type + exception event (type and frames),
                        and on a client span the error response's http.response.status_code
+```
+
+A comparison (`POST /v1/compare`, §6) is one trace too. Its parent is `compare.turn`, and each rung is a `compare.rung` span under it, the rungs run at once, each in a thread handed the parent's span, since a thread does not inherit it. Each rung's own stages hang under its span as a chat's hang under `chat.turn`: `closed_book` holds `generate` alone, its prompt named `closed_book`; `bm25`'s `retrieve` holds `retrieve.bm25` alone, `hybrid`'s `retrieve` holds `embed`, both arms and `retrieve.fuse`, and `full` adds `query.rewrite` and `rerank`; each that searches then runs `generate` and `verify.citations` with its `judge` calls. The project owner, philipstevens, amended this tree on 2026-10-20 to add it.
+
+```
+compare.turn CHAIN   : session.id, app.route, gen_ai.workflow.name "compare",
+    input.value (opt-in, redacted)
+  compare.rung CHAIN : one per rung: app.rung and gen_ai.workflow.name, the rung's
+                       name; app.cost_usd, its calls' cost when known;
+                       output.value (opt-in, redacted); a failed rung's errors row
 ```
 
 A designed fallback is not an error. The rewrite's timeout is set to cut its slowest calls, about one in nine from the development machine (ADR 0030), so a rewrite that outlasts it records the fallback in `rag.query.fallback` alone: its span's status stays unset, with no `error.type`, exception event or status code, and neither an error rate nor the sampler's rule for errors counts it. A fallback on a span that records no error is therefore the timeout's. Every other cause of a fallback is unexpected and recorded as the errors row says: an error response other than the two refusals that fail the turn, a dropped connection or any other failure to send the request or read the reply, a reply that is not a chat completion or holds no content, one outside the schema or past a cap, and one cut short. The project owner, philipstevens, added this paragraph on 2026-10-20.

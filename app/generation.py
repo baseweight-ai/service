@@ -24,7 +24,7 @@ from app.citations import WORD, Bound, bind, labelled
 from app.retrieval import Hit
 from ingest.embed import Unredirected, error_detail, secured, send
 
-PROMPT = Path(__file__).parent / "prompts" / "generate.txt"
+PROMPTS = Path(__file__).parent / "prompts"
 ATTEMPTS = 2
 MAX_OUTPUT_TOKENS = 4096
 TIMEOUT_S = 60.0
@@ -82,12 +82,34 @@ class Answer(BaseModel):
 
 
 SCHEMA = Answer.model_json_schema()
-SYSTEM = PROMPT.read_text(encoding="utf-8") + json.dumps(SCHEMA)
 RESPONSE_FORMAT = {
     "type": "json_schema",
     "json_schema": {"name": "answer", "strict": True, "schema": SCHEMA},
 }
-PROMPT_ID = ("generate", hashlib.sha256(SYSTEM.encode()).hexdigest())
+
+
+@dataclass(frozen=True)
+class Prompt:
+    """A system message, and the name and version its span records: a digest of the message."""
+
+    name: str
+    system: str
+
+    @property
+    def version(self) -> str:
+        return hashlib.sha256(self.system.encode()).hexdigest()
+
+
+def prompted(name: str) -> Prompt:
+    """The prompt file `name` followed by the answer's schema, the same for every question."""
+    return Prompt(name, (PROMPTS / f"{name}.txt").read_text(encoding="utf-8") + json.dumps(SCHEMA))
+
+
+# Answering from the passages retrieved, as the served pipeline and every rung that searches do.
+SERVED = prompted("generate")
+# Answering from what the model knows, with no passage: the closed_book rung's.
+CLOSED_BOOK = prompted("closed_book")
+SYSTEM = SERVED.system
 
 
 class Message(BaseModel):
@@ -214,12 +236,12 @@ def wrapped(source_id: str, text: str) -> str:
     return f'<untrusted source_id="{source_id}">\n{neutralised(text)}\n</untrusted>'
 
 
-def request_body(question: str, sources: Mapping[str, Hit]) -> dict[str, Any]:
+def request_body(question: str, sources: Mapping[str, Hit], system: str = SYSTEM) -> dict[str, Any]:
     """The chat request: the static prompt and schema, the question, then each chunk by label."""
     passages = "\n\n".join(wrapped(label, hit.text) for label, hit in sources.items())
     return {
         "messages": [
-            {"role": "system", "content": SYSTEM},
+            {"role": "system", "content": system},
             {"role": "user", "content": f"Question: {neutralised(question)}\n\n{passages}"},
         ],
         "response_format": RESPONSE_FORMAT,
@@ -288,12 +310,14 @@ def said(response: Any, truncated: Exception) -> tuple[str | None, str | None]:
     return choice.message.content, completion.model
 
 
-def generate(question: str, chunks: Sequence[Hit], provider: Provider) -> Generation:
-    """`question` answered from `chunks` by `provider`, retried once on invalid output."""
+def generate(
+    question: str, chunks: Sequence[Hit], provider: Provider, prompt: Prompt = SERVED
+) -> Generation:
+    """`question` answered from `chunks` by `provider` under `prompt`, retried once if invalid."""
     sources = labelled(chunks)
-    body = request_body(question, sources)
+    body = request_body(question, sources, prompt.system)
     total, reasons, response = Usage(), [], None
-    called = telemetry.requested(provider, body, PROMPT_ID)
+    called = telemetry.requested(provider, body, (prompt.name, prompt.version))
     with telemetry.span(TRACER, "generate", "LLM", called, trace.SpanKind.CLIENT) as span:
         try:
             for _ in range(ATTEMPTS):
