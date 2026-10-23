@@ -462,9 +462,9 @@ class Reranker:
         """
         names = ("RERANKER_BASE_URL", "RERANKER_API_KEY")
         base_url, key = (os.environ.get(name, "").strip() for name in names)
-        for name, value in zip(names, (base_url, key)):
-            if not value:
-                raise RuntimeError(f"{name} is empty or not set; see .env.example")
+        if missing := [name for name, value in zip(names, (base_url, key)) if not value]:
+            verb = "is" if len(missing) == 1 else "are"
+            raise RuntimeError(f"{' and '.join(missing)} {verb} empty or not set; see .env.example")
         return cls(secured("RERANKER_BASE_URL", base_url), key)
 
     def __call__(self, query: str, texts: Sequence[str]) -> tuple[list[float], int | None]:

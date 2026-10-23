@@ -4,11 +4,11 @@ A document is sent as written and a query behind the model's query prompt. Every
 to unit length here, so what is stored does not depend on whether the provider normalises.
 """
 
-import contextlib
 import http.client
 import ipaddress
 import json
 import tomllib
+import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
@@ -47,12 +47,22 @@ def send(
 ) -> http.client.HTTPResponse:
     """`request`'s response through `opener`, or an error that holds none of its header values.
 
-    http.client quotes a value it refuses, and a key is one, so that error is suppressed and a
-    plain one raised in its place, outside any handler, with nothing chained to it.
+    http.client quotes a header value it refuses, and a key is one, so an error raised inside its
+    putheader is replaced by a plain one, outside any handler, with nothing chained to it. Any other
+    ValueError, such as one for a URL it cannot encode, is no header's and goes on as itself.
     """
-    with contextlib.suppress(ValueError):
+    try:
         return opener.open(request, timeout=timeout)
+    except ValueError as error:
+        if not _from_putheader(error):
+            raise
     raise ValueError(f"{request.full_url} was not called: HTTP refused a value it may not show")
+
+
+def _from_putheader(error: ValueError) -> bool:
+    """Whether `error` was raised inside http.client's putheader, where it refuses header values."""
+    putheader = http.client.HTTPConnection.putheader.__code__
+    return any(frame.f_code is putheader for frame, _ in traceback.walk_tb(error.__traceback__))
 
 
 def secured(variable: str, url: str) -> str:

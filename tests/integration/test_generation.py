@@ -652,12 +652,32 @@ def test_from_env_asks_the_named_model_at_the_shared_endpoint_with_the_shared_ke
     assert seen == [("/v1/chat/completions", "Bearer test-key", model)]
 
 
-def test_from_env_names_each_variable_it_needs_that_is_not_set(monkeypatch):
-    for name in ("LLM_BASE_URL", "LLM_API_KEY", "JUDGE_MODEL"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("LLM_MODEL", "gen")
-    with pytest.raises(RuntimeError, match="^LLM_BASE_URL, LLM_API_KEY, JUDGE_MODEL not set"):
+@pytest.mark.parametrize(
+    ("missing", "named"),
+    [
+        (["LLM_API_KEY"], "LLM_API_KEY is"),
+        (["LLM_BASE_URL", "JUDGE_MODEL"], "LLM_BASE_URL and JUDGE_MODEL are"),
+        (
+            ["LLM_BASE_URL", "LLM_API_KEY", "JUDGE_MODEL"],
+            "LLM_BASE_URL and LLM_API_KEY and JUDGE_MODEL are",
+        ),
+    ],
+    ids=["one", "two", "three"],
+)
+@pytest.mark.parametrize("value", [None, "", " \n"], ids=["unset", "empty", "blank"])
+def test_from_env_names_each_variable_it_needs_that_is_not_set(monkeypatch, missing, named, value):
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    for name in ("LLM_API_KEY", "LLM_MODEL", "JUDGE_MODEL"):
+        monkeypatch.setenv(name, "set")
+    for name in missing:
+        if value is None:
+            monkeypatch.delenv(name)
+        else:
+            monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError) as refused:
         OpenAICompatible.from_env("JUDGE_MODEL")
+    # The embedder's and the reranker's words, so the three clients refuse alike.
+    assert str(refused.value) == f"{named} empty or not set; see .env.example"
 
 
 @pytest.mark.parametrize(

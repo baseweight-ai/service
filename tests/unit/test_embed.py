@@ -330,6 +330,17 @@ def test_a_key_the_header_layer_refuses_appears_in_no_error(key):
     assert (refused.value.__cause__, refused.value.__context__) == (None, None)
 
 
+def test_an_endpoint_the_request_line_cannot_carry_fails_as_itself_not_as_a_refused_header():
+    embedder = Embedder("http://127.0.0.1:9/v1/openai/embéddings", "m", PROMPT, "test-key", 2)
+    with pytest.raises(UnicodeEncodeError) as refused:
+        embedder.query("where is it?")
+    # http.client writes the request line in ASCII, so the é stops the request before it is sent.
+    # No header was refused, so the error is http.client's own, naming the character, and it holds
+    # no header's value.
+    assert (refused.value.encoding, refused.value.object[refused.value.start]) == ("ascii", "é")
+    assert "test-key" not in "".join(traceback.format_exception(refused.value))
+
+
 @pytest.mark.parametrize(
     "headers",
     [{"Content-Length": "100"}, {"Transfer-Encoding": "chunked"}],

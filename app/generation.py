@@ -466,7 +466,8 @@ class OpenAICompatible:
         names = ("LLM_BASE_URL", "LLM_API_KEY", model_variable)
         values = {name: os.environ.get(name, "").strip() for name in names}
         if missing := [name for name, value in values.items() if not value]:
-            raise RuntimeError(f"{', '.join(missing)} not set; see .env.example")
+            verb = "is" if len(missing) == 1 else "are"
+            raise RuntimeError(f"{' and '.join(missing)} {verb} empty or not set; see .env.example")
         secured("LLM_BASE_URL", values["LLM_BASE_URL"])
         return cls(*values.values())
 

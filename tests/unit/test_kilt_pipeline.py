@@ -1,4 +1,5 @@
 import contextlib
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import create_autospec
@@ -18,6 +19,27 @@ DEEPINFRA = "https://api.deepinfra.com/v1/openai/embeddings"
 LISTED = SimpleNamespace(provider="api.deepinfra.com", model="Qwen/Qwen3-Embedding-0.6B")
 
 
+# A blank line, a comment, or NAME=value with no whitespace, quote, backslash, $ or # in the value.
+PLAIN = re.compile(r"|#.*|(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>[^\s'\"\\$#]*)")
+
+
+def example(path=ROOT / ".env.example"):
+    """The variables `path` sets, read where this parse and uv's env-file parser agree.
+
+    The parse takes only PLAIN lines, split at line feeds alone, as uv splits them. Any other line,
+    or a name set twice, fails the test rather than be read in a way uv might not.
+    """
+    values = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
+        if not (plain := PLAIN.fullmatch(line)):
+            raise AssertionError(f"{path.name} line {number} may read otherwise in uv: {line!r}")
+        if (name := plain["name"]) in values:
+            raise AssertionError(f"{path.name} sets {name} twice, and uv keeps only one")
+        if name:
+            values[name] = plain["value"]
+    return values
+
+
 def test_the_committed_caller_passes_the_recorded_cap_seed_and_page_set(monkeypatch):
     manifest = {"gold_pages": 0, "distractor_pages": 0, "sha256": ""}
     recorder = create_autospec(fetch, return_value=manifest)
@@ -33,11 +55,7 @@ def test_the_committed_caller_passes_the_recorded_cap_seed_and_page_set(monkeypa
 def test_the_embedder_is_the_pinned_model_at_deepinfra_behind_the_models_query_prompt(
     monkeypatch,
 ):
-    lines = (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
-    (endpoint,) = [
-        line.split("=", 1)[1] for line in lines if line.startswith("EMBEDDING_ENDPOINT=")
-    ]
-    monkeypatch.setenv("EMBEDDING_ENDPOINT", endpoint)
+    monkeypatch.setenv("EMBEDDING_ENDPOINT", example()["EMBEDDING_ENDPOINT"])
     monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
     embedder = pipeline.embedder()
     assert (embedder.endpoint, embedder.provider, embedder.model, embedder.dimensions) == (
@@ -51,6 +69,26 @@ def test_the_embedder_is_the_pinned_model_at_deepinfra_behind_the_models_query_p
         "Instruct: Given a web search query, retrieve relevant passages that answer the query"
         "\nQuery:"
     )
+
+
+@pytest.mark.parametrize(
+    "line, refusal",
+    [
+        # Lines uv's env-file parser reads otherwise than as a name and its value as written.
+        ("export EMBEDDING_ENDPOINT=https://elsewhere.example/v1/embeddings", "line 2"),
+        ('NOTE="opens a value that runs on over the lines below it', "line 2"),
+        ("RERANKER_BASE_URL='https://api.deepinfra.com/v1/inference'", "line 2"),
+        ("RERANKER_BASE_URL=https://api.deepinfra.com/v1/inference # DeepInfra", "line 2"),
+        ("RERANKER_BASE_URL=${BASE}/inference", "line 2"),
+        # uv keeps one of the two, and the parse does not guess which.
+        ("EMBEDDING_ENDPOINT=https://elsewhere.example/v1/embeddings", "twice"),
+    ],
+)
+def test_the_examples_parse_fails_on_a_line_uv_could_read_otherwise(tmp_path, line, refusal):
+    written = tmp_path / ".env.example"
+    written.write_text(f"EMBEDDING_ENDPOINT={DEEPINFRA}\n{line}\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match=refusal):
+        example(written)
 
 
 def test_the_embedder_sends_to_the_endpoint_the_environment_names(monkeypatch):
@@ -75,6 +113,9 @@ def test_the_embedder_sends_to_the_endpoint_the_environment_names(monkeypatch):
         ("http://localhost:8080/v1/embeddings", "http://"),
         ("ftp://api.deepinfra.com/v1/openai/embeddings", "ftp://"),
         ("api.deepinfra.com/v1/openai/embeddings", "no scheme"),
+        # Quotes kept by whatever read the variable's file: the value starts with one, no scheme.
+        ('"https://api.deepinfra.com/v1/openai/embeddings"', "no scheme"),
+        ("'https://api.deepinfra.com/v1/openai/embeddings'", "no scheme"),
     ],
 )
 def test_an_endpoint_that_is_not_https_is_refused_before_a_request_holds_the_key(
@@ -95,8 +136,9 @@ def test_the_embedder_is_refused_when_its_endpoint_is_empty_or_unset(monkeypatch
         monkeypatch.delenv("EMBEDDING_ENDPOINT", raising=False)
     else:
         monkeypatch.setenv("EMBEDDING_ENDPOINT", written)
-    with pytest.raises(RuntimeError, match="EMBEDDING_ENDPOINT"):
+    with pytest.raises(RuntimeError) as refused:
         pipeline.embedder()
+    assert str(refused.value) == "EMBEDDING_ENDPOINT is empty or not set; see .env.example"
 
 
 @pytest.mark.parametrize("written", [None, "", "  ", "\n"])
@@ -108,8 +150,26 @@ def test_the_embedder_is_refused_when_its_key_is_empty_or_unset(monkeypatch, wri
         monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
     else:
         monkeypatch.setenv("EMBEDDING_API_KEY", written)
-    with pytest.raises(RuntimeError, match="EMBEDDING_API_KEY"):
+    with pytest.raises(RuntimeError) as refused:
         pipeline.embedder()
+    assert str(refused.value) == "EMBEDDING_API_KEY is empty or not set; see .env.example"
+
+
+@pytest.mark.parametrize("written", [None, "", "  ", "\n"])
+def test_the_embedder_names_its_endpoint_and_key_in_one_refusal_when_both_are_missing(
+    monkeypatch, written
+):
+    for name in ("EMBEDDING_ENDPOINT", "EMBEDDING_API_KEY"):
+        if written is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, written)
+    with pytest.raises(RuntimeError) as refused:
+        pipeline.embedder()
+    # Both at once, so setting the first does not only uncover the second.
+    assert str(refused.value) == (
+        "EMBEDDING_ENDPOINT and EMBEDDING_API_KEY are empty or not set; see .env.example"
+    )
 
 
 @pytest.mark.parametrize("written", ["test-key\n", "test-key\r\n", "  test-key\t"])
@@ -173,7 +233,8 @@ def test_make_ingest_reports_the_tables_against_sixty_percent_of_the_512_mib_lim
     ingested = Ingested(gold_pages=1, distractor_pages=2, gold_paragraphs=1, tokens=[5, 7])
     monkeypatch.setattr(pipeline, "connect", lambda: contextlib.nullcontext(None))
     monkeypatch.setattr(pipeline, "pretrained", lambda model, revision: None)
-    monkeypatch.setattr(pipeline, "run_ingest", lambda *args, **kwargs: ingested)
+    recorder = create_autospec(pipeline.run_ingest, return_value=ingested)
+    monkeypatch.setattr(pipeline, "run_ingest", recorder)
     monkeypatch.setattr(pipeline, "on_disk", lambda conn: 256 << 20)
     pipeline.ingest()
     # 512 MiB is 536,870,912 bytes, and 60% of it 536,870,912 × 3 // 5 = 322,122,547 bytes,

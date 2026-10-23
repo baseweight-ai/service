@@ -5,7 +5,6 @@ import json
 import math
 import threading
 import traceback
-from pathlib import Path
 
 import pytest
 from opentelemetry.trace import SpanKind, StatusCode
@@ -14,9 +13,9 @@ from app import retrieval
 from app.retrieval import RERANKER_MODEL, Reranker, RerankFailed, rerank
 from tests.integration.test_generation import answering, serving
 from tests.unit.test_embed import unproxied
+from tests.unit.test_kilt_pipeline import example
 from tests.unit.test_rrf import capture, hit
 
-ROOT = Path(__file__).resolve().parents[2]
 TEXTS = ["A ford.", "A mill."]
 
 
@@ -162,9 +161,7 @@ def test_a_key_the_header_layer_refuses_appears_in_no_error(key):
 
 
 def test_env_example_documents_deepinfras_base_url_which_the_pinned_model_extends(monkeypatch):
-    lines = (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
-    (base_url,) = [line.split("=", 1)[1] for line in lines if line.startswith("RERANKER_BASE_URL=")]
-    monkeypatch.setenv("RERANKER_BASE_URL", base_url)
+    monkeypatch.setenv("RERANKER_BASE_URL", example()["RERANKER_BASE_URL"])
     monkeypatch.setenv("RERANKER_API_KEY", "test-key")
     scorer = Reranker.from_env()
     assert (scorer.endpoint, scorer.provider, scorer.model) == (
@@ -197,6 +194,21 @@ def test_an_unset_empty_or_blank_variable_is_refused_by_name(monkeypatch, variab
         monkeypatch.setenv(variable, value)
     with pytest.raises(RuntimeError, match=f"^{variable} is empty or not set; see .env.example$"):
         Reranker.from_env()
+
+
+@pytest.mark.parametrize("value", [None, "", " \n"], ids=["unset", "empty", "blank"])
+def test_both_variables_unset_empty_or_blank_are_named_in_one_refusal(monkeypatch, value):
+    for variable in ("RERANKER_BASE_URL", "RERANKER_API_KEY"):
+        if value is None:
+            monkeypatch.delenv(variable, raising=False)
+        else:
+            monkeypatch.setenv(variable, value)
+    with pytest.raises(RuntimeError) as refused:
+        Reranker.from_env()
+    # Both at once, so setting the first does not only uncover the second.
+    assert str(refused.value) == (
+        "RERANKER_BASE_URL and RERANKER_API_KEY are empty or not set; see .env.example"
+    )
 
 
 def test_a_plain_http_base_url_is_refused_before_a_reranker_exists(monkeypatch):

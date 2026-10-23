@@ -42,10 +42,11 @@ def embedder() -> Embedder:
     are read without the whitespace around them, such as the line break a file or a secret store
     can leave, which would otherwise travel inside the request.
     """
-    if not (key := os.environ.get("EMBEDDING_API_KEY", "").strip()):
-        raise RuntimeError("EMBEDDING_API_KEY is empty or not set; see .env.example")
-    if not (endpoint := os.environ.get("EMBEDDING_ENDPOINT", "").strip()):
-        raise RuntimeError("EMBEDDING_ENDPOINT is empty or not set; see .env.example")
+    names = ("EMBEDDING_ENDPOINT", "EMBEDDING_API_KEY")
+    endpoint, key = (os.environ.get(name, "").strip() for name in names)
+    if missing := [name for name, value in zip(names, (endpoint, key)) if not value]:
+        verb = "is" if len(missing) == 1 else "are"
+        raise RuntimeError(f"{' and '.join(missing)} {verb} empty or not set; see .env.example")
     return Embedder(secured("EMBEDDING_ENDPOINT", endpoint), EMBEDDING_MODEL, QUERY_PROMPT, key)
 
 
