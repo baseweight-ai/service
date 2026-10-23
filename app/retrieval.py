@@ -93,6 +93,14 @@ READ = (
     " d.title FROM chunks AS c LEFT JOIN documents AS d ON d.source_doc_id = c.source_doc_id"
     " WHERE c.id = ANY(%(ids)s)"
 )
+# The most search terms a query or sub-query may hold, counted as BM25 counts them. BM25 scores
+# every chunk holding any term, so its cost grows with them; the committed questions hold at most
+# 20.
+MAX_TERMS = 32
+TERMS = (
+    f"SELECT cardinality(tsvector_to_array(to_tsvector('{TEXT_SEARCH_CONFIG}', given.query)))"
+    " FROM unnest(%(queries)s::text[]) WITH ORDINALITY AS given(query, place) ORDER BY place"
+)
 LOCK = "LOCK TABLE chunks IN ACCESS SHARE MODE"
 LOCK_NOWAIT = f"{LOCK} NOWAIT"
 EXPORT = "SELECT pg_export_snapshot()"
@@ -181,6 +189,44 @@ def _rows(
 
 class Unservable(Exception):
     """The request cannot be served from what the database holds, or how it was reached."""
+
+
+class TooManyTerms(Exception):
+    """The query holds more search terms than MAX_TERMS, so no search is made for it."""
+
+
+def terms(conn: psycopg.Connection, queries: Sequence[str]) -> list[int]:
+    """Each query's search terms, in order: the distinct lexemes of its tsvector, as BM25 reads."""
+    return [held for (held,) in _rows(conn, TERMS, {"queries": list(queries)})]
+
+
+def bounded(conn: psycopg.Connection, queries: Sequence[str]) -> list[int]:
+    """The places in `queries` of those within MAX_TERMS search terms, all counted at once.
+
+    The first query is the question, refused with TooManyTerms past the cap; a sub-query past it is
+    dropped instead, as a repeat is, and the turn goes on with the rest. Only the database's parser
+    and stemmer give BM25's terms, so they are counted on the connection the search will use.
+    """
+    counts = terms(conn, queries)
+    if counts[0] > MAX_TERMS:
+        raise TooManyTerms(f"the query holds {counts[0]} search terms, more than {MAX_TERMS}")
+    return [place for place, held in enumerate(counts) if held <= MAX_TERMS]
+
+
+def marked(error: BaseException, call: str) -> BaseException:
+    """`error`, marked as raised by the hosted `call`, with its type and text left as they were.
+
+    A timeout or a dropped connection raises the same type wherever it happens, so the mark is
+    what tells a caller that a hosted model's provider failed, while every span records the error
+    as it was raised.
+    """
+    error.hosted_call = call
+    return error
+
+
+def hosted_call(error: BaseException) -> str | None:
+    """The hosted call, "embedding" or "reranking", that `error` was raised by, if any."""
+    return getattr(error, "hosted_call", None)
 
 
 def _checked(conn: psycopg.Connection) -> psycopg.Connection:
@@ -285,9 +331,10 @@ def _vectors(queries: Sequence[str], embedder: Embedder) -> tuple[list[list[floa
     with telemetry.span(TRACER, "embed", "EMBEDDING", called, trace.SpanKind.CLIENT) as span:
         try:
             vectors, tokens = embedder.queries(queries)
-        except EmbeddingFailed as error:
-            if error.refusal is not None:
+        except Exception as error:
+            if isinstance(error, EmbeddingFailed) and error.refusal is not None:
                 span.set_attribute("app.embedding.refusal", error.refusal)
+            marked(error, "embedding")
             raise
         price = EMBEDDING_PRICES.get(embedder.model)
         cost = None if tokens is None or price is None else tokens * price
@@ -493,9 +540,10 @@ def rerank(query: str, candidates: Sequence[Hit], scorer: Scorer) -> Retrieval:
         texts = [hit.text for hit in candidates]
         try:
             answered, tokens = scorer(query, texts) if texts else ([], 0)
-        except RerankFailed as error:
-            if error.refusal is not None:
+        except Exception as error:
+            if isinstance(error, RerankFailed) and error.refusal is not None:
                 span.set_attribute("app.rerank.refusal", error.refusal)
+            marked(error, "reranking")
             raise
         scores = [float(score) for score in answered]
         scored = [replace(hit, score=s) for hit, s in zip(candidates, scores, strict=True)]
@@ -531,8 +579,8 @@ def hybrid(
     """`query` and its `sub_queries` fused, not reranked, with its cost; any stage may be replaced.
 
     Every query is embedded in one request before `connect` is called, so no connection waits on
-    it. Each query then reads in a thread and on a connection of its own, the connections opened
-    together, all on one snapshot under ACCESS SHARE on `chunks`, and one fusion takes every list.
+    it. `query` is refused if it holds too many terms, and a sub-query that does is dropped; each
+    one left reads in a thread on its own connection, on one snapshot under ACCESS SHARE.
     """
     queries = [query, *sub_queries]
     setup = {**_searched("hybrid", RERANK_CANDIDATES), **_embedding(embedder)}
@@ -542,7 +590,8 @@ def hybrid(
         current = context.get_current()
         with ExitStack() as held, ThreadPoolExecutor(len(queries)) as pool:
             conns = _connected(held, pool, connect, len(queries))
-            snapshot = _leading(held, conns[0], export=len(conns) > 1)
+            searched = bounded(conns[0], queries)
+            snapshot = _leading(held, conns[0], export=len(searched) > 1)
             corpus_stats = statistics(conns[0])
 
             def search(i: int) -> list[list[Scored]]:
@@ -556,7 +605,7 @@ def hybrid(
                 finally:
                     context.detach(token)
 
-            searches = [pool.submit(search, i) for i in range(len(queries))]
+            searches = [pool.submit(search, i) for i in searched]
             fused = read(conns[0], fuse([ranked for s in searches for ranked in s.result()]))
         span.set_attributes(_found(fused))
         if len(versions := {hit.index_version for hit in fused}) == 1 and None not in versions:
@@ -573,14 +622,16 @@ def lexical(
 ) -> Retrieval:
     """`query`'s BM25 ranking alone, read whole: no embedding, so no call to another service.
 
-    One connection reads the statistics, the arm and the chunks in one transaction under ACCESS
-    SHARE on `chunks`, so a reingest waits for it rather than landing between them.
+    One connection counts the query's terms, refusing too many, then reads the statistics, the arm
+    and the chunks in one transaction under ACCESS SHARE on `chunks`, so a reingest waits for it
+    rather than landing between them.
     """
     with telemetry.span(
         TRACER, "retrieve", "RETRIEVER", _searched("bm25", RERANK_CANDIDATES)
     ) as span:
         with ExitStack() as held:
             conn = held.enter_context(opened(connect))
+            bounded(conn, [query])
             _leading(held, conn, export=False)
             ranked = read(conn, bm25(conn, query, statistics(conn), query_index=0))
         span.set_attributes(_found(ranked))

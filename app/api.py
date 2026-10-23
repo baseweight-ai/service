@@ -1,19 +1,18 @@
 """The HTTP API: health, meta, cited chat over the served pipeline, `full`, and rung comparisons.
 
 Every response that is not a 2xx is one error envelope, and no failure is ever served as an answer.
-A provider's rate limit and spend limit keep their meaning; any other failure of generation, the
-judge or their provider is an upstream error, while the rewrite's falls back to the query alone.
+A provider's rate limit and spend limit keep their meaning; any other failure of a hosted model's
+call or its provider is an upstream error, while the rewrite's falls back to the query alone.
 """
 
+import asyncio
 import json
 import logging
-import math
 import os
 import re
 import subprocess
 import threading
 import time
-import unicodedata
 import urllib.error
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -47,9 +46,12 @@ from app.generation import (
     Provider,
     ProviderError,
     Usage,
+    delay,
     generate,
 )
+from app.middleware.guards import CLOSE, BoundedBody, ListedOrigins
 from app.retrieval import (
+    MAX_TERMS,
     Corpus,
     CorpusCache,
     Hit,
@@ -57,7 +59,9 @@ from app.retrieval import (
     Reranker,
     Retrieval,
     Scorer,
+    TooManyTerms,
     Unservable,
+    hosted_call,
     hybrid,
     lexical,
     opened,
@@ -75,22 +79,27 @@ COMPARE = "/v1/compare"
 # Where Fly's proxy puts the address of the client it took a request from.
 CLIENT_HEADER = "Fly-Client-IP"
 MAX_STEPS = 1
+# The most of a request's body that is read. The longest request either route accepts, written
+# compactly with every character escaped, is 25,574 bytes, and 32 KiB leaves room for whitespace.
+BODY_BYTES = 32_768
 LICENSES = {
     "openai/gpt-oss-120b": "Apache-2.0",
     "qwen/qwen3.8-27b": "Apache-2.0",
     "Qwen/Qwen3-Embedding-0.6B": "Apache-2.0",
     "Qwen/Qwen3-Reranker-0.6B": "Apache-2.0",
 }
-MARKER = re.compile(r"\[c[0-9]+\]")
 ORIGIN = re.compile(r"(?P<scheme>https?)://[a-z0-9-]+(\.[a-z0-9-]+)*(:(?P<port>[0-9]{1,5}))?")
 DEFAULT_PORTS = {"http": "80", "https": "443"}
-SECONDS = re.compile(r"[0-9]{1,9}(\.[0-9]+)?")
 PROBE = "SELECT text, embedding::text FROM chunks ORDER BY id LIMIT 1"
 FLOORS = Path(__file__).parent / "probe.toml"
 # Seconds to wait before each further attempt at the probe's call: five attempts across 30 s of
 # waiting, longer than the one burst of failed calls measured, in which every call failed for
 # about 21 s, while a lone failure is retried after 2 s.
 PROBE_WAITS_S = (2.0, 4.0, 8.0, 16.0)
+# Health reads the index on threads of its own. Turns hold the default ones for as long as their
+# calls take, and a probe queued behind them would have the host restart a service that is up;
+# two, so that one slow read does not hold up the next probe.
+PROBING = ThreadPoolExecutor(2, thread_name_prefix="health")
 
 NO_TELEMETRY = {"tracing": False, "metrics": False, "logs": False}
 WAIT = {
@@ -106,7 +115,10 @@ DOCUMENTED = {
         "headers": {"Retry-After": WAIT},
     },
     500: {"description": "internal: the service failed"},
-    502: {"description": "upstream_error: the generator, the judge or their provider failed"},
+    502: {
+        "description": "upstream_error: the generator, the judge, the embedder, the reranker or"
+        " their provider failed"
+    },
     503: {
         "description": "budget_exhausted: the service's daily spend cap or the model provider's"
         " spend limit is reached, which is not an outage"
@@ -202,16 +214,11 @@ class Unverified(RuntimeError):
     """The probe's call never completed, so the embedder is unchecked rather than found wrong."""
 
 
-class MarkedAnswer(Exception):
-    """The generator's answer already holds marker syntax, which would read as a citation."""
-
-
 UPSTREAM = {
     GenerationFailed: "the generator gave no valid answer",
     GenerationTruncated: "the generator's answer was cut short at its token limit",
     JudgeFailed: "the citation judge gave no valid verdict",
     JudgeTruncated: "the citation judge's verdict was cut short at its token limit",
-    MarkedAnswer: "the generator's answer held citation marker syntax",
 }
 
 
@@ -305,12 +312,11 @@ def matched(carried: Collection[str | None], implied: str) -> str:
     return implied
 
 
-def retry_after(error: ProviderError) -> int | None:
-    """The whole seconds the provider asked to wait, or None if it gave no delay in seconds."""
+def waited(error: BaseException) -> dict[str, str]:
+    """The Retry-After for a hosted call's 429: the delay its error response gave in seconds."""
     cause = error.__cause__
-    headers = cause.headers if isinstance(cause, urllib.error.HTTPError) else {}
-    value = (headers.get("Retry-After") or "").strip()
-    return math.ceil(float(value)) if SECONDS.fullmatch(value) else None
+    wait = delay(cause.headers) if isinstance(cause, urllib.error.HTTPError) else None
+    return {} if wait is None else {"Retry-After": str(wait)}
 
 
 def invalid(error: RequestValidationError) -> str:
@@ -338,13 +344,23 @@ def answered(error: Exception) -> tuple[int, schemas.Code, str, Mapping[str, str
         code = "invalid_request" if error.status_code < 500 else "internal"
         return error.status_code, code, str(error.detail), error.headers
     if isinstance(error, ProviderError):
-        if error.status == 429:
-            wait = retry_after(error)
-            headers = {} if wait is None else {"Retry-After": str(wait)}
-            return 429, "rate_limited", "the model provider is rate limiting the service", headers
-        if error.status == 400 and SPEND_LIMIT.search(str(error)):
+        # The spend limit is named by the code in the provider's error object, which no status
+        # or wording of its message changes.
+        if error.code == SPEND_LIMIT:
             return 503, "budget_exhausted", "the model provider's spend limit is reached", {}
+        if error.status == 429:
+            wait = {} if error.retry_after is None else {"Retry-After": str(error.retry_after)}
+            return 429, "rate_limited", "the model provider is rate limiting the service", wait
         return 502, "upstream_error", "the model provider failed", {}
+    if isinstance(error, TooManyTerms):
+        return 400, "invalid_request", f"query: holds more than {MAX_TERMS} search terms", {}
+    if (call := hosted_call(error)) is not None:
+        # The embedding or rerank call failed, by an error status, a refused reply, a timeout or a
+        # dropped connection, so its provider failed, as generation's provider can.
+        provider = f"the {call} provider"
+        if getattr(error, "status", None) == 429:
+            return 429, "rate_limited", f"{provider} is rate limiting the service", waited(error)
+        return 502, "upstream_error", f"{provider} failed", {}
     if isinstance(error, budget.Exhausted):
         return 503, "budget_exhausted", "the service's daily spend cap is reached", {}
     if isinstance(error, budget.Limited):
@@ -565,7 +581,7 @@ def cited_answer(
     most: budget.Ceilings,
     span: trace.Span,
 ) -> Answered:
-    """`question` answered from `ranking`'s first `top_k`: generated, refused if marked, verified.
+    """`question` answered from `ranking`'s first `top_k`: generated, then verified.
 
     Each stage is charged to `tab` as it ends, by its cost or else the most its requests could bill.
     """
@@ -587,8 +603,6 @@ def cited_answer(
     with tab.stage(most.generation(question, chunks)) as paid:
         generation = stages.generate(question, chunks, stages.generator)
         paid(generation.usage.cost_usd)
-    if MARKER.search(unicodedata.normalize("NFKC", generation.answer)):
-        raise MarkedAnswer("the answer holds citation marker syntax")
     # A judge call for each citation at most, since the overlap floor judges some unasked.
     judging = most.verification(generation.answer, generation.bound.citations)
     with tab.stage(judging) as paid:
@@ -619,7 +633,7 @@ def turn(
     tab: budget.Tab,
     most: budget.Ceilings,
 ) -> schemas.ChatResponse:
-    """One cited answer: rewrite, retrieve, cut to the prompt, generate, refuse markers, verify."""
+    """One cited answer: rewrite, retrieve, cut to the prompt, generate, verify."""
     started = stages.clock()
     captured = telemetry.capturing()
     with telemetry.span(TRACER, "chat.turn", "CHAIN", workflow(request, captured)) as span:
@@ -638,6 +652,7 @@ def turn(
         index_version=done.index_version,
         usage=schemas.Usage.model_validate(searching + done.usage, from_attributes=True),
         latency_ms=round((stages.clock() - started) * 1000),
+        charged_usd=tab.charged(),
     )
 
 
@@ -646,8 +661,6 @@ def recalled(question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilin
     with tab.stage(most.generation(question, [], CLOSED_BOOK)) as paid:
         generation = stages.closed_book(question, stages.generator)
         paid(generation.usage.cost_usd)
-    if MARKER.search(unicodedata.normalize("NFKC", generation.answer)):
-        raise MarkedAnswer("the answer holds citation marker syntax")
     return Answered(generation.answer, [], None, generation.model, None, [], generation.usage)
 
 
@@ -719,6 +732,7 @@ def rung(
             latency_ms=round((stages.clock() - started) * 1000),
             usage=UNKNOWN,
             error=schemas.Error(code=code, message=message, request_id=request_id),
+            charged_usd=tab.charged(),
         )
     return schemas.Rung(
         name=name,
@@ -729,6 +743,7 @@ def rung(
         latency_ms=round((stages.clock() - started) * 1000),
         usage=schemas.Usage.model_validate(spent, from_attributes=True),
         error=None,
+        charged_usd=tab.charged(),
     )
 
 
@@ -778,6 +793,9 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         telemetry=NO_TELEMETRY,
     )
     app.router.route_class = Enveloped
+    # Each middleware added wraps those before it: an unlisted origin is refused before CORS sees
+    # it, and CORS headers reach every answer to a listed one, a body's refusal included.
+    app.add_middleware(BoundedBody, limit=BODY_BYTES)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.origins),
@@ -785,12 +803,20 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         allow_headers=["Content-Type"],
         expose_headers=["Retry-After"],
     )
+    app.add_middleware(
+        ListedOrigins,
+        origins=settings.origins,
+        refused=lambda: failed(HTTPException(403, "this origin may not call the API", CLOSE)),
+    )
     app.add_exception_handler(HTTPException, unrouted)
 
-    @app.get("/v1/health", responses=documented(500))
-    def health() -> schemas.Health:
+    def indexed() -> Index:
         with opened(stages.connect) as conn:
-            index = stages.index(conn)
+            return stages.index(conn)
+
+    @app.get("/v1/health", responses=documented(500))
+    async def health() -> schemas.Health:
+        index = await asyncio.get_running_loop().run_in_executor(PROBING, indexed)
         return schemas.Health(
             status="ok",
             git_sha=settings.git_sha,

@@ -7,7 +7,7 @@ from tests.contract.fakes import GOLDEN, Service, client
 CONTRACT = {
     "ChatRequest": "query session_id top_k",
     "ChatResponse": "answer citations citation_supported_ratio trace_id model index_version usage"
-    " latency_ms",
+    " latency_ms charged_usd",
     "Citation": "marker chunk_id source_doc_id page_title url snippet score supported",
     "Usage": "input_tokens output_tokens cost_usd",
     "Health": "status git_sha index_version generator_model embedding_model reranker_model corpus"
@@ -15,7 +15,7 @@ CONTRACT = {
     "Limits": "max_turns_per_hour max_output_tokens max_steps",
     "CompareRequest": "query session_id",
     "CompareResponse": "rungs trace_id latency_ms",
-    "Rung": "name label answer citations passage_titles latency_ms usage error",
+    "Rung": "name label answer citations passage_titles latency_ms usage error charged_usd",
     "Envelope": "error",
     "Error": "code message request_id",
 }

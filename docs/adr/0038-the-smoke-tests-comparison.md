@@ -18,6 +18,8 @@ The comparison could be asked once or for each question. Before it is asked, the
 
 **Size.** 173 changed lines, under CLAUDE.md's limit of about 400: 148 in the smoke test and its tests, and 25 in this ADR and the note in ADR 0037.
 
+**Superseded in part.** ADR 0045 supersedes **What it is charged**: a comparison is charged the sum of the `charged_usd` its rungs report, what the daily cap charged each, a failed rung's included, and `rung_ceiling` is gone. `SMOKE_CAP_USD`'s default is $10.25.
+
 ## Consequences
 
 `make smoke` exercises every route again. At its default cap of $0.05 the comparison is asked only while both chats reported their costs: a chat charged its ceiling, as one whose rewrite its timeout cut is, leaves no room for it, and the run fails, as ADR 0034 records of the second chat. A rung added to the contract whose calls are more than answering, or other than it, needs its own case in `rung_ceiling`; `closed_book`, which generates and cites nothing, is answering with no judge call, which the default case already counts.

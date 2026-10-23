@@ -10,7 +10,7 @@ HOST ?= 127.0.0.1
 PORT ?= 8000
 API ?= http://$(HOST):$(PORT)
 QUESTIONS ?= evals/golden_$(CORPUS)_questions.jsonl
-SMOKE_CAP_USD ?= 0.05
+SMOKE_CAP_USD ?= 10.25
 
 .PHONY: setup lint test up down clean psql migrate questions fetch ingest reingest index serve smoke openapi $(STUBS)
 

@@ -8,9 +8,8 @@ import pytest
 from app.api import ceilings
 from app.budget import DailyCap, Limits
 from app.generation import Usage
-from app.retrieval import RERANKER_MODEL
 from tests.contract import smoke
-from tests.contract.fakes import EMBEDDER, GENERATOR, JUDGE, Runs, Service, client
+from tests.contract.fakes import Runs, Service, client
 from tests.integration.test_generation import serving
 
 FIRST, SECOND = "Where is Larkmoor?", "What closed there?"
@@ -83,11 +82,18 @@ def test_a_comparison_the_cap_keeps_from_being_asked_fails_the_run(questions, ca
     assert last_line(capsys) == "FAILED: paid comparison"
 
 
-def test_a_rung_that_answers_with_an_error_fails_the_run(questions, capsys):
+def test_a_rung_that_answers_with_an_error_fails_the_run_and_is_charged_what_the_cap_charged(
+    questions, capsys
+):
     send = Transport(Service(fails={"fused": RuntimeError("the arms failed")}))
     assert run(send, questions) == 1
     assert send.comparisons() == [{"query": FIRST}]
-    assert last_line(capsys) == "FAILED: rung hybrid"
+    *_, paid, last = capsys.readouterr().out.splitlines()
+    # Two chats at $0.000798, then the rungs: closed_book's $0.000123, bm25's and full's $0.000798,
+    # and hybrid's embedding ceiling, the question's 18 bytes and an end-of-text token at $0.010 per
+    # million, $0.00000019: $0.00331519 in all.
+    assert paid.endswith(" $0.00331519 charged against a $0.05 cap")
+    assert last == "FAILED: rung hybrid"
 
 
 @pytest.mark.parametrize("cap", [0.0, -0.05, math.nan, math.inf])
@@ -110,57 +116,22 @@ def test_a_chat_the_cap_keeps_from_being_asked_fails_the_run(questions, capsys):
 
 
 @pytest.mark.parametrize(
-    ("cap", "chats", "comparisons"), [(1.76, 2, 1), (0.60, 2, 0), (0.50, 1, 0)]
+    ("cap", "chats", "comparisons"), [(0.51, 2, 1), (0.50, 2, 0), (0.19, 1, 0)]
 )
-def test_a_chat_whose_cost_went_unreported_is_charged_the_most_it_could_have_cost(
+def test_each_paid_request_is_charged_what_the_services_cap_charged_it(
     questions, cap, chats, comparisons
 ):
-    send = Transport(Service(verified_usage=Usage(600, 0, None, None)))
-    # A chat with two citations has the ceiling computed in the test below, $0.29243392 under
-    # full, so the total and the dearest come to $0.58486784: within $0.60 and past $0.50. A
-    # comparison then needs the dearest for each of four rungs, $1.16973568 more, $1.75460352.
+    status, answer = Transport()(None, "POST", "/v1/chat", {"query": FIRST})
+    answer["usage"]["cost_usd"], answer["charged_usd"] = None, 0.1
+    send = Transport(answers={("POST", "/v1/chat", FIRST): (status, answer)})
+    # The first chat is charged the $0.1 its cap charged, so the total and the dearest come to
+    # $0.2: within $0.50 and past $0.19. The second's $0.000798 makes $0.100798, and a comparison
+    # needs the dearest for each of four rungs, $0.4 more, $0.500798: within $0.51, past $0.50.
     assert run(send, questions, cap) == (0 if comparisons else 1)
     assert (len(send.chats()), len(send.comparisons())) == (chats, comparisons)
 
 
-def test_the_ceiling_reads_each_call_whole_writes_it_to_its_limit_and_counts_what_full_adds():
-    models = {"generator": GENERATOR, "judge": JUDGE, "embedding": EMBEDDER}
-    meta = {"pipeline": "hybrid", "models": {role: {"id": m} for role, m in models.items()}}
-    answer = {"citations": [{}, {}]}
-    # Hybrid at the listed prices per million: two generation attempts of 131,072 x $0.15 + 4,096 x
-    # $0.60, $0.0442368; a judge call a citation of 131,072 x $0.80 + 64 x $4.00, two $0.2102272;
-    # the query's embedding of 32,768 x $0.010, $0.00032768; together $0.25479168.
-    assert smoke.ceiling(meta, answer) == pytest.approx(0.25479168)
-    # Full adds the rewrite, 131,072 x $0.15 + 1,024 x $0.60, $0.0202752, three sub-queries'
-    # embeddings, 3 x $0.00032768, and 50 candidates of 32,768 x $0.010, $0.016384: $0.29243392.
-    meta["pipeline"], meta["models"]["reranker"] = "full", {"id": RERANKER_MODEL}
-    assert smoke.ceiling(meta, answer) == pytest.approx(0.29243392)
-
-
-def test_each_rung_is_bounded_by_the_calls_it_makes_and_a_failed_rung_by_none():
-    models = {"generator": GENERATOR, "judge": JUDGE, "embedding": EMBEDDER}
-    models["reranker"] = RERANKER_MODEL
-    meta = {"pipeline": "full", "models": {role: {"id": m} for role, m in models.items()}}
-
-    def rung(name, error=None):
-        return {"name": name, "citations": [{}, {}], "error": error}
-
-    # bm25 searches by calling nothing, so it is generation's $0.0442368 and two judge calls'
-    # $0.2102272: $0.254464. hybrid adds the query's embedding, $0.00032768: $0.25479168. full
-    # is a chat's pipeline, $0.29243392, as above.
-    expected = {"bm25": 0.254464, "hybrid": 0.25479168, "full": 0.29243392}
-    for name, most in expected.items():
-        assert smoke.rung_ceiling(meta, rung(name)) == pytest.approx(most)
-    # closed_book cites nothing, so it is generation's two attempts alone, $0.0442368.
-    recalled = {"name": "closed_book", "citations": [], "error": None}
-    assert smoke.rung_ceiling(meta, recalled) == pytest.approx(0.0442368)
-    # A rung that failed says nothing of what it called, so nothing bounds it.
-    assert smoke.rung_ceiling(meta, rung("hybrid", {"code": "internal"})) is None
-
-
-def test_a_chat_of_unknown_cost_on_a_model_with_no_context_window_on_record_stops_the_run(
-    questions, capsys
-):
+def test_a_chat_whose_charge_the_services_cap_could_not_bound_stops_the_run(questions, capsys):
     unlisted = Service(judge=Runs("unlisted/judge"), verified_usage=Usage(600, 0, None, None))
     send = Transport(unlisted)
     assert run(send, questions, 1.0) == 1
@@ -168,9 +139,11 @@ def test_a_chat_of_unknown_cost_on_a_model_with_no_context_window_on_record_stop
     assert last_line(capsys) == "FAILED: paid chat 2, paid comparison"
 
 
-def test_a_cost_that_no_comparison_can_pass_keeps_the_next_chat_from_being_asked(questions, capsys):
+def test_a_charge_that_no_comparison_can_pass_keeps_the_next_chat_from_being_asked(
+    questions, capsys
+):
     status, answer = Transport()(None, "POST", "/v1/chat", {"query": FIRST})
-    answer["usage"]["cost_usd"] = math.nan
+    answer["charged_usd"] = math.nan
     send = Transport(answers={("POST", "/v1/chat", FIRST): (status, answer)})
     assert run(send, questions) == 1
     assert (send.chats(), send.comparisons()) == ([{"query": FIRST}], [])

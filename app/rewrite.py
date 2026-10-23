@@ -122,7 +122,7 @@ class RewriteTruncated(Exception):
 
 def _limited(error: ProviderError) -> bool:
     """Whether the provider refused for a rate limit or for its spend limit, as generation would."""
-    return error.status == 429 or (error.status == 400 and bool(SPEND_LIMIT.search(str(error))))
+    return error.status == 429 or error.code == SPEND_LIMIT
 
 
 def _timed_out(error: ProviderError) -> bool:

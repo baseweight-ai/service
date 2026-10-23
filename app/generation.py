@@ -5,10 +5,14 @@ a prefix; the untrusted question and chunks come last. A reply that fails to val
 retried once and then fails, so an answer never sheds its citations in order to pass.
 """
 
+import email.message
 import hashlib
+import http.client
 import json
+import math
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -22,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from app import telemetry
 from app.citations import WORD, Bound, bind, labelled
 from app.retrieval import Hit
-from ingest.embed import Unredirected, error_detail, secured, send
+from ingest.embed import Unredirected, secured, send
 
 PROMPTS = Path(__file__).parent / "prompts"
 ATTEMPTS = 2
@@ -31,6 +35,25 @@ TIMEOUT_S = 60.0
 # The opening angle bracket, and the fullwidth and small forms that Unicode compatibility folds
 # to it. No tag can form without one, so the closing bracket is left as written.
 ESCAPES = str.maketrans(dict.fromkeys("<\uff1c\ufe64", "&lt;"))
+# The marker the response puts after each claim, which an answer must not already hold.
+MARKER = re.compile(r"\[c[0-9]+\]")
+# The most claims a reply may make. Each becomes a citation, carried with its chunk's whole text and
+# judged on its own, so the count bounds a response's size and a turn's judge calls.
+MAX_CLAIMS = 16
+# The code Groq's error object names in the 400 it answers every key of an organisation with once
+# its spend limit is reached.
+SPEND_LIMIT = "blocked_api_access"
+# How much of an error response's body is read: an error object whole, however long the message
+# before its code. An error's text keeps the first DETAIL_BYTES.
+ERROR_BYTES = 65_536
+DETAIL_BYTES = 2_000
+SECONDS = re.compile(r"[0-9]{1,9}(\.[0-9]+)?")
+# The most bytes one output token can put in a reply: 128 at the longest in either model's
+# vocabulary, and 192 once escaped into JSON, as Qwen3.8-27B's dearest token is.
+TOKEN_BYTES = 192
+# An allowance for the rest of a completion's body, its ids, model and usage, which no count of
+# tokens bounds; it is a judgement, not a measurement.
+REPLY_ALLOWANCE = 65_536
 TRACER = trace.get_tracer(__name__)
 
 
@@ -79,6 +102,22 @@ class Answer(BaseModel):
         if not WORD.search(answer):
             raise ValueError("the answer holds no word")
         return answer
+
+    @field_validator("answer")
+    @classmethod
+    def _holds_no_marker(cls, answer: str) -> str:
+        """An answer holding marker syntax, once Unicode folds it, would read as a citation."""
+        if MARKER.search(unicodedata.normalize("NFKC", answer)):
+            raise ValueError("the answer holds citation marker syntax")
+        return answer
+
+    @field_validator("claims")
+    @classmethod
+    def _within_the_cap(cls, claims: list[Claim]) -> list[Claim]:
+        """At most MAX_CLAIMS claims, counted as the reply lists them."""
+        if len(claims) > MAX_CLAIMS:
+            raise ValueError(f"{len(claims)} claims, more than {MAX_CLAIMS}")
+        return claims
 
 
 SCHEMA = Answer.model_json_schema()
@@ -211,16 +250,75 @@ class GenerationTruncated(Exception):
 class ProviderError(RuntimeError):
     """The provider gave no chat completion; `status` is that of a whole error response, if any.
 
-    `usage` is what the attempts before this one cost, None until the stage making them sets it.
+    Such a response also gives `code`, the one its error object names, and `retry_after`, the whole
+    seconds it asked to wait, each None when it gave none. `usage` is what the attempts before this
+    one cost, None until the stage making them sets it.
     """
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status: int | None = None,
+        code: str | None = None,
+        retry_after: int | None = None,
+    ):
         super().__init__(message)
-        self.status, self.usage = status, None
+        self.status, self.code, self.retry_after, self.usage = status, code, retry_after, None
 
 
-# The code of the 400 Groq answers every key of an organisation with once its spend limit is hit.
-SPEND_LIMIT = re.compile(r'"code"\s*:\s*"blocked_api_access"')
+def delay(headers: email.message.Message) -> int | None:
+    """The whole seconds an error response's Retry-After asks to wait, None if not in seconds."""
+    value = (headers.get("Retry-After") or "").strip()
+    return math.ceil(float(value)) if SECONDS.fullmatch(value) else None
+
+
+def refused(base_url: str, error: urllib.error.HTTPError) -> ProviderError:
+    """The ProviderError for a whole error response: its status, code, delay and opening text.
+
+    Up to ERROR_BYTES of the body are read, so a long message cannot push the code out of reach;
+    a body that breaks off sooner raises instead, since only a whole response lends its status.
+    """
+    body = error.read(ERROR_BYTES)
+    wanted = min(ERROR_BYTES, int(error.headers.get("Content-Length", len(body))))
+    if len(body) < wanted:
+        raise http.client.IncompleteRead(body, wanted - len(body)) from error
+    try:
+        code = json.loads(body)["error"]["code"]
+    except (ValueError, LookupError, TypeError):
+        code = None
+    return ProviderError(
+        f"{base_url} answered {error.code}: {body[:DETAIL_BYTES].decode(errors='replace')}",
+        error.code,
+        code if isinstance(code, str) else None,
+        delay(error.headers),
+    )
+
+
+def longest(body: Mapping[str, Any]) -> int:
+    """The most bytes a reply to `body` can take: each token its output limit allows, at most.
+
+    A body naming no limit leaves its reply unbounded, so it is refused.
+    """
+    limit = body.get("max_completion_tokens")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("a request must name its max_completion_tokens, which bounds its reply")
+    return limit * TOKEN_BYTES + REPLY_ALLOWANCE
+
+
+def within(base_url: str, response: http.client.HTTPResponse, most: int) -> bytes:
+    """`response`'s whole body, refused as soon as it shows itself longer than `most` bytes.
+
+    A longer length declared is refused unread, and a body with none is read only one byte past
+    the bound; a body that breaks off before its declared length raises IncompleteRead.
+    """
+    if response.length is not None and response.length > most:
+        raise ProviderError(f"{base_url} answered more than {most:,} bytes")
+    raw = response.read(most + 1)
+    if len(raw) > most:
+        raise ProviderError(f"{base_url} answered more than {most:,} bytes")
+    if response.length:
+        raise http.client.IncompleteRead(raw, response.length)
+    return raw
 
 
 Provider = Callable[[dict[str, Any]], Any]
@@ -376,8 +474,8 @@ class OpenAICompatible:
         """The chat completion for `body` as parsed JSON, or the body's text if it is not JSON.
 
         Each socket operation waits `timeout_s`, or TIMEOUT_S unless a caller sets one. Any failure
-        raises ProviderError. Only a whole error response, its status line, headers and the first
-        2,000 bytes of its body, gives it a status, and that response is its cause.
+        raises ProviderError. Only a whole error response gives it a status, code and delay, and
+        that response is its cause.
         """
         try:
             raw = self._answered(body, TIMEOUT_S if timeout_s is None else timeout_s)
@@ -395,7 +493,12 @@ class OpenAICompatible:
             return raw.decode(errors="replace")
 
     def _answered(self, body: Mapping[str, Any], timeout_s: float) -> bytes:
-        """The body of this endpoint's answer to `body`; an error status raises ProviderError."""
+        """The body of this endpoint's answer to `body`; an error status raises ProviderError.
+
+        The answer is read no further than `body`'s output limit lets a model write, so an endpoint
+        that is broken or hostile cannot have it read without end.
+        """
+        most = longest(body)
         sent = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps({"model": self.model, **body}).encode(),
@@ -408,7 +511,6 @@ class OpenAICompatible:
         )
         try:
             with send(OPENER, sent, timeout_s) as response:
-                return response.read()
+                return within(self.base_url, response, most)
         except urllib.error.HTTPError as error:
-            failure = f"{self.base_url} answered {error.code}: {error_detail(error)}"
-            raise ProviderError(failure, error.code) from error
+            raise refused(self.base_url, error) from error

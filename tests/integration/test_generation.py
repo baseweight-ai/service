@@ -191,6 +191,14 @@ def cut_off(status, headers):
 
 
 REJECTED = (400, b'{"error": {"message": "rejected"}}')
+# The least a request can ask: nothing, within an output limit, which every request must name.
+ASKED = {"messages": [], "max_completion_tokens": 1}
+
+
+def completion_of(size):
+    """A well-formed chat completion's body of exactly `size` bytes, padded with spaces."""
+    body = json.dumps(reply(WELL_FORMED)).encode()
+    return body[:-1] + b" " * (size - len(body)) + b"}"
 
 
 def test_the_static_prompt_and_schema_come_first_and_the_retrieved_chunks_last():
@@ -370,6 +378,17 @@ INVALID = {
     ),
     "an empty answer": reply({"answer": "", "claims": []}),
     "an answer with no word": reply({"answer": " . ", "claims": []}),
+    "an answer holding marker syntax": reply(
+        {"answer": f"{FORD} [c1]", "claims": [{"text": FORD, "source_id": "c1"}]}
+    ),
+    # Fullwidth brackets and letter fold to "[c1]", so a reader could take them for one.
+    "an answer holding fullwidth marker syntax": reply(
+        {"answer": f"{FORD} ［ｃ１］", "claims": [{"text": FORD, "source_id": "c1"}]}
+    ),
+    # Claims are counted as the reply lists them, so 17 of them are one past the cap of 16.
+    "more claims than the cap": reply(
+        {"answer": FORD, "claims": [{"text": FORD, "source_id": "c1"}] * 17}
+    ),
 }
 
 
@@ -380,6 +399,14 @@ def test_invalid_output_is_retried_once_with_the_same_request(invalid):
     assert provider.requests[0] == provider.requests[1]
     assert generation.bound.unmatched == generation.bound.unknown == ()
     assert len(generation.bound.citations) == 2
+
+
+def test_a_reply_may_make_as_many_claims_as_the_cap_allows():
+    # 16 claims, the cap; the copies of one claim bind as one citation, as repeats do.
+    generation, provider = ask(
+        reply({"answer": FORD, "claims": [{"text": FORD, "source_id": "c1"}] * 16})
+    )
+    assert (len(provider.requests), len(generation.bound.citations)) == (1, 1)
 
 
 @pytest.mark.parametrize("invalid", INVALID.values(), ids=INVALID.keys())
@@ -460,7 +487,7 @@ def test_the_provider_does_not_follow_a_redirect_that_would_carry_its_key_elsewh
 
         with serving(redirect) as base_url:
             with pytest.raises(ProviderError, match="302") as failed:
-                OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+                OpenAICompatible(base_url, "test-key", "fake")(ASKED)
     assert (failed.value.status, forwarded) == (302, [])
 
 
@@ -468,26 +495,58 @@ def test_the_provider_does_not_follow_a_redirect_that_would_carry_its_key_elsewh
 def test_a_whole_error_response_carries_its_status_and_stays_as_the_cause(status):
     with serving(erring(status)) as base_url:
         with pytest.raises(ProviderError, match=f"answered {status}: rejected$") as failed:
-            OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+            OpenAICompatible(base_url, "test-key", "fake")(ASKED)
     # The error response itself is the cause, so its headers, Retry-After among them, survive.
     assert (failed.value.status, failed.value.__cause__.headers["Retry-After"]) == (status, "7")
+    # Its delay is carried as a field, and a body that is not an error object names no code.
+    assert (failed.value.retry_after, failed.value.code) == (7, None)
 
 
-def test_an_error_body_is_read_no_further_than_the_message_keeps():
+def test_an_error_responses_code_is_read_however_long_the_message_before_it():
+    body = json.dumps({"error": {"message": "x" * 3000, "code": "blocked_api_access"}}).encode()
+    with serving(answering((400, body))) as base_url:
+        with pytest.raises(ProviderError) as failed:
+            OpenAICompatible(base_url, "test-key", "fake")(ASKED)
+    assert (failed.value.status, failed.value.code) == (400, "blocked_api_access")
+    # The text keeps the body's first 2,000 bytes, which the code comes after.
+    assert str(failed.value).endswith(f"answered 400: {body[:2000].decode()}")
+
+
+def test_an_error_body_is_read_no_further_than_its_first_64_kib():
     def flooding(handler):
         handler.rfile.read(int(handler.headers["Content-Length"]))
         handler.send_response(500)
         handler.send_header("Content-Length", "10000000")
         handler.end_headers()
-        # 3,000 of the 10,000,000 bytes announced, then the connection closes, so reading the
-        # whole body would fail where reading the first 2,000 bytes cannot.
-        handler.wfile.write(b"x" * 3000)
+        # 66,536 of the 10,000,000 bytes announced, then the connection closes, so reading the
+        # whole body would fail where reading its first 65,536 bytes cannot.
+        handler.wfile.write(b"x" * 66_536)
 
     with serving(flooding) as base_url:
         with pytest.raises(ProviderError) as failed:
-            OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+            OpenAICompatible(base_url, "test-key", "fake")(ASKED)
     assert failed.value.status == 500
     assert str(failed.value).endswith(f"answered 500: {'x' * 2000}")
+
+
+def test_a_reply_is_read_up_to_the_most_its_output_limit_can_make_and_refused_past_it():
+    # One token at the 192 bytes the dearest token takes, and 65,536 bytes for the rest of a
+    # completion: 65,728 bytes, so a reply of 65,728 bytes is read and one of 65,729 is not.
+    answers = (200, completion_of(65_728)), (200, completion_of(65_729))
+    with serving(answering(*answers)) as base_url:
+        provider = OpenAICompatible(base_url, "test-key", "fake")
+        assert provider(ASKED) == json.loads(completion_of(65_728))
+        with pytest.raises(ProviderError, match="more than 65,728 bytes") as failed:
+            provider(ASKED)
+    assert failed.value.status is None
+
+
+def test_a_request_naming_no_output_limit_is_refused_before_it_is_built(monkeypatch):
+    authorized, sent = recording(monkeypatch, "app.generation")
+    with pytest.raises(ProviderError, match="max_completion_tokens") as failed:
+        OpenAICompatible("http://127.0.0.1:9", "test-key", "fake")({"messages": []})
+    # Nothing would bound the reply, so no request is built or sent.
+    assert (failed.value.status, authorized, sent) == (None, [], [])
 
 
 @pytest.mark.parametrize(
@@ -503,7 +562,7 @@ def test_an_error_body_is_read_no_further_than_the_message_keeps():
 def test_a_failure_before_a_whole_response_arrives_carries_no_status(respond):
     with serving(respond) as base_url:
         with pytest.raises(ProviderError) as failed:
-            OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+            OpenAICompatible(base_url, "test-key", "fake")(ASKED)
     assert failed.value.status is None
 
 
@@ -514,7 +573,7 @@ def test_a_provider_that_never_answers_times_out_with_no_status(monkeypatch):
     with serving(lambda handler: released.wait(10)) as base_url:
         try:
             with pytest.raises(ProviderError) as failed:
-                OpenAICompatible(base_url, "test-key", "fake")({"messages": []})
+                OpenAICompatible(base_url, "test-key", "fake")(ASKED)
         finally:
             released.set()
     assert (failed.value.status, type(failed.value.__cause__)) == (None, TimeoutError)
@@ -531,7 +590,7 @@ def test_a_call_waits_the_timeout_it_is_given_and_generations_otherwise(monkeypa
     provider = OpenAICompatible("http://127.0.0.1:9", "test-key", "fake")
     for given in ({}, {"timeout_s": 1.25}):
         with pytest.raises(ProviderError):
-            provider({"messages": []}, **given)
+            provider(ASKED, **given)
     # Generation waits 60 s on each socket operation; a caller such as the rewrite can wait less.
     assert waited == [60.0, 1.25]
 
@@ -547,7 +606,7 @@ def test_a_call_waits_the_timeout_it_is_given_and_generations_otherwise(monkeypa
 )
 def test_a_request_that_cannot_be_sent_is_the_same_error_with_no_status(base_url, key, cause):
     with pytest.raises(ProviderError) as failed:
-        OpenAICompatible(base_url, key, "fake")({"messages": []})
+        OpenAICompatible(base_url, key, "fake")(ASKED)
     assert (failed.value.status, type(failed.value.__cause__)) == (None, cause)
     assert "test-key" not in str(failed.value)
 
@@ -589,7 +648,7 @@ def test_from_env_asks_the_named_model_at_the_shared_endpoint_with_the_shared_ke
         env = {"LLM_BASE_URL": f"{base_url}/v1", "LLM_API_KEY": "test-key", "LLM_MODEL": "gen"}
         for name, value in {**env, "JUDGE_MODEL": "judge"}.items():
             monkeypatch.setenv(name, value)
-        OpenAICompatible.from_env(*variables)({"messages": []})
+        OpenAICompatible.from_env(*variables)(ASKED)
     assert seen == [("/v1/chat/completions", "Bearer test-key", model)]
 
 
@@ -618,7 +677,7 @@ def test_from_env_refuses_a_base_url_that_is_not_https_before_a_request_holds_th
     monkeypatch.setenv("LLM_MODEL", "gen")
     authorized, sent = recording(monkeypatch, "app.generation")
     with pytest.raises(RuntimeError, match=f"^LLM_BASE_URL uses {scheme}, not https://"):
-        OpenAICompatible.from_env()({"messages": []})
+        OpenAICompatible.from_env()(ASKED)
     assert authorized == [] and sent == []
 
 
@@ -757,7 +816,7 @@ def test_the_key_goes_out_without_the_whitespace_around_it(monkeypatch, written)
             "LLM_MODEL": "m",
         }.items():
             monkeypatch.setenv(name, value)
-        OpenAICompatible.from_env()({"messages": []})
+        OpenAICompatible.from_env()(ASKED)
     assert [authorization for _, authorization, _ in seen] == ["Bearer test-key"]
 
 
@@ -766,7 +825,7 @@ def test_the_key_goes_out_without_the_whitespace_around_it(monkeypatch, written)
 )
 def test_a_key_the_header_layer_refuses_appears_in_no_error_or_anything_chained_to_it(key):
     with pytest.raises(ProviderError) as refused:
-        OpenAICompatible("http://127.0.0.1:9", key, "m")({"messages": []})
+        OpenAICompatible("http://127.0.0.1:9", key, "m")(ASKED)
     # Every error in the chain, however it was chained, is read for any part of the key.
     shown, error = "", refused.value
     while error is not None:

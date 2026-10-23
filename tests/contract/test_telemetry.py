@@ -40,6 +40,9 @@ ROWS = {
     retrieval.CORPUS: [(2, 9.0)],
     retrieval.READ: [(*FORDED, "Larkmoor"), (*MILLED, "Larkmoor")],
     retrieval.EXPORT: [("snap-1",)],
+    # Two search terms a query: larkmoor and grow in the question, age and ford in the sub-query,
+    # their other words being stop words.
+    retrieval.TERMS: lambda params: [(2,)] * len(params["queries"]),
 }
 # The question needs one search, so the rewrite adds none, and the reranker keeps 11 before 12.
 REWRITTEN = reply({"sub_queries": []}, GENERATOR, {"prompt_tokens": 450, "completion_tokens": 83})
@@ -111,7 +114,10 @@ def by_shape(handler):
 
 
 class Database:
-    """A connection answering each statement a turn sends with the rows `ROWS` holds for it."""
+    """A connection answering each statement a turn sends with the rows `ROWS` holds for it.
+
+    Rows that depend on what the statement is sent are held as a function of its parameters.
+    """
 
     def __init__(self):
         self.autocommit, self.row_factory = True, tuple_row
@@ -125,6 +131,7 @@ class Database:
     def execute(self, statement, params=None):
         text = statement.as_string() if isinstance(statement, sql.Composable) else statement
         rows = ROWS.get(text, [])
+        rows = rows(params) if callable(rows) else rows
         return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: rows[0] if rows else None)
 
     def close(self):

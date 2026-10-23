@@ -77,13 +77,16 @@ class FakeConnection:
     """A connection noting in `events`, under its `name`, each step it takes and its statements.
 
     It exports the snapshot snap-1, reads each chunk asked for as `hit` builds it, on a page titled
-    by its id, raises what `refusing` maps a step to, and its other statements return no rows.
+    by its id, counts the search terms `terms` maps a query to and one in any other, raises what
+    `refusing` maps a step to, and its other statements return no rows.
     """
 
-    def __init__(self, events=None, autocommit=True, row_factory=tuple_row, name="", refusing=()):
+    def __init__(
+        self, events=None, autocommit=True, row_factory=tuple_row, name="", refusing=(), terms=()
+    ):
         self.events, self.steps = [] if events is None else events, []
         self.autocommit, self.row_factory, self.isolation_level = autocommit, row_factory, None
-        self.name, self.refusing = name, dict(refusing)
+        self.name, self.refusing, self.terms = name, dict(refusing), dict(terms)
         self._note("connect")
 
     def _note(self, step):
@@ -104,11 +107,13 @@ class FakeConnection:
     def execute(self, query, params=None):
         text = query.as_string() if isinstance(query, sql.Composable) else query
         named = {retrieval.READ: "read", retrieval.EXPORT: "export", retrieval.LOCK: "lock"}
-        named[retrieval.LOCK_NOWAIT] = "lock nowait"
+        named |= {retrieval.LOCK_NOWAIT: "lock nowait", retrieval.TERMS: "terms"}
         imported = text.startswith("SET TRANSACTION SNAPSHOT")
         self._note(f"import {text.split()[-1]}" if imported else named.get(text, text.split()[0]))
         if text == retrieval.READ:
             rows = [(*astuple(hit(i))[:6], f"Page {i}") for i in params["ids"]]
+        elif text == retrieval.TERMS:
+            rows = [(self.terms.get(query, 1),) for query in params["queries"]]
         else:
             rows = [("snap-1",)] if text == retrieval.EXPORT else []
         return SimpleNamespace(fetchall=lambda: rows)
@@ -299,11 +304,11 @@ def test_retrieval_embeds_then_reads_under_its_lock_and_reranks_only_once_discon
         bm25=lambda conn, query, corpus, query_index: events.append("bm25") or arm(1),
         reranking=lambda candidates: events.append(("candidates", ids(candidates))),
     ).ranking
-    # No connection is open while the query is embedded or the candidates reranked. The one
-    # transaction takes its lock before any read, and reads the fused chunks whole last; they are
-    # handed out, in fused order, before the scorer is called with them.
+    # No connection is open while the query is embedded or the candidates reranked. The query's
+    # terms are counted first, then the one transaction takes its lock before any read, and reads
+    # the fused chunks whole last; they are handed out, in fused order, before the scorer is called.
     assert events == [
-        *("embed", "connect", "begin", "lock", "statistics", "dense", "bm25", "read"),
+        *("embed", "connect", "terms", "begin", "lock", "statistics", "dense", "bm25", "read"),
         *("commit", "close", ("candidates", [1, 2]), "rerank"),
     ]
     # Fused, chunk 1 leads with 1/61 + 1/62 against chunk 2's 1/61; reranked by id, 2 leads.
@@ -318,9 +323,11 @@ def test_bm25_alone_reads_its_ranking_whole_under_its_lock_and_embeds_nothing(mo
         statistics=lambda conn: events.append("statistics") or "corpus",
         bm25=lambda conn, query, corpus, query_index: events.append((query, corpus)) or arm(2, 1),
     )
-    # One connection reads the statistics and the arm under its lock, and the ranking whole last.
+    # One connection counts the query's terms, reads the statistics and the arm under its lock, and
+    # the ranking whole last.
     assert events == [
-        *("connect", "begin", "lock", "statistics", ("q", "corpus"), "read", "commit", "close")
+        *("connect", "terms", "begin", "lock", "statistics", ("q", "corpus"), "read", "commit"),
+        "close",
     ]
     assert [(h.chunk_id, h.title) for h in found.ranking] == [(2, "Page 2"), (1, "Page 1")]
     # It calls no other service, so it costs nothing.
@@ -373,7 +380,7 @@ def test_every_query_is_embedded_in_one_request_searched_by_both_arms_and_fused_
     # with its own vector or text under its index, and the rerank, with every connection closed,
     # takes the original query alone.
     assert embedder.asked == [["q", "s1", "s2"]]
-    leading = [*("connect", "begin", "lock", "export", "statistics")]
+    leading = [*("connect", "terms", "begin", "lock", "export", "statistics")]
     leading += [("dense", 0, [0.0, 1.0]), ("bm25", 0, "q", "corpus"), "read", "commit", "close"]
 
     def joined(i, text):
@@ -426,7 +433,7 @@ def test_an_arm_that_fails_still_closes_the_connection_and_nothing_is_reranked()
             bm25=failing,
             reranking=handed.append,
         )
-    assert (events, scorer.calls) == (["embed", "connect", "begin", "lock", "close"], [])
+    assert (events, scorer.calls) == (["embed", "connect", "terms", "begin", "lock", "close"], [])
     # No candidate was read, so none is handed out and no rerank call can have been made.
     assert handed == []
 
@@ -453,9 +460,59 @@ def test_a_lock_refused_to_the_later_connections_closes_every_connection_and_rer
     # A reingest queued behind the leading connection's lock refuses the others theirs, so the turn
     # fails: nothing is read or reranked, and every connection closes, the leading lock with it.
     later = ["connect", "begin", "import 'snap-1'", "lock nowait", "close"]
-    expected = [["connect", "begin", "lock", "export", "close"], later, later]
+    expected = [["connect", "terms", "begin", "lock", "export", "close"], later, later]
     assert sorted((c.steps for c in connections), key=repr) == sorted(expected, key=repr)
     assert scorer.calls == []
+
+
+def test_a_query_past_the_search_terms_it_may_hold_is_refused_before_anything_is_searched():
+    events, connections = [], []
+
+    def connect():
+        connections.append(FakeConnection(events, terms={"q": retrieval.MAX_TERMS + 1}))
+        return connections[-1]
+
+    with pytest.raises(retrieval.TooManyTerms):
+        retrieve(
+            "q",
+            sub_queries=["s1"],
+            connect=connect,
+            embedder=FakeEmbedder(events),
+            scorer=ByChunkId(),
+            statistics=lambda conn: events.append("statistics"),
+            dense=lambda conn, embedding, query_index: events.append("dense") or arm(1),
+            bm25=lambda conn, query, corpus, query_index: events.append("bm25") or arm(1),
+        )
+    # The count comes first on the first connection, so nothing is locked or searched, and every
+    # connection closes.
+    expected = [["connect", "terms", "close"], ["connect", "close"]]
+    assert sorted((c.steps for c in connections), key=repr) == sorted(expected, key=repr)
+    assert not {"statistics", "dense", "bm25"} & set(events)
+
+
+def test_a_sub_query_past_the_search_terms_it_may_hold_is_dropped_and_the_rest_searched():
+    connections, searched, fused = [], [], []
+
+    def connect():
+        connections.append(FakeConnection(terms={"s1": retrieval.MAX_TERMS + 1}))
+        return connections[-1]
+
+    retrieve(
+        "q",
+        sub_queries=["s1", "s2"],
+        connect=connect,
+        embedder=FakeEmbedder(),
+        scorer=ByChunkId(),
+        statistics=lambda conn: None,
+        dense=lambda conn, embedding, query_index: searched.append(query_index) or arm(1),
+        bm25=lambda conn, query, corpus, query_index: arm(2),
+        fuse=lambda rankings: fused.append(len(rankings)) or rrf(rankings),
+    )
+    # All three counted in one statement on the first connection; s1 is past the cap, so only the
+    # question and s2 are searched, four lists fuse, and s1's connection only opens and closes.
+    assert (sorted(searched), fused) == ([0, 2], [4])
+    assert sum(c.steps.count("terms") for c in connections) == 1
+    assert ["connect", "close"] in [c.steps for c in connections]
 
 
 def test_the_connections_open_and_every_querys_arms_run_at_once_in_the_retrieve_span(monkeypatch):

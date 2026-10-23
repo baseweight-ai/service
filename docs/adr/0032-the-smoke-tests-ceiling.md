@@ -16,6 +16,8 @@ Each call's input could be bounded by its model's context window, which the prov
 
 **Size.** This part came to 128 changed lines, under CLAUDE.md's limit of about 400, against about 240 projected: 107 in the smoke test and its tests and 21 in this ADR. Its tests hold whichever pipeline the service serves, so the next part need not change them.
 
+**Superseded in part.** ADR 0045 supersedes **Ceiling**: the smoke charges each chat the `charged_usd` its response reports, what the service's daily cap charged it, with no ceiling of its own. `CONTEXT_TOKENS` moved into `app/budget.py` with the readings above, and the cap counts each input at the smaller of its bytes and its model's window. A reply makes at most 16 claims.
+
 ## Consequences
 
 A run asks its second chat after an unreported first only if the cap admits twice that chat's ceiling, $0.50958336 for two citations under `hybrid` and $0.58486784 under `full`, so `CAP_USD` must be set to match; the dearest chat so far still stands in for the next, as before. A model the service is changed to run needs its window here, read from its provider's page, or an unreported chat on it stops the run. Groq says a Preview model may be discontinued at short notice, so the judge's entry can outlive the model it names. The next part serves `full`, which this ceiling already counts.

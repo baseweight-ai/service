@@ -1,22 +1,44 @@
-"""The service's own limits on /v1/chat: the daily spend cap and each client's hourly chats."""
+"""The service's limits: the daily cap, each client's hourly chats, and requests refused unread."""
 
+import email.message
+import io
+import json
+import math
+import time
+import urllib.error
 from datetime import UTC, datetime, timedelta
 from functools import partial
 
+import anyio
 import pytest
 from starlette.testclient import TestClient
 
-from app import api
+from app import api, db, retrieval
 from app.api import ceilings, create_app
-from app.budget import DAILY_CAP_USD, DailyCap, Limiter, Limits
+from app.budget import DAILY_CAP_USD, DailyCap, Limiter, Limits, completion
 from app.citations import bind, labelled
-from app.generation import Usage
+from app.generation import OpenAICompatible, Usage, generate
 from app.rewrite import Rewrite
 from app.verification import JudgeFailed
 from ingest.build_index import PROMPT_CHUNKS
-from tests.contract.fakes import HITS, ORIGIN, QUESTION, SETTINGS, Runs, Service
+from ingest.embed import EmbeddingFailed
+from tests.contract.fakes import (
+    GENERATOR,
+    HITS,
+    JUDGE,
+    ORIGIN,
+    QUESTION,
+    SETTINGS,
+    Runs,
+    Service,
+    client,
+    posted,
+)
 from tests.contract.test_errors import enveloped, logged, provider_error
 from tests.contract.test_service import SHA
+from tests.contract.test_telemetry import ANSWERS, REWRITTEN, ROWS, by_shape, chatted
+from tests.contract.test_telemetry import served as traced
+from tests.integration.test_generation import answering, reply, serving
 from tests.integration.test_index import Fake
 from tests.unit.test_budget import Clock
 
@@ -28,6 +50,13 @@ CITED = bind(Service.answer, Service.claims, labelled(PROMPTED)).citations
 MOST = ceilings(Service().stages())
 # What the fake's generation and verification report they cost.
 GENERATED, VERIFIED = 0.00027, 0.000528
+# The most of a request's body the service reads, 32 KiB.
+BOUND = 32_768
+ELSEWHERE = "https://elsewhere.example"
+PREFLIGHT = {
+    "Access-Control-Request-Method": "POST",
+    "Access-Control-Request-Headers": "content-type",
+}
 
 
 def served(service, cap_usd=DAILY_CAP_USD):
@@ -85,6 +114,255 @@ def test_a_spent_day_answers_503_without_counting_the_chat_against_the_clients_h
     assert [client.post("/v1/chat", json=QUESTION).status_code for _ in range(2)] == [200, 429]
 
 
+def test_the_hourly_limit_answers_429_with_retry_after_rounded_up_and_admits_at_the_hour():
+    clock = Clock(0.0)
+    limits = Limits(MOST, DailyCap(DAILY_CAP_USD, Clock(NOON)), Limiter(2, 3600.0, clock))
+    app = TestClient(create_app(SETTINGS, Service().stages(), limits))
+
+    def chat(at):
+        clock.now = at
+        response = app.post("/v1/chat", json=QUESTION)
+        return response.status_code, response.headers.get("Retry-After")
+
+    # Chats at 0 s and 1,000.5 s fill the hour. At 3,599.25 s the first is 0.75 s from leaving
+    # it, rounded up to 1. At 3,600 s it has left, so one more is admitted, and the next waits for
+    # the chat of 1,000.5 s, which leaves at 4,600.5 s, 1,000.5 s away, rounded up to 1,001.
+    assert [chat(at) for at in (0.0, 1000.5, 3599.25, 3600.0, 3600.0)] == [
+        (200, None),
+        (200, None),
+        (429, "1"),
+        (200, None),
+        (429, "1001"),
+    ]
+
+
+# The code Groq's error object names when an organisation's spend limit is reached.
+SPENT = "blocked_api_access"
+
+
+@pytest.mark.parametrize(
+    "status, body, answered",
+    [
+        # The code follows a message longer than the 2,000 bytes an error's text keeps.
+        (
+            400,
+            json.dumps({"error": {"message": "x" * 3000, "type": "invalid", "code": SPENT}}),
+            (503, "budget_exhausted"),
+        ),
+        (
+            403,
+            json.dumps({"error": {"message": "Blocked.", "code": SPENT}}),
+            (503, "budget_exhausted"),
+        ),
+        # Text that quotes the code is not an error object naming it.
+        (400, f'a proxy failed: "code": "{SPENT}" was not passed on', (502, "upstream_error")),
+    ],
+    ids=["after-a-long-message", "another-status", "only-quoted"],
+)
+def test_the_providers_spend_limit_is_503_budget_exhausted_by_its_code_not_its_text(
+    status, body, answered
+):
+    with serving(answering((status, body.encode()))) as url:
+        provider = OpenAICompatible(url, "key", GENERATOR)
+        enveloped(posted(Service(generate=generate, generator=provider)), *answered)
+
+
+def replies(*answers):
+    """A loopback responder answering each request with the next status, headers and body.
+
+    An answer of None sends nothing for a second, past the rerank's timeout in these tests.
+    """
+    pending = list(answers)
+
+    def respond(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        answer = pending.pop(0)
+        if answer is None:
+            time.sleep(1.0)
+            return
+        status, headers, body = answer
+        handler.send_response(status)
+        for name, value in headers:
+            handler.send_header(name, value)
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    return respond
+
+
+# The rewrite's answer, which keeps no sub-query, so that the turn goes on to retrieve.
+REWRITES = (200, (), json.dumps(REWRITTEN).encode())
+BUSY = [("Retry-After", "3")], b'{"detail": "Model busy, retry later"}'
+
+
+@pytest.mark.parametrize(
+    "reranked, status, code, wait",
+    [
+        ((429, *BUSY), 429, "rate_limited", "3"),
+        ((503, (), b'{"detail": "unavailable"}'), 502, "upstream_error", None),
+        # One score for the two candidates, which the scorer refuses.
+        ((200, (), b'{"scores": [0.9], "input_tokens": 300}'), 502, "upstream_error", None),
+        (None, 502, "upstream_error", None),
+    ],
+    ids=["rate-limited", "error-status", "refused-reply", "no-reply-in-time"],
+)
+def test_a_rerank_that_fails_is_its_providers_failure_not_the_services(
+    monkeypatch, reranked, status, code, wait
+):
+    monkeypatch.setattr(retrieval, "RERANK_TIMEOUT_S", 0.3)
+    response = chatted(monkeypatch, respond=replies(REWRITES, reranked))
+    enveloped(response, status, code)
+    assert response.headers.get("Retry-After") == wait
+
+
+def refused_for_load():
+    """The query embedding's 429 asking for 3 seconds, raised as the embedder raises one."""
+    received = email.message.Message()
+    received["Retry-After"] = "3"
+    url = "https://api.example.com/v1/openai/embeddings"
+    error = EmbeddingFailed(f"{url} answered 429: busy", status=429)
+    error.__cause__ = urllib.error.HTTPError(url, 429, "", received, io.BytesIO())
+    return error
+
+
+@pytest.mark.parametrize(
+    "raised, status, code, wait",
+    [
+        (refused_for_load(), 429, "rate_limited", "3"),
+        (EmbeddingFailed("answered 503: unavailable", status=503), 502, "upstream_error", None),
+        (EmbeddingFailed("a zero vector", refusal="zero_vector"), 502, "upstream_error", None),
+        (TimeoutError("timed out"), 502, "upstream_error", None),
+    ],
+    ids=["rate-limited", "error-status", "refused-reply", "no-reply-in-time"],
+)
+def test_a_query_embedding_that_fails_is_its_providers_failure_not_the_services(
+    monkeypatch, raised, status, code, wait
+):
+    def failing(self, texts):
+        raise raised
+
+    monkeypatch.setattr(Fake, "queries", failing)
+    response = chatted(monkeypatch, respond=replies(REWRITES))
+    enveloped(response, status, code)
+    assert response.headers.get("Retry-After") == wait
+
+
+def test_a_comparison_answers_a_failed_embedding_in_place_on_each_rung_that_embeds(monkeypatch):
+    def failing(self, texts):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(Fake, "queries", failing)
+    response = chatted(monkeypatch, respond=by_shape, route="/v1/compare")
+    assert response.status_code == 200
+    failed = {
+        rung["name"]: rung["error"] and rung["error"]["code"] for rung in response.json()["rungs"]
+    }
+    # closed_book and bm25 embed nothing, so they answer, while hybrid and full fail as the
+    # embedding provider's failure.
+    assert failed == {
+        "closed_book": None,
+        "bm25": None,
+        "hybrid": "upstream_error",
+        "full": "upstream_error",
+    }
+
+
+def test_a_chat_whose_query_holds_more_than_32_search_terms_is_refused_400_before_any_search(
+    monkeypatch,
+):
+    # The count is the database's, read first on the connection retrieval opens.
+    monkeypatch.setitem(ROWS, retrieval.TERMS, [(33,)])
+    response, spans = traced(monkeypatch)
+    assert enveloped(response, 400, "invalid_request") == "query: holds more than 32 search terms"
+    names = {span.name for span in spans}
+    # The rewrite and the query's embedding came before the count, and no search after it.
+    assert {"query.rewrite", "embed"} <= names
+    assert not {"retrieve.dense", "retrieve.bm25", "rerank", "generate"} & names
+
+
+def test_a_chat_whose_query_holds_32_search_terms_is_served(monkeypatch):
+    monkeypatch.setitem(ROWS, retrieval.TERMS, [(32,)])
+    assert chatted(monkeypatch).status_code == 200
+
+
+def test_a_sub_query_past_32_search_terms_is_dropped_and_the_turn_goes_on(monkeypatch):
+    split = reply({"sub_queries": ["age of the ford"]}, GENERATOR, REWRITTEN["usage"])
+    # The question's 2 terms and the sub-query's 33, counted in one statement.
+    monkeypatch.setitem(ROWS, retrieval.TERMS, [(2,), (33,)])
+    response, spans = traced(monkeypatch, answers=((200, json.dumps(split).encode()), *ANSWERS[1:]))
+    assert response.status_code == 200
+    arms = [s for s in spans if s.name in ("retrieve.dense", "retrieve.bm25")]
+    # Both arms searched the question, under its index of 0, and nothing searched the sub-query.
+    assert sorted(s.attributes["rag.query.index"] for s in arms) == [0, 0]
+
+
+def test_a_comparison_past_32_search_terms_is_refused_in_place_on_each_rung_that_searches(
+    monkeypatch,
+):
+    monkeypatch.setitem(ROWS, retrieval.TERMS, [(33,)])
+    response = chatted(monkeypatch, respond=by_shape, route="/v1/compare")
+    assert response.status_code == 200
+    rungs = response.json()["rungs"]
+    # closed_book searches nothing, so it answers.
+    assert {rung["name"]: rung["error"] and rung["error"]["code"] for rung in rungs} == {
+        "closed_book": None,
+        "bm25": "invalid_request",
+        "hybrid": "invalid_request",
+        "full": "invalid_request",
+    }
+
+
+@pytest.mark.db
+def test_search_terms_are_counted_as_bm25_counts_them():
+    within, past = (" ".join(f"w{i}" for i in range(n)) for n in (32, 33))
+    with retrieval.opened(db.connect) as conn:
+        # "w0" to "w32" are each a lexeme of its own, so 33 of them are one past the cap: a
+        # sub-query past it is dropped from those searched, and a question past it is refused.
+        assert retrieval.bounded(conn, [within, past, within]) == [0, 2]
+        with pytest.raises(retrieval.TooManyTerms):
+            retrieval.bounded(conn, [past, within])
+        # Stop words count for nothing, a hyphenated word counts as itself and each part, and
+        # "mills" stems to the mill already there: north-east, north, east and mill.
+        assert retrieval.terms(conn, ["the north-east of the mill and its mills"]) == [4]
+
+
+def flooding(size, declared):
+    """A loopback responder answering 200 with `size` bytes of spaces, declaring them if asked.
+
+    The body goes out 64 KiB at a time for as long as the client takes it, and `written` holds how
+    many bytes each request was sent before its client hung up or the body ended.
+    """
+    written = []
+
+    def respond(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        handler.send_response(200)
+        if declared:
+            handler.send_header("Content-Length", str(size))
+        handler.end_headers()
+        written.append(0)
+        try:
+            while written[-1] < size:
+                handler.wfile.write(b" " * 65_536)
+                written[-1] += 65_536
+        except OSError:
+            pass
+
+    return respond, written
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["unannounced", "declared"])
+def test_an_oversized_provider_response_is_refused_before_it_is_read_whole(declared):
+    # Generation asks for at most 4,096 tokens, so a reply is bounded at 4,096 x 192 + 65,536 =
+    # 851,968 bytes. A body of 32 MiB is refused once, not retried, and the client hangs up before
+    # the server has sent it all.
+    respond, written = flooding(32 * 2**20, declared)
+    with serving(respond) as url:
+        provider = OpenAICompatible(url, "key", GENERATOR)
+        enveloped(posted(Service(generate=generate, generator=provider)), 502, "upstream_error")
+    assert len(written) == 1 and written[0] < 32 * 2**20
+
+
 def test_meta_reports_each_clients_hourly_chats_as_the_limit_enforced():
     _, client = guarded(Service(), per_hour=7)
     assert client.get("/v1/meta").json()["limits"]["max_turns_per_hour"] == 7
@@ -123,8 +401,10 @@ def test_an_answered_chat_is_charged_each_calls_cost_and_an_unreported_one_its_c
     changes, charged
 ):
     cap, client = served(Service(**changes))
-    assert client.post("/v1/chat", json=QUESTION).status_code == 200
+    response = client.post("/v1/chat", json=QUESTION)
+    assert response.status_code == 200
     assert cap.spent() == pytest.approx(charged)
+    assert response.json()["charged_usd"] == pytest.approx(charged)
 
 
 def priced_refusal():
@@ -144,7 +424,12 @@ def priced_refusal():
         # Retrieval failed before any candidate was read, so no rerank: its embedding alone.
         ({"retrieve": RuntimeError("the arms failed")}, 500, MOST.retrieval([QUERY])),
         # The rerank itself failed, after its candidates were handed to the turn: their bytes.
-        ({"rerank": TimeoutError("no reply")}, 500, MOST.retrieval([QUERY], HITS)),
+        # Marked as the real rerank marks a failure, it is its provider's.
+        (
+            {"rerank": retrieval.marked(TimeoutError("no reply"), "reranking")},
+            502,
+            MOST.retrieval([QUERY], HITS),
+        ),
     ],
     ids=["judge", "refused", "retrieval", "rerank"],
 )
@@ -154,6 +439,41 @@ def test_a_failed_chat_is_charged_what_it_spent_up_to_and_in_the_stage_that_fail
     cap, client = served(Service(fails=fails))
     assert client.post("/v1/chat", json=QUESTION).status_code == status
     assert cap.spent() == pytest.approx(charged)
+
+
+def test_each_rung_reports_what_the_cap_charged_it_a_failed_rung_included():
+    cap, client = served(Service(fails={"fused": RuntimeError("the arms failed")}))
+    rungs = client.post("/v1/compare", json=QUESTION).json()["rungs"]
+    charged = {rung["name"]: rung["charged_usd"] for rung in rungs}
+    # closed_book's generation reported $0.000123, and bm25's and full's answers $0.00027 and
+    # $0.000528, their searches nothing. hybrid's failed before any candidate was read, so it is
+    # charged its embedding's ceiling: the query's 41 bytes and an end-of-text token, 42 tokens at
+    # $0.010 per million, $0.00000042.
+    each = {"closed_book": 0.000123, "bm25": 0.000798, "hybrid": 0.00000042, "full": 0.000798}
+    assert charged == pytest.approx(each)
+    assert cap.spent() == pytest.approx(sum(each.values()))
+
+
+def test_a_charge_with_no_bound_is_reported_as_null():
+    # The judge's model has no price on record, so a verification of unknown cost has no ceiling.
+    cap, client = served(Service(judge=Runs("unlisted/judge"), verified_usage=UNKNOWN))
+    assert client.post("/v1/chat", json=QUESTION).json()["charged_usd"] is None
+    assert cap.spent() == math.inf
+
+
+def test_a_call_is_bounded_by_the_smaller_of_its_bytes_and_its_models_context_window():
+    def asked(size):
+        return {"messages": [{"role": "user", "content": "a" * size}], "max_completion_tokens": 64}
+
+    # The judge's window is 131,072 tokens, so a request of that many bytes or more reads that
+    # many at $0.80 per million, $0.1048576, beside 64 written at $4.00, $0.000256: $0.1051136.
+    assert completion(JUDGE, asked(131_072)) == pytest.approx(0.1051136)
+    assert completion(JUDGE, asked(524_288)) == pytest.approx(0.1051136)
+    # A byte fewer is read a token a byte: 131,071 x $0.80 per million + $0.000256, $0.1051128.
+    assert completion(JUDGE, asked(131_071)) == pytest.approx(0.1051128)
+    # An embedded text and a reranked pair each read at most their models' 32,768 tokens: a query
+    # of 40,000 bytes and its one pair, 65,536 tokens at $0.010 per million.
+    assert MOST.retrieval(["a" * 40_000], HITS[:1]) == pytest.approx(0.00065536)
 
 
 def test_the_service_refuses_to_start_on_a_model_whose_spend_the_cap_cannot_bound(monkeypatch):
@@ -168,3 +488,112 @@ def test_the_service_refuses_to_start_on_a_model_whose_spend_the_cap_cannot_boun
         launch()
     # Refused before the startup probe's paid call.
     assert probed == []
+
+
+@pytest.mark.parametrize(
+    "method, path, headers",
+    [("options", "/v1/chat", PREFLIGHT), ("post", "/v1/chat", {}), ("get", "/v1/meta", {})],
+    ids=["preflight", "chat", "meta"],
+)
+def test_an_unlisted_origin_is_refused_403_with_the_envelope_and_nothing_run(
+    method, path, headers, caplog
+):
+    service = Service()
+    sent = {"json": QUESTION} if method == "post" else {}
+    response = getattr(client(service), method)(
+        path, headers={"Origin": ELSEWHERE, **headers}, **sent
+    )
+    enveloped(response, 403, "invalid_request")
+    # No origin is allowed, so a browser keeps even the refusal from the page that asked, and the
+    # connection closes rather than carry on reading a body nothing will read.
+    assert "access-control-allow-origin" not in response.headers
+    assert response.headers["connection"] == "close"
+    assert service.rewrites == []
+    assert logged(caplog) == []
+
+
+def test_a_listed_origins_preflight_is_still_allowed():
+    response = client(Service()).options("/v1/chat", headers={"Origin": ORIGIN, **PREFLIGHT})
+    assert (response.status_code, response.headers["access-control-allow-origin"]) == (200, ORIGIN)
+
+
+def padded(size):
+    """A valid chat request of exactly `size` bytes: the question, then whitespace JSON allows."""
+    opened = json.dumps(QUESTION).encode()[:-1]
+    return opened + b" " * (size - len(opened) - 1) + b"}"
+
+
+def posted_in(chunks, declared=None):
+    """The status, headers and body of a chat posted in `chunks`, and how many the app asked for.
+
+    Each chunk is handed over only when the app asks for more of the body, so the count shows how
+    far into the body the app read before it answered. `declared` is the length the request states.
+    """
+    service, pending, sent = Service(), list(chunks), []
+
+    async def receive():
+        if not pending:
+            return {"type": "http.disconnect"}
+        return {"type": "http.request", "body": pending.pop(0), "more_body": len(pending) > 0}
+
+    async def send(message):
+        sent.append(message)
+
+    headers = [(b"content-type", b"application/json")]
+    if declared is not None:
+        headers.append((b"content-length", str(declared).encode()))
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat",
+        "raw_path": b"/v1/chat",
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+    anyio.run(create_app(SETTINGS, service.stages()), scope, receive, send)
+    [start] = [message for message in sent if message["type"] == "http.response.start"]
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    headers = {name.decode(): value.decode() for name, value in start["headers"]}
+    return start["status"], headers, json.loads(body), len(chunks) - len(pending), service
+
+
+def test_a_request_declaring_a_body_past_the_bound_is_refused_413_before_any_of_it_is_read():
+    body = padded(BOUND + 1)
+    status, headers, reply, read, service = posted_in([body], declared=len(body))
+    assert (status, reply["error"]["code"], read) == (413, "invalid_request", 0)
+    assert (headers["connection"], service.rewrites) == ("close", [])
+
+
+def test_a_body_sent_without_a_length_is_refused_413_as_soon_as_it_passes_the_bound():
+    body = padded(4 * BOUND)
+    chunks = [body[at : at + 4096] for at in range(0, len(body), 4096)]
+    status, headers, reply, read, service = posted_in(chunks)
+    # Eight chunks of 4,096 bytes reach the bound of 32,768 and the ninth passes it, so the body
+    # is refused at the ninth of its 32 chunks, with no stage run.
+    assert (status, reply["error"]["code"], read) == (413, "invalid_request", 9)
+    assert (headers["connection"], service.rewrites) == ("close", [])
+
+
+def test_a_request_of_exactly_the_bound_is_served():
+    body = padded(BOUND)
+    status, _, _, read, service = posted_in([body], declared=len(body))
+    assert (status, read, len(service.rewrites)) == (200, 1, 1)
+
+
+def test_the_longest_request_the_schema_allows_written_compactly_is_within_the_bound():
+    # 2,000 query characters and 128 of session id outside the BMP, each escaped as a 12-byte
+    # surrogate pair: 24,000 + 1,536 bytes, and with the keys, quotes, colons, commas, braces and
+    # top_k's one digit 38 more, 25,574 in all.
+    longest = {"query": "\U0001f600" * 2000, "session_id": "\U0001f600" * 128, "top_k": 8}
+    body = json.dumps(longest, separators=(",", ":")).encode()
+    assert len(body) == 25_574 <= BOUND
+    response = client(Service()).post(
+        "/v1/chat", content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 200

@@ -18,6 +18,8 @@ The rewrite's timeout could be a parameter of each call on the generator's own o
 
 **Paid smoke.** On 2026-10-19 `test_a_real_rewrite_is_answered_under_the_strict_schema` sent the committed set's first question to `openai/gpt-oss-120b` on Groq, waiting 60 s rather than 1.25 s, since it checks the schema rather than the latency. The reply was valid under the strict schema and held no sub-query, the question asking for one fact, and Groq counted 450 input and 83 output tokens, $0.0001173 at the listed prices. That shows the schema accepted and the checks passed, not that questions decompose, which the next part's measurement over many questions shows.
 
+**Superseded in part.** ADR 0041 supersedes the test of the spend limit in **One call**: the rewrite reads it, as the API does, from the code a whole error response's error object names, whatever its status, and `SPEND_LIMIT` is that code, not a pattern matched in the message.
+
 **Size.** This part came to 229 changed lines, under CLAUDE.md's limit of about 400, against 330 projected at the ratio part 1 measured: 70 in code, 134 in tests and 25 in this ADR.
 
 ## Consequences

@@ -125,7 +125,7 @@
             }
           },
           "502": {
-            "description": "upstream_error: the generator, the judge or their provider failed",
+            "description": "upstream_error: the generator, the judge, the embedder, the reranker or their provider failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -324,6 +324,17 @@
           "latency_ms": {
             "type": "integer",
             "title": "Latency Ms"
+          },
+          "charged_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Charged Usd"
           }
         },
         "type": "object",
@@ -719,6 +730,17 @@
                 "type": "null"
               }
             ]
+          },
+          "charged_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Charged Usd"
           }
         },
         "type": "object",

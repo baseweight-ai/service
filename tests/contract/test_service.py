@@ -8,6 +8,7 @@ from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 
+import anyio
 import numpy as np
 import pytest
 from fastapi import FastAPI
@@ -20,7 +21,7 @@ from app.db import Index
 from app.retrieval import RERANKER_MODEL
 from ingest.embed import EmbeddingFailed
 from ingest.run_ingest import INSERT_DOCUMENT
-from tests.contract.fakes import Connection, Service
+from tests.contract.fakes import QUESTION, SETTINGS, Connection, Service
 from tests.contract.test_errors import logged
 from tests.integration.test_index import Fake, embedding_recipe, index_recipe, sha, unit
 from tests.integration.test_retrieval import restamp, temporary, write
@@ -214,6 +215,38 @@ def test_health_reads_the_index_again_only_once_the_snapshot_has_moved(environme
     conn.snapshot, conn.index = "12:12:", ("v2", 3, 5)
     assert index(conn) == Index("v2", 3, 5)
     assert conn.statements == [db.SNAPSHOT, db.INDEX, db.SNAPSHOT, db.SNAPSHOT, db.INDEX]
+
+
+def one_default_thread():
+    """Leave the running event loop one default thread, the kind every turn runs on."""
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+
+
+def test_health_answers_while_the_one_thread_turns_share_is_held_by_a_turn():
+    held, released, probed = threading.Event(), threading.Event(), []
+
+    def rewrite(query, generator):
+        held.set()
+        released.wait(HELD_S)
+        return Service.rewritten
+
+    app = create_app(SETTINGS, Service(rewrite=rewrite).stages())
+    with TestClient(app) as client:
+        client.portal.call(one_default_thread)
+        chat = threading.Thread(target=client.post, args=("/v1/chat",), kwargs={"json": QUESTION})
+        probe = threading.Thread(target=lambda: probed.append(client.get("/v1/health").status_code))
+        chat.start()
+        try:
+            held.wait(HELD_S)
+            probe.start()
+            probe.join(GRACE_S)
+            while_held = list(probed)
+        finally:
+            released.set()
+            chat.join(HELD_S)
+            probe.join(HELD_S)
+    # The probe was answered while the turn held the only thread turns may take.
+    assert while_held == [200]
 
 
 @pytest.mark.db

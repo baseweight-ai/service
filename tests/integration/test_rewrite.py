@@ -225,6 +225,7 @@ def test_each_failure_the_rewrite_survives_falls_back_to_the_query_alone(answer,
         ProviderError(
             'https://llm.example/v1 answered 400: {"error": {"code": "blocked_api_access"}}',
             400,
+            "blocked_api_access",
         ),
     ],
     ids=["rate-limit", "spend-limit"],

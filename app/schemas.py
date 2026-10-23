@@ -66,6 +66,8 @@ class ChatResponse(Body):
     index_version: str
     usage: Usage
     latency_ms: int
+    # What the daily cap charged the turn, an unreported cost at its most; null with no bound.
+    charged_usd: float | None = None
 
 
 class CompareRequest(Body):
@@ -157,6 +159,8 @@ class Rung(Body):
     latency_ms: int
     usage: Usage
     error: Error | None
+    # What the daily cap charged the rung, a failed one too; null with no bound.
+    charged_usd: float | None = None
 
 
 class CompareResponse(Body):

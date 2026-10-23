@@ -2,8 +2,8 @@
 
 A call whose cost went unreported is counted at the most it could have cost, since a cap that
 counted it as nothing would let an unpriced spend through unseen: the text the service sent it,
-read a token to a byte, and its output limit written. The counts live in this process, so a
-restart starts them again.
+read a token to a byte up to its model's context window, and its output limit written. The counts
+live in this process, so a restart starts them again.
 """
 
 import math
@@ -37,6 +37,14 @@ HOUR_S = 3600.0
 # The tokens DeepInfra's reranker billed for one one-byte candidate beside a one-byte query, on
 # 2026-10-20: the template it wraps every pair in, with a token over for each of the two texts.
 RERANK_PAIR_TOKENS = 74
+# Each model's context window in tokens, as Groq's model pages and DeepInfra's model records gave
+# them on 2026-10-20. A provider bills no input past its model's window, whatever it is sent.
+CONTEXT_TOKENS = {
+    "openai/gpt-oss-120b": 131_072,
+    "qwen/qwen3.8-27b": 131_072,
+    "Qwen/Qwen3-Embedding-0.6B": 32_768,
+    "Qwen/Qwen3-Reranker-0.6B": 32_768,
+}
 
 
 def _summed(*costs: float | None) -> float | None:
@@ -47,6 +55,11 @@ def _summed(*costs: float | None) -> float | None:
 def _bytes(text: str) -> int:
     """The UTF-8 bytes of `text`."""
     return len(text.encode())
+
+
+def _read(model: str, size: int) -> int:
+    """The tokens one input of `size` bytes to `model` can bill: no more than its window holds."""
+    return min(size, CONTEXT_TOKENS.get(model, size))
 
 
 def sent(body: Mapping[str, Any]) -> int:
@@ -65,7 +78,7 @@ def completion(model: str, body: Mapping[str, Any]) -> float | None:
     price = generation.PRICES.get(model)
     if price is None:
         return None
-    return sent(body) * price.input + body["max_completion_tokens"] * price.output
+    return _read(model, sent(body)) * price.input + body["max_completion_tokens"] * price.output
 
 
 @dataclass(frozen=True)
@@ -91,16 +104,22 @@ class Ceilings:
         """The embedding of `queries`, and the rerank of `ranking` once it has been read.
 
         Each query is read behind the embedder's prompt with an end-of-text token, and each
-        candidate beside the first query in the reranker's template. Without a ranking no rerank
-        call was made, since retrieval reads its candidates before it reranks them.
+        candidate beside the first query in the reranker's template, each up to its model's
+        window. Without a ranking no rerank call was made, since retrieval reads its candidates
+        before it reranks them.
         """
-        texts = sum(_bytes(self.query_prompt + query) + 1 for query in queries)
+        texts = sum(
+            _read(self.embedding, _bytes(self.query_prompt + query) + 1) for query in queries
+        )
         embedded = (
             None if (price := EMBEDDING_PRICES.get(self.embedding)) is None else texts * price
         )
         if ranking is None:
             return embedded
-        pairs = sum(RERANK_PAIR_TOKENS + _bytes(queries[0]) + _bytes(hit.text) for hit in ranking)
+        pairs = sum(
+            _read(self.reranker, RERANK_PAIR_TOKENS + _bytes(queries[0]) + _bytes(hit.text))
+            for hit in ranking
+        )
         reranked = None if (price := RERANKER_PRICES.get(self.reranker)) is None else pairs * price
         return _summed(embedded, reranked)
 
@@ -245,6 +264,10 @@ class Tab:
 
     def __init__(self) -> None:
         self.usd = 0.0
+
+    def charged(self) -> float | None:
+        """What the request has been charged so far, None where a cost had no bound."""
+        return self.usd if math.isfinite(self.usd) else None
 
     @contextmanager
     def stage(self, ceiling: float | None) -> Iterator[Bill]:

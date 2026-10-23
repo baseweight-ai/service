@@ -1,8 +1,8 @@
 """Exercise every route of the API running at a URL, stopping paid requests at a spend cap.
 
 Run as `python -m tests.contract.smoke URL QUESTIONS CAP_USD`. Each body is checked against the
-contract's own models. Two chats and a comparison are asked, each charged what it reported or else
-the most it could have cost, rung by rung for the comparison, and none is asked once a charge is
+contract's own models. Two chats and a comparison are asked, each charged what the service's daily
+cap reports it charged, rung by rung for the comparison, and none is asked once a charge is
 unbounded or could pass the cap; one not asked, or a rung that failed, fails the run.
 """
 
@@ -13,14 +13,13 @@ import math
 import sys
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, get_args
 
 from pydantic import BaseModel, ValidationError
 
-from app import generation, retrieval, rewrite, schemas, verification
-from ingest.build_index import RERANK_CANDIDATES
+from app import schemas
 from tests.contract.fakes import GOLDEN
 
 TIMEOUT_S = 300.0
@@ -31,15 +30,6 @@ HEALTH = (
 CHAT = "model index_version latency_ms trace_id citation_supported_ratio usage"
 # The rungs a comparison answers with, as the contract names them.
 RUNGS = get_args(schemas.Rung.model_fields["name"].annotation)
-# Each model's context window in tokens, which bounds what one request to it can read, as Groq's
-# model pages and DeepInfra's model records gave them on 2026-10-20. A model missing here has no
-# bound, so a chat on it whose cost went unreported stops the run.
-CONTEXT_TOKENS = {
-    "openai/gpt-oss-120b": 131_072,
-    "qwen/qwen3.8-27b": 131_072,
-    "Qwen/Qwen3-Embedding-0.6B": 32_768,
-    "Qwen/Qwen3-Reranker-0.6B": 32_768,
-}
 
 
 def parsed(raw: bytes) -> Any:
@@ -99,67 +89,6 @@ def two_questions(path: Path) -> list[str] | None:
     except (OSError, ValueError, LookupError, TypeError):
         return None
     return found if len(found) == 2 and all(isinstance(q, str) for q in found) else None
-
-
-def _written(model: str, tokens: int) -> float | None:
-    """The most one completion by `model` bills: its whole context read and `tokens` written."""
-    price, window = generation.PRICES.get(model), CONTEXT_TOKENS.get(model)
-    if price is None or window is None:
-        return None
-    return window * price.input + tokens * price.output
-
-
-def _read(model: str, prices: Mapping[str, float], texts: int) -> float | None:
-    """The most one call by `model` bills for reading `texts` inputs, each its context long."""
-    price, window = prices.get(model), CONTEXT_TOKENS.get(model)
-    return None if price is None or window is None else texts * window * price
-
-
-def _answering(models: Mapping[str, str], citations: list) -> list[float | None]:
-    """The most each call of an answer bills: generation's attempts and a judge call a citation."""
-    return [
-        *[_written(models["generator"], generation.MAX_OUTPUT_TOKENS)] * generation.ATTEMPTS,
-        *[_written(models["judge"], verification.MAX_OUTPUT_TOKENS)] * len(citations),
-    ]
-
-
-def ceiling(meta: dict | None, answer: dict) -> float | None:
-    """The most the chat that gave `answer` could have cost, None if a call of it has no bound.
-
-    It counts the calls `meta` says the service makes: generation's attempts, a judge call for each
-    citation, the query's embedding, the rewrite and its sub-queries under `full`, and the rerank.
-    """
-    if meta is None:
-        return None
-    models = {role: model["id"] for role, model in meta["models"].items()}
-    full = meta["pipeline"] == "full"
-    texts = 1 + (rewrite.MAX_SUB_QUERIES if full else 0)
-    calls = [
-        *_answering(models, answer["citations"]),
-        _read(models["embedding"], retrieval.EMBEDDING_PRICES, texts),
-    ]
-    if full:
-        calls.append(_written(models["generator"], rewrite.MAX_OUTPUT_TOKENS))
-    if "reranker" in models:
-        calls.append(_read(models["reranker"], retrieval.RERANKER_PRICES, RERANK_CANDIDATES))
-    return None if None in calls else sum(calls)
-
-
-def rung_ceiling(meta: dict | None, rung: dict) -> float | None:
-    """The most a comparison's `rung` could have cost, None if it failed or a call has no bound.
-
-    `full` is the chat's pipeline; `hybrid` embeds the query alone before answering, and `bm25`
-    searches with no call at all. A rung that failed lists no citations to count judge calls by.
-    """
-    if meta is None or rung["error"] is not None:
-        return None
-    if rung["name"] == "full":
-        return ceiling(meta, rung)
-    models = {role: model["id"] for role, model in meta["models"].items()}
-    calls = _answering(models, rung["citations"])
-    if rung["name"] == "hybrid":
-        calls.append(_read(models["embedding"], retrieval.EMBEDDING_PRICES, 1))
-    return None if None in calls else sum(calls)
 
 
 def main(
@@ -226,10 +155,9 @@ def main(
         body = {"query": question, **options}
         answer = asked("POST", "/v1/chat", 200, schemas.ChatResponse, body)
         costs.append(answer["usage"]["cost_usd"] if answer else None)
-        # The cap is a guard, so a cost the API could not report is charged the most the chat
-        # could have cost; a chat with no answer to bound it by has no charge at all.
-        unreported = answer is not None and costs[-1] is None
-        charged.append(ceiling(meta, answer) if unreported else costs[-1])
+        # The cap is a guard, so a chat is charged what the service's cap charged it, an
+        # unreported cost at its most; a chat with no answer reports no charge at all.
+        charged.append(answer["charged_usd"] if answer else None)
         if answer is None:
             continue
         print(head("POST", "/v1/chat", 200) + f"question {n} of {questions.name} {options}")
@@ -254,7 +182,7 @@ def main(
         compared = asked("POST", "/v1/compare", 200, schemas.CompareResponse, body)
         rungs = compared["rungs"] if compared else []
         reported = [rung["usage"]["cost_usd"] for rung in rungs]
-        each = [rung_ceiling(meta, r) if c is None else c for r, c in zip(rungs, reported)]
+        each = [rung["charged_usd"] for rung in rungs]
         costs.append(None if not rungs or None in reported else sum(reported))
         charged.append(None if not rungs or None in each else sum(each))
     if compared:

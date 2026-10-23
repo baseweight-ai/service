@@ -2,6 +2,7 @@
 
 import email.message
 import gzip
+import io
 import json
 import re
 import urllib.error
@@ -21,11 +22,12 @@ from app.generation import (
     ProviderError,
     Usage,
     generate,
+    refused,
 )
 from app.rewrite import rewrite
 from app.verification import JudgeFailed, JudgeTruncated
 from tests.contract.fakes import HITS, ORIGIN, QUESTION, SETTINGS, Service, client, posted
-from tests.integration.test_generation import serving
+from tests.integration.test_generation import FORD, WELL_FORMED, answering, reply, serving
 from tests.unit.test_rrf import capture
 
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
@@ -57,8 +59,10 @@ def provider_error(status, body, headers=()):
     for name, value in headers:
         received[name] = value
     url = "https://llm.example/v1"
-    error = ProviderError(f"{url} answered {status}: {body}", status)
-    error.__cause__ = urllib.error.HTTPError(f"{url}/chat/completions", status, "", received, None)
+    sent = io.BytesIO(body.encode())
+    cause = urllib.error.HTTPError(f"{url}/chat/completions", status, "", received, sent)
+    error = refused(url, cause)
+    error.__cause__ = cause
     return error
 
 
@@ -144,7 +148,8 @@ def test_an_invalid_request_names_the_field_and_never_echoes_the_value():
 
 
 def test_an_invalid_request_echoes_no_field_the_schema_does_not_name():
-    unknown = {f"{SECRET}-{i}": 1 for i in range(1000)}
+    # About 19 KB of keys, inside the body's bound, so that validation is what refuses them.
+    unknown = {f"{SECRET}-{i}": 1 for i in range(500)}
     response = posted(Service(), {"query": "q", **unknown})
     message = enveloped(response, 400, "invalid_request")
     assert message == "unknown field: Extra inputs are not permitted"
@@ -241,6 +246,8 @@ def test_a_provider_error_through_the_real_client_keeps_its_meaning(
     [
         (429, {"error": {"message": SECRET}}, [("Retry-After", "3")], 429, "rate_limited"),
         (400, {"error": SPENT}, (), 503, "budget_exhausted"),
+        # The code follows a message longer than the 2,000 bytes an error's text keeps.
+        (400, {"error": {**SPENT, "message": "x" * 3000}}, (), 503, "budget_exhausted"),
     ],
 )
 def test_the_rewrites_rate_limit_and_spend_limit_fail_the_turn_as_generations_do(
@@ -272,14 +279,20 @@ def test_a_generator_judge_or_provider_failure_is_an_upstream_error_never_an_ans
     enveloped(posted(service), 502, "upstream_error")
 
 
+MARKED = {"answer": f"{FORD} [c1]", "claims": [{"text": FORD, "source_id": "c1"}]}
+
+
 @pytest.mark.parametrize(
-    "answer", ["Larkmoor grew up around a ford [c1].", "Larkmoor grew up around a ford ［ｃ１］."]
+    "retried, status, judged", [(MARKED, 502, 0), (WELL_FORMED, 200, 1)], ids=["twice", "once"]
 )
-def test_an_answer_already_holding_marker_syntax_is_refused_before_it_is_judged(answer):
-    # The fullwidth brackets and letter fold to "[c1]", so a reader could take them for one.
-    service = Service(answer=answer, claims=((answer, "c1"),))
-    enveloped(posted(service), 502, "upstream_error")
-    assert service.judged == []
+def test_an_answer_holding_marker_syntax_is_retried_and_never_reaches_the_judge(
+    retried, status, judged
+):
+    answers = [(200, json.dumps(reply(answer)).encode()) for answer in (MARKED, retried)]
+    with serving(answering(*answers)) as url:
+        service = Service(generate=generate, generator=OpenAICompatible(url, "key", "fake"))
+        response = posted(service)
+    assert (response.status_code, len(service.judged)) == (status, judged)
 
 
 def test_an_unexpected_failure_is_internal_and_says_nothing_of_it():
