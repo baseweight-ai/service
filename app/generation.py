@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from opentelemetry import trace
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app import telemetry
 from app.citations import WORD, Bound, bind, labelled
@@ -174,15 +174,26 @@ class Completion(BaseModel):
 class Cached(BaseModel):
     """The details of a prompt's tokens, of which only the cached count is read."""
 
-    cached_tokens: int | None = None
+    cached_tokens: int | None = Field(default=None, ge=0)
 
 
 class Counts(BaseModel):
-    """A chat completion's token counts as the provider reports them."""
+    """A chat completion's token counts as the provider reports them, refused if none could be.
 
-    prompt_tokens: int | None = None
-    completion_tokens: int | None = None
+    A count below zero, or more tokens cached than read, would price below zero, which a cap
+    would take as money returned.
+    """
+
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    completion_tokens: int | None = Field(default=None, ge=0)
     prompt_tokens_details: Cached | None = None
+
+    @model_validator(mode="after")
+    def _cached_within_read(self) -> "Counts":
+        cached = (self.prompt_tokens_details or Cached()).cached_tokens
+        if None not in (cached, self.prompt_tokens) and cached > self.prompt_tokens:
+            raise ValueError("more prompt tokens cached than read")
+        return self
 
 
 class Billed(BaseModel):

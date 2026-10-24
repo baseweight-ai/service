@@ -1,6 +1,5 @@
 """The hosted reranker: what it sends and accepts back, what its span records, and how it fails."""
 
-import io
 import json
 import math
 import threading
@@ -11,8 +10,9 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from app import retrieval
 from app.retrieval import RERANKER_MODEL, Reranker, RerankFailed, rerank
+from tests.contract.test_limits import flooding
 from tests.integration.test_generation import answering, serving
-from tests.unit.test_embed import unproxied
+from tests.unit.test_embed import Undeclared, unproxied
 from tests.unit.test_kilt_pipeline import example
 from tests.unit.test_rrf import capture, hit
 
@@ -92,6 +92,17 @@ def test_a_token_count_that_is_not_a_whole_number_is_reported_as_unknown(count):
         assert hosted(url)("where is it?", TEXTS[:1]) == ([0.5], None)
 
 
+@pytest.mark.parametrize("declared", [False, True], ids=["unannounced", "declared"])
+def test_a_reply_past_its_bound_is_refused_before_it_is_read_whole(declared):
+    # Two texts' scores are bounded at 2 x 64 + 65,536 = 65,664 bytes, so a reply of 32 MiB is
+    # refused, and the client hangs up before the server has sent it all.
+    respond, written = flooding(32 * 2**20, declared)
+    with serving(respond) as url, pytest.raises(RerankFailed) as refused:
+        hosted(url)("where is it?", TEXTS)
+    assert (refused.value.refusal, refused.value.status) == ("oversized", None)
+    assert len(written) == 1 and written[0] < 32 * 2**20
+
+
 def test_an_error_status_is_raised_with_the_start_of_its_body():
     respond = answering((429, b'{"detail":"rate limited"}'))
     with (
@@ -135,7 +146,7 @@ class Opener:
     def open(self, request, timeout):
         self.timeouts.append(timeout)
         texts = json.loads(request.data)["documents"]
-        return io.BytesIO(scored(*[0.5] * len(texts))[1])
+        return Undeclared(scored(*[0.5] * len(texts))[1])
 
 
 def test_a_rerank_waits_out_its_measured_p95_rounded_up_to_a_quarter_second(monkeypatch):

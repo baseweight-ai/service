@@ -22,6 +22,12 @@ DIMENSIONS = 1_024
 BATCH_TEXTS = 128
 QUERY_TIMEOUT_S = 5.0
 DOCUMENTS_TIMEOUT_S = 60.0
+# The most bytes one number of a reply is read as: the shortest text that reads back as a double
+# runs to about 25 characters, and the rest leaves room for its comma and a pretty printer's indent.
+NUMBER_BYTES = 64
+# An allowance for the rest of a reply, its ids, model and usage, which no count of numbers bounds.
+# Both are judgements, not measurements.
+REPLY_ALLOWANCE = 65_536
 
 
 class EmbeddingFailed(RuntimeError):
@@ -133,6 +139,22 @@ def error_detail(error: urllib.error.HTTPError) -> str:
     return detail.decode(errors="replace")
 
 
+def read_within(response: http.client.HTTPResponse, most: int) -> bytes | None:
+    """`response`'s whole body, or None as soon as it shows itself longer than `most` bytes.
+
+    A longer length declared is refused unread, and a body with none is read only one byte past the
+    bound; a body that breaks off before its declared length raises IncompleteRead.
+    """
+    if response.length is not None and response.length > most:
+        return None
+    raw = response.read(most + 1)
+    if len(raw) > most:
+        return None
+    if response.length:
+        raise http.client.IncompleteRead(raw, response.length)
+    return raw
+
+
 def _counted(usage: object) -> int | None:
     """The input tokens a reply's `usage` counts, or None unless it gives a whole number from 0."""
     tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
@@ -184,7 +206,11 @@ class Embedder:
         return self._embedded([self.query_prompt + text for text in texts], QUERY_TIMEOUT_S)
 
     def _embedded(self, texts: list[str], timeout: float) -> tuple[np.ndarray, int | None]:
-        """A unit vector for each of `texts`, in order, and the provider's token count, if any."""
+        """A unit vector for each of `texts`, in order, and the provider's token count, if any.
+
+        The reply is read no further than its numbers can take, so a broken or hostile endpoint
+        cannot have it read without end.
+        """
         body = {
             "model": self.model,
             "input": texts,
@@ -201,8 +227,14 @@ class Embedder:
         except urllib.error.HTTPError as error:
             failure = f"{self.endpoint} answered {error.code}: {error_detail(error)}"
             raise EmbeddingFailed(failure, status=error.code) from error
+        most = len(texts) * self.dimensions * NUMBER_BYTES + REPLY_ALLOWANCE
         with response:
-            reply = json.load(response)
+            raw = read_within(response, most)
+        if raw is None:
+            raise EmbeddingFailed(
+                f"{self.endpoint} answered more than {most:,} bytes", refusal="oversized"
+            )
+        reply = json.loads(raw)
         data = sorted(reply["data"], key=lambda item: item["index"])
         if [item["index"] for item in data] != list(range(len(texts))):
             raise EmbeddingFailed(

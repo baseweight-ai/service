@@ -7,9 +7,8 @@ import pytest
 
 from app.api import ceilings
 from app.budget import DailyCap, Limits
-from app.generation import Usage
 from tests.contract import smoke
-from tests.contract.fakes import Runs, Service, client
+from tests.contract.fakes import Service, client
 from tests.integration.test_generation import serving
 
 FIRST, SECOND = "Where is Larkmoor?", "What closed there?"
@@ -132,8 +131,11 @@ def test_each_paid_request_is_charged_what_the_services_cap_charged_it(
 
 
 def test_a_chat_whose_charge_the_services_cap_could_not_bound_stops_the_run(questions, capsys):
-    unlisted = Service(judge=Runs("unlisted/judge"), verified_usage=Usage(600, 0, None, None))
-    send = Transport(unlisted)
+    # The service refuses a stage it cannot bound before it runs, so the null an older one could
+    # report is answered here.
+    status, answer = Transport()(None, "POST", "/v1/chat", {"query": FIRST})
+    answer["charged_usd"] = None
+    send = Transport(answers={("POST", "/v1/chat", FIRST): (status, answer)})
     assert run(send, questions, 1.0) == 1
     assert (send.chats(), send.comparisons()) == ([{"query": FIRST}], [])
     assert last_line(capsys) == "FAILED: paid chat 2, paid comparison"

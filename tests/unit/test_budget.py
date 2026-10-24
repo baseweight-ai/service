@@ -31,6 +31,12 @@ class Clock:
         return self.now
 
 
+def tabbed(usd=1.0):
+    """A request's tab, and the day's cap of `usd` that its stages are held against."""
+    cap = DailyCap(usd, Clock(datetime(2026, 10, 20, 12, tzinfo=UTC)))
+    return Tab(cap), cap
+
+
 def test_a_completion_reads_each_byte_it_sends_as_a_token_and_writes_its_own_output_limit():
     body = {
         "messages": [{"role": "system", "content": "ab"}, {"role": "user", "content": "éa"}],
@@ -80,6 +86,19 @@ def test_a_role_whose_model_has_no_price_or_window_has_no_ceiling_and_a_start_is
         unpriced.bounded()
 
 
+@pytest.mark.parametrize("role", ["generator", "judge", "embedder", "reranker"])
+def test_each_role_whose_model_has_no_price_refuses_the_start_by_its_name(role):
+    models = {
+        "generator": GENERATOR,
+        "judge": JUDGE,
+        "embedder": EMBEDDER,
+        "reranker": RERANKER_MODEL,
+    }
+    unpriced = Ceilings(*{**models, role: f"unlisted/{role}"}.values(), query_prompt="Query: ")
+    with pytest.raises(RuntimeError, match=f"cannot bound the {role}: no price is on record"):
+        unpriced.bounded()
+
+
 def test_the_cap_admits_while_the_days_charges_are_under_it_and_refuses_once_they_reach_it():
     cap = DailyCap(0.25, Clock(datetime(2026, 10, 20, 12, tzinfo=UTC)))
     cap.admit()
@@ -105,7 +124,7 @@ def test_the_day_is_utcs_so_the_count_starts_again_at_midnight_utc():
 
 
 def test_a_stage_is_charged_its_reported_cost_or_its_ceiling_where_none_was_reported():
-    tab = Tab()
+    tab, cap = tabbed()
     with tab.stage(0.02) as paid:
         paid(0.001)
     with tab.stage(0.02) as paid:
@@ -113,15 +132,63 @@ def test_a_stage_is_charged_its_reported_cost_or_its_ceiling_where_none_was_repo
     with tab.stage(0.02):
         pass
     # $0.001 reported, then $0.02 for each stage whose cost went unreported: $0.041.
-    assert tab.usd == pytest.approx(0.041)
+    assert (tab.usd, cap.spent()) == (pytest.approx(0.041), pytest.approx(0.041))
+
+
+def test_a_stage_holds_its_ceiling_while_it_runs_and_is_charged_its_cost_in_its_place():
+    tab, cap = tabbed(0.10)
+    with tab.stage(0.06) as paid:
+        assert cap.spent() == pytest.approx(0.06)
+        paid(0.01)
+    assert (tab.usd, cap.spent()) == (pytest.approx(0.01), pytest.approx(0.01))
+
+
+def test_a_stage_whose_hold_would_take_the_day_past_the_cap_is_refused_before_it_runs():
+    first, cap = tabbed(0.10)
+    second, ran = Tab(cap), []
+    with first.stage(0.06):
+        # $0.06 is held, so another $0.06 would take the day to $0.12, past the cap of $0.10.
+        with pytest.raises(Exhausted):
+            with second.stage(0.06):
+                ran.append("refused")
+        # $0.04 more takes the day to the cap and no further.
+        with second.stage(0.04) as paid:
+            ran.append("held")
+            paid(0.04)
+    # The first stage reported nothing, so it is charged its ceiling: $0.06 and $0.04 in all.
+    assert (ran, cap.spent()) == (["held"], pytest.approx(0.10))
 
 
 def test_a_stage_that_learns_more_as_it_runs_may_lower_its_ceiling():
-    tab = Tab()
+    tab, cap = tabbed()
     with tab.stage(0.02) as paid:
         paid.ceiling = 0.005
+        assert cap.spent() == pytest.approx(0.005)
         paid(None)
-    assert tab.usd == pytest.approx(0.005)
+    assert (tab.usd, cap.spent()) == (pytest.approx(0.005), pytest.approx(0.005))
+
+
+def test_a_rise_in_a_stages_ceiling_is_held_too_and_refused_past_the_cap():
+    tab, cap = tabbed(0.10)
+    with pytest.raises(Exhausted):
+        with tab.stage(0.03) as paid:
+            # Another request's charge leaves $0.05: a rise to $0.08 would need $0.05 more.
+            cap.charge(0.05)
+            paid.ceiling = 0.08
+    # The stage failed on the refused rise, so it is charged the $0.03 it held.
+    assert (tab.usd, cap.spent()) == (pytest.approx(0.03), pytest.approx(0.08))
+
+
+def test_a_hold_made_before_midnight_utc_takes_nothing_from_the_new_day():
+    clock = Clock(datetime(2026, 10, 20, 23, 59, 59, tzinfo=UTC))
+    cap = DailyCap(0.10, clock)
+    tab = Tab(cap)
+    with tab.stage(0.06) as paid:
+        clock.now = datetime(2026, 10, 21, 0, 0, 1, tzinfo=UTC)
+        paid(0.01)
+    # The new day held nothing for the stage, so none of its $0.06 comes back off the new day,
+    # which counts the stage's cost of $0.01 alone.
+    assert cap.spent() == pytest.approx(0.01)
 
 
 def refused(status, spent):
@@ -131,14 +198,26 @@ def refused(status, spent):
     return error
 
 
+def timed_out(spent):
+    """A timeout as `asked` raises it: no status, and `spent` for the attempts before it."""
+
+    def provider(body):
+        raise TimeoutError("timed out")
+
+    with pytest.raises(ProviderError) as raised:
+        generation.asked(provider, {}, spent)
+    return raised.value
+
+
 @pytest.mark.parametrize(
     "error, charged",
     [
         # A whole error response bills nothing, so a refusal costs what came before it.
         (refused(429, Usage(cost_usd=0.003)), 0.003),
         (refused(429, Usage(cost_usd=None)), 0.02),
-        # With no response the call may still have been billed, so the stage's ceiling.
-        (ProviderError("the provider timed out"), 0.02),
+        # With no response the call may still have been billed, so the stage's ceiling, whatever
+        # the attempts before it cost.
+        (timed_out(Usage(cost_usd=0.003)), 0.02),
         # Each attempt of a generation that failed answered, and was counted.
         (GenerationFailed(["invalid", "invalid"], Usage(cost_usd=0.004)), 0.004),
         (GenerationFailed(["invalid", "invalid"], Usage(cost_usd=None)), 0.02),
@@ -147,21 +226,21 @@ def refused(status, spent):
     ids=["refused", "refused-unpriced", "unanswered", "invalid", "invalid-unpriced", "other"],
 )
 def test_a_failed_stage_is_charged_what_its_error_shows_it_cost_or_else_its_ceiling(error, charged):
-    tab = Tab()
+    tab, cap = tabbed()
     with pytest.raises(type(error)):
         with tab.stage(0.02):
             raise error
-    assert tab.usd == pytest.approx(charged)
+    assert (tab.usd, cap.spent()) == (pytest.approx(charged), pytest.approx(charged))
 
 
-def test_an_unknown_cost_with_no_ceiling_is_infinite_so_the_cap_refuses_the_rest_of_the_day():
-    tab, cap = Tab(), DailyCap(0.15, Clock(datetime(2026, 10, 20, 12, tzinfo=UTC)))
-    with tab.stage(None) as paid:
-        paid(None)
-    cap.charge(tab.usd)
-    assert tab.usd == math.inf
+@pytest.mark.parametrize("usd", [0.15, math.inf], ids=["capped", "uncapped"])
+def test_a_stage_with_no_ceiling_is_refused_before_it_runs_whatever_the_cap(usd):
+    tab, cap = tabbed(usd)
+    ran = []
     with pytest.raises(Exhausted):
-        cap.admit()
+        with tab.stage(None):
+            ran.append("unbounded")
+    assert (ran, tab.usd, cap.spent()) == ([], 0.0, 0.0)
 
 
 def test_a_client_is_admitted_its_limit_in_any_hour_and_refused_until_its_earliest_leaves_it():
@@ -183,6 +262,29 @@ def test_a_client_is_admitted_its_limit_in_any_hour_and_refused_until_its_earlie
     # An admission one whole hour old has left it.
     clock.now = 4600.25
     limiter.admit("a")
+
+
+def test_each_admission_reads_the_clock_and_counts_under_the_limiters_lock():
+    # Without the lock two admissions at once can both find room: a race admitted 29 against a
+    # limit of 20. The clock is read inside the admission, so it shows whether the lock is held.
+    held = []
+    limiter = Limiter(2, 3600.0, lambda: held.append(limiter._lock.locked()) or 0.0)
+    for client in ("a", "a", "b"):
+        limiter.admit(client)
+    with pytest.raises(Limited):
+        limiter.admit("a")
+    assert held == [True] * 4
+
+
+def test_a_client_none_of_whose_admissions_is_still_in_the_hour_is_forgotten():
+    clock = Clock(0.0)
+    limiter = Limiter(1, 3600.0, clock)
+    for n in range(100):
+        limiter.admit(f"client {n}")
+    clock.now = 3600.0
+    limiter.admit("another")
+    # Each of the hundred left its hour at 3,600 s, so only the client admitted then is kept.
+    assert list(limiter._admitted) == ["another"]
 
 
 def test_a_refused_request_is_not_counted_so_asking_again_does_not_lengthen_the_wait():

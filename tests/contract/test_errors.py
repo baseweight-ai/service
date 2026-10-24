@@ -26,7 +26,16 @@ from app.generation import (
 )
 from app.rewrite import rewrite
 from app.verification import JudgeFailed, JudgeTruncated
-from tests.contract.fakes import HITS, ORIGIN, QUESTION, SETTINGS, Service, client, posted
+from tests.contract.fakes import (
+    GENERATOR,
+    HITS,
+    ORIGIN,
+    QUESTION,
+    SETTINGS,
+    Service,
+    client,
+    posted,
+)
 from tests.integration.test_generation import FORD, WELL_FORMED, answering, reply, serving
 from tests.unit.test_rrf import capture
 
@@ -235,7 +244,7 @@ def test_a_provider_error_through_the_real_client_keeps_its_meaning(
     status, body, headers, answered, code
 ):
     with serving(replying(status, body, headers)) as url:
-        provider = OpenAICompatible(url, "key", "fake")
+        provider = OpenAICompatible(url, "key", GENERATOR)
         response = posted(Service(generate=generate, generator=provider))
     enveloped(response, answered, code)
     assert response.headers.get("Retry-After") == dict(headers).get("Retry-After")
@@ -254,7 +263,7 @@ def test_the_rewrites_rate_limit_and_spend_limit_fail_the_turn_as_generations_do
     status, body, headers, answered, code
 ):
     with serving(replying(status, body, headers)) as url:
-        provider = OpenAICompatible(url, "key", "fake")
+        provider = OpenAICompatible(url, "key", GENERATOR)
         service = Service(rewrite=rewrite, generator=provider)
         response = posted(service)
     enveloped(response, answered, code)
@@ -290,7 +299,7 @@ def test_an_answer_holding_marker_syntax_is_retried_and_never_reaches_the_judge(
 ):
     answers = [(200, json.dumps(reply(answer)).encode()) for answer in (MARKED, retried)]
     with serving(answering(*answers)) as url:
-        service = Service(generate=generate, generator=OpenAICompatible(url, "key", "fake"))
+        service = Service(generate=generate, generator=OpenAICompatible(url, "key", GENERATOR))
         response = posted(service)
     assert (response.status_code, len(service.judged)) == (status, judged)
 
@@ -306,12 +315,12 @@ def test_an_unexpected_failure_is_internal_and_says_nothing_of_it():
         {"autocommit": True, "row_factory": dict_row},
     ],
 )
-def test_health_refuses_a_connection_not_in_autocommit_with_tuple_rows_and_closes_it(connection):
+def test_the_app_is_not_built_over_a_connection_not_in_autocommit_with_tuple_rows(connection):
     # A chat's connection is retrieval's own, which refuses such a connection the same way.
     service = Service(connection=connection)
-    enveloped(client(service).get("/v1/health"), 500, "internal")
-    assert len(service.connections) == 1
-    assert all(c.closed for c in service.connections)
+    with pytest.raises(retrieval.Unservable, match="autocommit"):
+        client(service)
+    assert [c.closed for c in service.connections] == [True]
 
 
 @pytest.mark.parametrize(
@@ -330,8 +339,9 @@ def test_a_chat_over_an_index_its_embedder_cannot_serve_is_internal_and_unpaid(c
     assert service.prompts == []
 
 
-def test_health_over_an_index_not_built_under_one_version_is_internal():
-    enveloped(client(Service(index=Index(None, 2, 10))).get("/v1/health"), 500, "internal")
+def test_the_app_is_not_built_over_an_index_not_built_under_one_version():
+    with pytest.raises(retrieval.Unservable, match="not built under one version"):
+        client(Service(index=Index(None, 2, 10)))
 
 
 def test_an_error_carries_cors_headers_for_a_configured_origin_and_none_for_another():

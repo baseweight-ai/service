@@ -98,10 +98,13 @@ def request_body(query: str) -> dict[str, Any]:
 
 
 def kept(query: str, reply: Decomposed) -> tuple[str, ...]:
-    """`reply`'s sub-queries less each that repeats `query` or an earlier one, which is kept."""
+    """`reply`'s sub-queries less each that repeats `query` or an earlier one, which is kept.
+
+    One holding a NUL is dropped too: Postgres text cannot store it, so its search would fail.
+    """
     seen, chosen = {_folded(query)}, []
     for sub_query in reply.sub_queries:
-        if (folded := _folded(sub_query)) not in seen:
+        if "\x00" not in sub_query and (folded := _folded(sub_query)) not in seen:
             seen.add(folded)
             chosen.append(sub_query)
     return tuple(chosen)

@@ -286,6 +286,27 @@ def test_a_call_whose_cost_is_not_known_leaves_retrievals_unknown_and_records_no
     assert ("app.cost_usd" in embed) == ("embedder" in priced)
 
 
+@pytest.mark.parametrize("tokens", [-5, True, 2.5], ids=["negative", "boolean", "fraction"])
+def test_a_count_no_provider_could_have_billed_is_unknown_and_never_priced(monkeypatch, tokens):
+    exporter = capture(monkeypatch)
+    monkeypatch.setitem(retrieval.EMBEDDING_PRICES, FakeEmbedder.model, 0.010e-6)
+    monkeypatch.setitem(retrieval.RERANKER_PRICES, ByChunkId.model, 0.010e-6)
+
+    class Embedding(FakeEmbedder):
+        def queries(self, texts):
+            return super().queries(texts)[0], tokens
+
+    class Scoring(ByChunkId):
+        def __call__(self, query, texts):
+            return super().__call__(query, texts)[0], tokens
+
+    retrieved = retrieve("q", scorer=Scoring(), **{**stages(dense=(1,)), "embedder": Embedding()})
+    assert retrieved.cost_usd is None
+    spans = {span.name: span.attributes for span in exporter.get_finished_spans()}
+    billed = {"gen_ai.usage.input_tokens", "rag.rerank.input_tokens", "app.cost_usd"}
+    assert not billed & {*spans["embed"], *spans["rerank"]}
+
+
 def test_retrieval_embeds_then_reads_under_its_lock_and_reranks_only_once_disconnected():
     events = []
 
@@ -414,6 +435,26 @@ def test_retrieval_refuses_a_connection_not_in_autocommit_with_tuple_rows_and_cl
             statistics=lambda conn: None,
         )
     assert events == ["embed", "connect", "close"]
+
+
+def test_every_connection_opened_is_closed_when_the_first_is_refused_for_its_mode():
+    connections = []
+
+    def connect():
+        connections.append(FakeConnection(autocommit=False))
+        return connections[-1]
+
+    with pytest.raises(retrieval.Unservable, match="autocommit"):
+        retrieve(
+            "q",
+            sub_queries=["s1", "s2"],
+            connect=connect,
+            embedder=FakeEmbedder(),
+            scorer=ByChunkId(),
+            statistics=lambda conn: None,
+        )
+    # Each is handed to be closed before any is checked, so the first refusal leaves none open.
+    assert [conn.steps for conn in connections] == [["connect", "close"]] * 3
 
 
 def test_an_arm_that_fails_still_closes_the_connection_and_nothing_is_reranked():

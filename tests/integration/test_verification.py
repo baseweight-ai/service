@@ -51,6 +51,8 @@ YES, NO = reply({"supported": True}), reply({"supported": False})
 SUPPORTED, UNSUPPORTED = Verdict(supported=True), Verdict(supported=False)
 CLAIM = re.compile(r"<claim>(.*)</claim>", re.DOTALL)
 WAIT_S = 5
+# Ample time for a call to join the others, were nothing keeping it out.
+GRACE_S = 0.5
 
 
 def generated(answer, *claims):
@@ -68,27 +70,31 @@ class Judge:
 
     `answers` holds each claim's reply, or the error to raise. Each claim in `together` waits until
     all of them are in flight, and each in `after` until the claim it names has been answered, so
-    the order replies return in is set here. The claims answered, in order, and the most calls in
-    flight at once are recorded.
+    the order replies return in is set here. Every call first waits to see `crowd` calls in flight
+    at once, giving up after `wait_s` as the others do. The claims answered, in order, and the most
+    calls in flight at once are recorded.
     """
 
-    def __init__(self, answers, together=(), after=None):
+    def __init__(self, answers, together=(), after=None, crowd=0, wait_s=WAIT_S):
         self.answers, self.together, self.after = answers, set(together), after or {}
         self.done = {claim: threading.Event() for claim in answers}
         self.gathered = threading.Barrier(len(self.together) or 1, timeout=WAIT_S)
         self.answered, self.peak, self.in_flight = [], 0, 0
         self.lock = threading.Lock()
+        self.crowd, self.wait_s, self.crowded = crowd, wait_s, threading.Condition(self.lock)
 
     def __call__(self, request):
         claim = CLAIM.search(request["messages"][1]["content"])[1]
         with self.lock:
             self.in_flight += 1
             self.peak = max(self.peak, self.in_flight)
+            self.crowded.notify_all()
+            self.crowded.wait_for(lambda: self.in_flight >= self.crowd, self.wait_s)
         try:
             if claim in self.together:
                 self.gathered.wait()
             if claim in self.after:
-                self.done[self.after[claim]].wait(WAIT_S)
+                self.done[self.after[claim]].wait(self.wait_s)
             answer = self.answers[claim]
         finally:
             with self.lock:
@@ -388,12 +394,36 @@ def test_a_failure_is_raised_once_the_calls_in_flight_return_carrying_all_their_
 def test_six_judge_calls_run_at_once_and_a_seventh_waits_for_a_free_slot(monkeypatch):
     monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
     claims = [f"Claim {n}." for n in range(1, 9)]
-    # The first six calls wait until all six are in flight; the last two answer at once.
-    judge = Judge(dict.fromkeys(claims, YES), together=claims[:6])
+    # The first six calls wait until all six are in flight. Every call also waits a moment for a
+    # seventh to join them, which only more than six threads could let in.
+    judge = Judge(dict.fromkeys(claims, YES), together=claims[:6], crowd=7, wait_s=GRACE_S)
     result = verify(claimed(*claims), judge)
     assert judge.peak == 6
     assert sorted(judge.answered) == sorted(claims)
     assert result.verdicts == (SUPPORTED,) * 8
+
+
+def test_no_judge_call_starts_once_one_has_failed(monkeypatch):
+    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+    claims = [f"Claim {n}." for n in range(1, 17)]
+    # The first verdict is invalid and comes back at once. The five beside it wait for the seventh
+    # claim to be answered, which only a call started after the failure could do, or for a moment.
+    answers = {claims[0]: reply({"supported": "true"}), **dict.fromkeys(claims[1:], YES)}
+    judge = Judge(answers, after=dict.fromkeys(claims[1:6], claims[6]), wait_s=GRACE_S)
+    with pytest.raises(JudgeFailed):
+        verify(claimed(*claims), judge)
+    # Six calls were made, and none of the ten more a lost turn would have paid for.
+    assert sorted(judge.answered) == sorted(claims[:6])
+
+
+def test_the_first_failure_in_citation_order_is_raised_whichever_came_back_first(monkeypatch):
+    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+    answers = {"First.": reply({"supported": "true"}), "Second.": ProviderError("raised", 500)}
+    # The first claim's call waits until the second's has failed.
+    judge = Judge(answers, after={"First.": "Second."})
+    with pytest.raises(JudgeFailed):
+        verify(claimed(*answers), judge)
+    assert judge.answered == ["Second.", "First."]
 
 
 def test_the_judges_usage_is_priced_at_its_listed_prices():

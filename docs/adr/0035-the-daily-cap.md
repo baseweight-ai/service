@@ -24,7 +24,7 @@ The count could live in the process, which the one Fly Machine (§4) keeps throu
 
 **Size.** This half came to 560 changed lines with the window ceiling, past CLAUDE.md's limit of about 400, under the project owner's waiver of 2026-10-20 up to about 580, since it cannot be split further without landing an accounting that nothing uses. The bound by bytes took it to 682 under the owner's waiver the same day up to about 700, and handing retrieval's candidates to the turn, which dropped the window and put the smoke test's table of windows back where it was, brought it to 664: 317 in code, 316 in tests and 31 in this ADR and §6, beside the generated `openapi.json`.
 
-**Superseded in part.** ADR 0045 supersedes the last two sentences of **No window**: the cap counts each input at the smaller of its bytes and its model's context window, from `CONTEXT_TOKENS`, and the smoke charges what each response reports the cap charged, with no ceiling or table of windows of its own.
+**Superseded in part.** ADR 0048 supersedes **The cap**'s statement that a request is charged when it ends, and **Unbounded models**' infinite charge. Each stage holds its ceiling against the day before it runs and is refused when that hold would pass the cap, a stage with no ceiling is refused before it runs, and so the requests running cannot take the day past the cap. ADR 0045 supersedes the last two sentences of **No window**: the cap counts each input at the smaller of its bytes and its model's context window, from `CONTEXT_TOKENS`, and the smoke charges what each response reports the cap charged, with no ceiling or table of windows of its own.
 
 ## Consequences
 

@@ -3,7 +3,7 @@
 import email.message
 import io
 import json
-import math
+import threading
 import time
 import urllib.error
 from datetime import UTC, datetime, timedelta
@@ -100,6 +100,21 @@ def test_clients_are_told_apart_by_the_address_flys_proxy_names_or_else_by_their
     ]
     # Each named address has its one chat an hour, and so does the connection's own address.
     assert statuses == [200, 200, 429, 200, 429]
+
+
+def test_an_ipv6_client_is_its_whole_64_and_an_ipv4_client_its_own_address():
+    _, client = guarded(Service(), per_hour=2)
+
+    def chat(address):
+        headers = {"Fly-Client-IP": address}
+        return client.post("/v1/chat", json=QUESTION, headers=headers).status_code
+
+    # Three addresses inside 2001:db8:1:2::/64 share its two chats, and the next /64 has its own.
+    inside = ("2001:db8:1:2::1", "2001:db8:1:2:aaaa::5", "2001:db8:1:2:ffff:ffff:ffff:ffff")
+    assert [chat(address) for address in (*inside, "2001:db8:1:3::1")] == [200, 200, 429, 200]
+    # An IPv4 address is a client of its own, written plainly or mapped into IPv6.
+    ipv4 = ("203.0.113.1", "::ffff:203.0.113.1", "203.0.113.1", "203.0.113.2")
+    assert [chat(address) for address in ipv4] == [200, 200, 429, 200]
 
 
 def test_a_spent_day_answers_503_without_counting_the_chat_against_the_clients_hour():
@@ -376,12 +391,45 @@ def test_a_chat_is_refused_503_budget_exhausted_with_no_stage_run_once_the_cap_i
     assert service.rewrites == service.questions == service.prompts == []
 
 
-def test_a_chat_is_admitted_while_the_days_charges_are_under_the_cap_though_it_takes_them_past():
-    # The fake's chat costs $0.00027 to generate and $0.000528 to verify, $0.000798 in all, so a
-    # cap of $0.0015 admits two chats, the second taking the day to $0.001596, and no third.
-    cap, client = served(Service(), cap_usd=0.0015)
-    assert [client.post("/v1/chat", json=QUESTION).status_code for _ in range(3)] == [200, 200, 503]
-    assert cap.spent() == pytest.approx(0.001596)
+def test_a_chat_whose_next_stage_the_day_has_no_room_to_hold_is_refused_503_at_that_stage():
+    # $0.004 has room to hold the rewrite's ceiling and then retrieval's, and not generation's.
+    assert MOST.rewrite(QUERY) + MOST.retrieval([QUERY], HITS) < 0.004
+    assert 0.004 < MOST.generation(QUERY, PROMPTED)
+    service = Service()
+    cap, client = served(service, cap_usd=0.004)
+    enveloped(client.post("/v1/chat", json=QUESTION), 503, "budget_exhausted")
+    # The rewrite and retrieval ran, reporting nothing spent, and generation never started.
+    assert (service.rewrites, service.questions, service.prompts) == ([QUERY], [QUERY], [])
+    assert cap.spent() == 0.0
+
+
+def test_a_chat_is_refused_at_generation_while_another_holds_what_the_day_has_left():
+    service, entered, released, first = Service(), threading.Event(), threading.Event(), []
+    generate = service.generate
+
+    def holding(question, chunks, generator):
+        # The first chat's generation waits here, holding its ceiling, until the second has ended.
+        if not entered.is_set():
+            entered.set()
+            released.wait(5.0)
+        return generate(question, chunks, generator)
+
+    service.generate = holding
+    # $0.008 has room for one generation's hold beside a rewrite's, and not for two generations'.
+    one = MOST.generation(QUERY, PROMPTED)
+    assert one + MOST.rewrite(QUERY) < 0.008 < 2 * one
+    cap, client = served(service, cap_usd=0.008)
+    chat = threading.Thread(target=lambda: first.append(client.post("/v1/chat", json=QUESTION)))
+    chat.start()
+    entered.wait(5.0)
+    second = client.post("/v1/chat", json=QUESTION)
+    released.set()
+    chat.join(5.0)
+    enveloped(second, 503, "budget_exhausted")
+    assert first[0].status_code == 200
+    # The first chat's generation and verification reported $0.00027 and $0.000528, $0.000798, and
+    # the second spent nothing before it was refused.
+    assert cap.spent() == pytest.approx(0.000798)
 
 
 @pytest.mark.parametrize(
@@ -454,11 +502,13 @@ def test_each_rung_reports_what_the_cap_charged_it_a_failed_rung_included():
     assert cap.spent() == pytest.approx(sum(each.values()))
 
 
-def test_a_charge_with_no_bound_is_reported_as_null():
-    # The judge's model has no price on record, so a verification of unknown cost has no ceiling.
-    cap, client = served(Service(judge=Runs("unlisted/judge"), verified_usage=UNKNOWN))
-    assert client.post("/v1/chat", json=QUESTION).json()["charged_usd"] is None
-    assert cap.spent() == math.inf
+def test_a_stage_whose_spend_the_cap_cannot_bound_is_refused_before_it_runs():
+    # The judge's model has no price on record, so verification has no ceiling to hold.
+    service = Service(judge=Runs("unlisted/judge"))
+    cap, client = served(service)
+    enveloped(client.post("/v1/chat", json=QUESTION), 503, "budget_exhausted")
+    # Generation reported $0.00027, and the judge was never asked.
+    assert (service.judged, cap.spent()) == ([], pytest.approx(0.00027))
 
 
 def test_a_call_is_bounded_by_the_smaller_of_its_bytes_and_its_models_context_window():
@@ -488,6 +538,22 @@ def test_the_service_refuses_to_start_on_a_model_whose_spend_the_cap_cannot_boun
         launch()
     # Refused before the startup probe's paid call.
     assert probed == []
+
+
+def test_the_service_starts_under_a_cap_of_0_15_a_day_20_chats_and_7_comparisons_an_hour(
+    monkeypatch,
+):
+    built, stages = [], Service().stages()
+    monkeypatch.setenv("CORS_ORIGINS", "https://site.example")
+    monkeypatch.setattr(api, "revision", lambda: SHA)
+    monkeypatch.setattr(api.telemetry, "install", lambda git_sha: None)
+    monkeypatch.setattr(api, "live", lambda load: stages)
+    monkeypatch.setattr(api, "ready", lambda stages: None)
+    monkeypatch.setattr(api, "create_app", lambda settings, stages, limits: built.append(limits))
+    api.launched("fixture-corpus", "Fixture text.", lambda *_: "", Fake)
+    [limits] = built
+    each = (limits.cap.usd, limits.chats.limit, limits.comparisons.limit)
+    assert each == (0.15, 20, 7) and limits.chats.window_s == limits.comparisons.window_s == 3600
 
 
 @pytest.mark.parametrize(

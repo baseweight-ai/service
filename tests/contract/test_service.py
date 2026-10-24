@@ -4,6 +4,7 @@ import math
 import os
 import subprocess
 import threading
+import time
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -81,10 +82,11 @@ class Gate:
         return self.order
 
 
-class Answers:
+class Answers(Connection):
     """A connection answering the snapshot and index statements, recording each one it is sent."""
 
     def __init__(self, snapshot, index):
+        super().__init__(True, tuple_row)
         self.snapshot, self.index, self.statements = snapshot, index, []
 
     def execute(self, statement):
@@ -94,6 +96,7 @@ class Answers:
 
 
 def test_meta_names_each_model_by_the_object_the_live_stages_run(environment):
+    environment.setattr(db, "connect", lambda: Answers("1:1:", ("v1", 1, 1)))
     app = create_app(settings(), live(lambda: Fake(model="served/embedder")))
     meta = TestClient(app).get("/v1/meta", headers={"Origin": "https://b.example"})
     assert meta.json()["models"] == {
@@ -247,6 +250,47 @@ def test_health_answers_while_the_one_thread_turns_share_is_held_by_a_turn():
             probe.join(HELD_S)
     # The probe was answered while the turn held the only thread turns may take.
     assert while_held == [200]
+
+
+def test_health_answers_from_the_index_the_app_read_as_it_was_built_and_opens_no_connection():
+    service = Service()
+    client = TestClient(create_app(SETTINGS, service.stages()))
+    # The index changes beneath the running app, and no probe reads it again.
+    service.index = Index("v2", 3, 11)
+    probes = [client.get("/v1/health").json() for _ in range(20)]
+    read = {(probe["index_version"], probe["doc_count"], probe["chunk_count"]) for probe in probes}
+    assert read == {("v1", 2, 10)}
+    # The one connection is the build's, closed before any request.
+    assert [conn.closed for conn in service.connections] == [True]
+
+
+def test_probes_sent_at_once_are_all_answered_while_the_database_has_stopped_answering():
+    opened, released, answered = [], threading.Event(), []
+
+    def connect():
+        # Each connection after the build's waits, as on a database that no longer answers.
+        if opened:
+            released.wait(HELD_S)
+        opened.append(Connection(True, tuple_row))
+        return opened[-1]
+
+    app = create_app(SETTINGS, replace(Service().stages(), connect=connect))
+    with TestClient(app) as client:
+        probes = [
+            threading.Thread(target=lambda: answered.append(client.get("/v1/health").status_code))
+            for _ in range(21)
+        ]
+        for probe in probes:
+            probe.start()
+        # Ample time for 21 answers from memory, and far short of what a held connection waits.
+        deadline = time.monotonic() + 1.0
+        for probe in probes:
+            probe.join(max(0.0, deadline - time.monotonic()))
+        in_time = list(answered)
+        released.set()
+        for probe in probes:
+            probe.join(HELD_S)
+    assert in_time == [200] * 21
 
 
 @pytest.mark.db

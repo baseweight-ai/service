@@ -43,6 +43,9 @@ ROWS = {
     # Two search terms a query: larkmoor and grow in the question, age and ford in the sub-query,
     # their other words being stop words.
     retrieval.TERMS: lambda params: [(2,)] * len(params["queries"]),
+    # What the app reads of its index as it is built: one page and its two chunks.
+    db.SNAPSHOT: [("1:1:",)],
+    db.INDEX: [(INDEX_VERSION, 1, 2)],
 }
 # The question needs one search, so the rewrite adds none, and the reranker keeps 11 before 12.
 REWRITTEN = reply({"sub_queries": []}, GENERATOR, {"prompt_tokens": 450, "completion_tokens": 83})

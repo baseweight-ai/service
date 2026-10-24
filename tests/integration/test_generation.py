@@ -768,6 +768,30 @@ def test_usage_a_response_does_not_report_is_none_rather_than_zero():
     assert (usage.input_tokens, usage.output_tokens, usage.cost_usd) == (None, None, None)
 
 
+@pytest.mark.parametrize(
+    "counts",
+    [
+        # Priced as they stand: -1000 x $0.15 + 100 x $0.60 per million, -$0.00009.
+        {"prompt_tokens": -1000, "completion_tokens": 100},
+        {"prompt_tokens": 1000, "completion_tokens": -100},
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": -1},
+        },
+        # (10 - 1000) x $0.15 + 1000 x $0.075 per million, -$0.0000735.
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 1000},
+        },
+    ],
+    ids=["negative-input", "negative-output", "negative-cached", "more-cached-than-read"],
+)
+def test_counts_no_provider_could_have_billed_are_unknown_and_never_priced(counts):
+    assert usage(reply(WELL_FORMED, "openai/gpt-oss-120b", counts)) == Usage(None, None, None, None)
+
+
 @pytest.mark.paid
 @pytest.mark.network
 def test_a_real_query_cites_only_chunks_that_exist():

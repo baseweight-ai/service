@@ -1,9 +1,10 @@
 """The service's own limits: a daily cap on what every request's calls spend, and on each client.
 
-A call whose cost went unreported is counted at the most it could have cost, since a cap that
-counted it as nothing would let an unpriced spend through unseen: the text the service sent it,
-read a token to a byte up to its model's context window, and its output limit written. The counts
-live in this process, so a restart starts them again.
+Each stage that calls a model holds the most it could cost against the day before it runs, and a
+call whose cost went unreported is counted at that most, since a cap that counted it as nothing
+would let an unpriced spend through unseen: the text the service sent it, read a token to a byte up
+to its model's context window, and its output limit written. The counts live in this process, so a
+restart starts them again.
 """
 
 import math
@@ -161,11 +162,19 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-class DailyCap:
-    """What the requests charged since midnight UTC spent, admitting more only while under `usd`.
+@dataclass(frozen=True)
+class Hold:
+    """What a running stage holds against the day it was made on, in USD."""
 
-    A request is charged when it ends, so those in flight as the cap is reached take the day past
-    it by what they cost.
+    day: date
+    usd: float
+
+
+class DailyCap:
+    """What the requests charged since midnight UTC spent and hold, admitting more only under `usd`.
+
+    A stage is refused a hold that would take the day past the cap, so requests running at once
+    cannot take it past either, and a hold made before midnight takes nothing from the new day.
     """
 
     def __init__(self, usd: float = DAILY_CAP_USD, now: Callable[[], datetime] = _now):
@@ -191,10 +200,30 @@ class DailyCap:
             if self._today() >= self.usd:
                 raise Exhausted(f"the day's charges have reached the cap of ${self.usd}")
 
-    def charge(self, usd: float) -> None:
-        """Add what a request spent to the day's charges."""
+    def _held(self, held: Hold | None) -> float:
+        """What today's charges hold for `held`: nothing for a hold made on a day that has ended."""
+        return held.usd if held is not None and held.day == self._day else 0.0
+
+    def hold(self, usd: float | None, held: Hold | None = None) -> Hold:
+        """`usd` held against today in place of `held`, refused with Exhausted past the cap.
+
+        A stage whose cost has no bound is refused whatever the cap, and only a rise is refused.
+        """
         with self._lock:
-            self._spent = self._today() + usd
+            today = self._today()
+            if usd is None:
+                raise Exhausted("a stage whose cost has no bound is not started")
+            already = self._held(held)
+            if usd > already and today - already + usd > self.usd:
+                raise Exhausted(f"the day's charges and holds would pass the cap of ${self.usd}")
+            self._spent = today - already + usd
+            return Hold(self._day, usd)
+
+    def charge(self, usd: float, held: Hold | None = None) -> None:
+        """Add `usd`, what a request spent, to the day's charges in place of what it `held`."""
+        with self._lock:
+            today = self._today()
+            self._spent = today - self._held(held) + usd
 
 
 class Limited(Exception):
@@ -248,22 +277,38 @@ def billed(error: Exception) -> float | None:
     return None
 
 
-@dataclass
 class Bill:
-    """What a stage reports it cost, and its ceiling, which it may change as it learns more."""
+    """What a stage reports it cost, and the ceiling it holds against the day while it runs.
 
-    ceiling: float | None
-    cost: float | None = None
+    A stage may change its ceiling as it learns more; a rise is held too, refused past the cap.
+    """
+
+    def __init__(self, cap: DailyCap, ceiling: float | None):
+        self._cap, self._held, self.cost = cap, cap.hold(ceiling), None
+
+    @property
+    def ceiling(self) -> float:
+        return self._held.usd
+
+    @ceiling.setter
+    def ceiling(self, usd: float | None) -> None:
+        self._held = self._cap.hold(usd, self._held)
 
     def __call__(self, cost: float | None) -> None:
         self.cost = cost
 
+    def settled(self, cost: float | None) -> float:
+        """`cost`, or the ceiling held where it is unknown, charged in place of the hold."""
+        charged = self.ceiling if cost is None else cost
+        self._cap.charge(charged, self._held)
+        return charged
+
 
 class Tab:
-    """What one request spent, stage by stage."""
+    """What one request spent, stage by stage, each stage held against `cap` while it runs."""
 
-    def __init__(self) -> None:
-        self.usd = 0.0
+    def __init__(self, cap: DailyCap) -> None:
+        self.cap, self.usd = cap, 0.0
 
     def charged(self) -> float | None:
         """What the request has been charged so far, None where a cost had no bound."""
@@ -273,23 +318,17 @@ class Tab:
     def stage(self, ceiling: float | None) -> Iterator[Bill]:
         """A stage's block, which reports its cost by calling the bill it is given.
 
-        A cost left unreported, or a failure whose error does not show what it cost, is counted at
-        the bill's ceiling, and as infinite where there is none, so the cap refuses what it cannot
-        bound.
+        Its ceiling is held before the block runs, so a stage the day has no room for is refused
+        with Exhausted before it calls anything. A cost left unreported, or a failure whose error
+        does not show what it cost, is charged the ceiling held.
         """
-        bill = Bill(ceiling)
+        bill = Bill(self.cap, ceiling)
         try:
             yield bill
         except Exception as error:
-            self._add(billed(error), bill.ceiling)
+            self.usd += bill.settled(billed(error))
             raise
-        self._add(bill.cost, bill.ceiling)
-
-    def _add(self, cost: float | None, ceiling: float | None) -> None:
-        """Count `cost`, or where it is unknown `ceiling`, or where that is too, infinity."""
-        if cost is None:
-            cost = math.inf if ceiling is None else ceiling
-        self.usd += cost
+        self.usd += bill.settled(bill.cost)
 
 
 @dataclass(frozen=True)

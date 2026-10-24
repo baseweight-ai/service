@@ -20,6 +20,8 @@ The client could be keyed by the connection's peer, which on Fly is the proxy, s
 
 **Size.** 203 changed lines, under CLAUDE.md's limit of about 400: 76 in code, 100 in tests and 27 in this ADR and §6, beside the generated `openapi.json`.
 
+**Superseded in part.** ADR 0049 supersedes **The client** for IPv6. An IPv6 address is keyed by the /64 it lies in, while an IPv4 address, written plainly or mapped into IPv6, is still keyed by itself.
+
 ## Consequences
 
 Whether Fly's proxy replaces a `Fly-Client-IP` a client sends is not established, so until the deployment checks it, a client that sends a new address each time may escape this limit, though never the daily cap. The deployment checks it before relying on the limit, by sending requests through the proxy with forged values of the header. A proxy or content network put in front of Fly would make every visitor one client, with 20 chats an hour among them all, so adding one means changing what the client is keyed by. The limit spreads the day among clients and reserves none of it for anyone: at the $0.0015 a chat cost in ADR 0034's smoke run, one client's 20 chats an hour cost $0.03, so one client alone can spend the day's $0.15 in about five hours. `/v1/compare` gets a limit of its own once a comparison's cost is measured. The site backs off on a `429` by its `Retry-After`, which the service's own limit always sends, and `max_turns_per_hour` is no longer `null`. That a restart begins the counts again belongs in `HANDOFF.md` when that is written.

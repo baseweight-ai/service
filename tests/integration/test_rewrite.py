@@ -167,6 +167,12 @@ def test_a_sub_query_repeating_the_question_or_an_earlier_one_is_dropped():
     assert checked(*repeating, "Age of the  MILL") == ("age of the mill",)
 
 
+def test_a_sub_query_holding_a_nul_is_dropped_as_a_repeat_is():
+    # Postgres text cannot store a NUL, so searching one would fail the turn after its rewrite
+    # and embedding were paid for.
+    assert checked("age of the\x00 mill", "age of the ford") == ("age of the ford",)
+
+
 def test_the_caps_apply_to_the_reply_as_returned_before_any_repeat_is_dropped():
     # Four sub-queries break the cap of three, though one of them repeats the question, so the
     # reply is refused rather than kept as three.

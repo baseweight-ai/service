@@ -3,6 +3,7 @@
 import itertools
 import threading
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from starlette.testclient import TestClient
@@ -126,6 +127,21 @@ def test_a_spent_day_answers_503_before_any_rung_runs():
     assert service.searched == service.rewrites == service.recalled == []
 
 
+def test_each_rung_whose_next_stage_the_day_has_no_room_to_hold_answers_in_place_as_spent():
+    service, cap = Service(), DailyCap(DAILY_CAP_USD, Clock(NOON))
+    # $0.0001 is left: room for hybrid's embedding, and not for the rewrite or any generation.
+    assert MOST.retrieval([QUERY]) < 0.0001 < MOST.rewrite(QUERY)
+    cap.charge(DAILY_CAP_USD - 0.0001)
+    answered = rungs(compared(service, Limits(MOST, cap)))
+    assert {name: rung["error"]["code"] for name, rung in answered.items()} == dict.fromkeys(
+        ("closed_book", "bm25", "hybrid", "full"), "budget_exhausted"
+    )
+    # bm25 and hybrid searched before generation was refused them, and nothing else ran.
+    assert sorted(service.searched) == [("fused", QUERY), ("lexical", QUERY)]
+    assert service.rewrites == service.prompts == service.recalled == []
+    assert cap.spent() == pytest.approx(DAILY_CAP_USD - 0.0001)
+
+
 def test_a_client_past_its_comparisons_an_hour_is_refused_429_and_its_chats_are_counted_apart():
     hour = Limiter(1, 3600.0, Clock(0.0))
     limits = Limits(MOST, DailyCap(DAILY_CAP_USD, Clock(NOON)), comparisons=hour)
@@ -136,6 +152,31 @@ def test_a_client_past_its_comparisons_an_hour_is_refused_429_and_its_chats_are_
     # The comparison, at 0 s, leaves the hour at 3,600 s, and the clock still reads 0 s.
     assert refused.headers["Retry-After"] == "3600"
     assert api.post("/v1/chat", json=QUESTION).status_code == 200
+
+
+def test_a_clients_comparisons_are_counted_by_the_address_flys_proxy_names():
+    hour = Limiter(1, 3600.0, Clock(0.0))
+    api = client(
+        Service(), limits=Limits(MOST, DailyCap(DAILY_CAP_USD, Clock(NOON)), comparisons=hour)
+    )
+    first, second = ({"Fly-Client-IP": address} for address in ("203.0.113.1", "203.0.113.2"))
+    statuses = [
+        api.post("/v1/compare", json=QUESTION, headers=headers).status_code
+        for headers in (first, second, first)
+    ]
+    # Each named address has its one comparison an hour, though all three share one peer address.
+    assert statuses == [200, 200, 429]
+
+
+def test_a_spent_day_answers_a_comparison_503_without_counting_it_against_the_clients_hour():
+    day = Clock(NOON)
+    cap = DailyCap(DAILY_CAP_USD, day)
+    api = client(Service(), limits=Limits(MOST, cap, comparisons=Limiter(1, 3600.0, Clock(0.0))))
+    cap.charge(DAILY_CAP_USD)
+    assert api.post("/v1/compare", json=QUESTION).status_code == 503
+    # A new UTC day, and the client still has the one comparison its hour allows.
+    day.now = NOON + timedelta(days=1)
+    assert [api.post("/v1/compare", json=QUESTION).status_code for _ in range(2)] == [200, 429]
 
 
 def test_a_comparison_takes_a_question_and_a_session_and_nothing_else():

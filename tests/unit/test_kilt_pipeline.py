@@ -111,6 +111,9 @@ def test_the_embedder_sends_to_the_endpoint_the_environment_names(monkeypatch):
         ("http://api.deepinfra.com/v1/openai/embeddings", "http://"),
         # A name resolves wherever its resolver says, so even localhost is not taken as loopback.
         ("http://localhost:8080/v1/embeddings", "http://"),
+        # An address that is not loopback would carry the key off the machine in cleartext.
+        ("http://10.0.0.5:8000/v1/embeddings", "http://"),
+        ("http://[2001:db8::5]:8000/v1/embeddings", "http://"),
         ("ftp://api.deepinfra.com/v1/openai/embeddings", "ftp://"),
         ("api.deepinfra.com/v1/openai/embeddings", "no scheme"),
         # Quotes kept by whatever read the variable's file: the value starts with one, no scheme.

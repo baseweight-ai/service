@@ -16,6 +16,8 @@ Where to bound the body: in the server, whose uvicorn 0.54.0 has no option for a
 
 **Origins.** `ListedOrigins`, added last and so outermost, answers any request whose `Origin` names no configured origin: `403` `invalid_request`, "this origin may not call the API", before CORS or any route sees it, preflights included. A request with no `Origin` passes, since a browser sends one on every cross-origin request and other clients send none. CORS still answers the listed origins, and its headers reach every answer to them, a 413 included. Every non-2xx is now the envelope, which the plain-text preflight refusal was not.
 
+**Superseded in part.** ADR 0051 corrects the statement in **Origins** that every non-2xx is now the envelope. A listed origin's preflight for a method CORS does not allow is still answered by Starlette's plain-text `400`, as the project owner accepted on 2026-10-23.
+
 **Published.** Neither status is in `openapi.json`, as 404 and 405 are not (ADR 0015), so the published schema is unchanged. §6 is unchanged: every request it describes, written compactly, is within the bound, and it already restricts CORS to the configured origins.
 
 ## Consequences

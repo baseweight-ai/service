@@ -5,7 +5,7 @@ A provider's rate limit and spend limit keep their meaning; any other failure of
 call or its provider is an upstream error, while the rewrite's falls back to the query alone.
 """
 
-import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -78,6 +78,8 @@ ROUTE = "/v1/chat"
 COMPARE = "/v1/compare"
 # Where Fly's proxy puts the address of the client it took a request from.
 CLIENT_HEADER = "Fly-Client-IP"
+# The prefix an IPv6 client is keyed by: a host can take any address inside its /64.
+CLIENT_PREFIX = 64
 MAX_STEPS = 1
 # The most of a request's body that is read. The longest request either route accepts, written
 # compactly with every character escaped, is 25,574 bytes, and 32 KiB leaves room for whitespace.
@@ -96,10 +98,6 @@ FLOORS = Path(__file__).parent / "probe.toml"
 # waiting, longer than the one burst of failed calls measured, in which every call failed for
 # about 21 s, while a lone failure is retried after 2 s.
 PROBE_WAITS_S = (2.0, 4.0, 8.0, 16.0)
-# Health reads the index on threads of its own. Turns hold the default ones for as long as their
-# calls take, and a probe queued behind them would have the host restart a service that is up;
-# two, so that one slow read does not hold up the next probe.
-PROBING = ThreadPoolExecutor(2, thread_name_prefix="health")
 
 NO_TELEMETRY = {"tracing": False, "metrics": False, "logs": False}
 WAIT = {
@@ -500,9 +498,23 @@ def workflow(
 
 
 def client(request: Request) -> str:
-    """The address a request came from: Fly's proxy names it in Fly-Client-IP, else the peer's."""
+    """Who a request came from, by the address Fly's proxy names in Fly-Client-IP, else the peer's.
+
+    An IPv6 address is keyed by the /64 it lies in, since a host can take any address inside its
+    own; an IPv4 address keys on itself, written plainly or mapped into IPv6, as every mapped
+    address shares one /64. A value that is no address keys on itself as written.
+    """
     peer = request.client.host if request.client else ""
-    return request.headers.get(CLIENT_HEADER) or peer
+    address = request.headers.get(CLIENT_HEADER) or peer
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if isinstance(parsed, ipaddress.IPv6Address):
+        if parsed.ipv4_mapped is None:
+            return str(ipaddress.ip_network((parsed, CLIENT_PREFIX), strict=False))
+        parsed = parsed.ipv4_mapped
+    return str(parsed)
 
 
 def ceilings(stages: Stages) -> budget.Ceilings:
@@ -754,7 +766,7 @@ def comparison(
     most: budget.Ceilings,
     tabs: list[budget.Tab],
 ) -> schemas.CompareResponse:
-    """Each rung's answer to `request`, the rungs run at once, each charged to a tab in `tabs`.
+    """Each rung's answer to `request`, the rungs run at once, each charged to its own of `tabs`.
 
     Each rung runs in a thread handed this comparison's span, which a thread does not inherit, so
     every rung's spans fall in the comparison's one trace.
@@ -764,7 +776,6 @@ def comparison(
     opening = workflow(request, captured, "compare", COMPARE)
     with telemetry.span(TRACER, "compare.turn", "CHAIN", opening) as span:
         current = context.get_current()
-        tabs.extend(budget.Tab() for _ in RUNGS)
 
         def run(name: str, tab: budget.Tab) -> schemas.Rung:
             token = context.attach(current)
@@ -810,24 +821,25 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
     )
     app.add_exception_handler(HTTPException, unrouted)
 
-    def indexed() -> Index:
-        with opened(stages.connect) as conn:
-            return stages.index(conn)
+    # The index is read once, here, so that a probe opens no connection and waits for nothing:
+    # whoever sends one cannot drive the database, keep it from suspending or delay another probe.
+    with opened(stages.connect) as conn:
+        index = stages.index(conn)
+    reported = schemas.Health(
+        status="ok",
+        git_sha=settings.git_sha,
+        index_version=served({index.version}),
+        generator_model=stages.generator.model,
+        embedding_model=stages.embedder.model,
+        reranker_model=stages.scorer.model,
+        corpus=settings.corpus,
+        doc_count=index.documents,
+        chunk_count=index.chunks,
+    )
 
     @app.get("/v1/health", responses=documented(500))
     async def health() -> schemas.Health:
-        index = await asyncio.get_running_loop().run_in_executor(PROBING, indexed)
-        return schemas.Health(
-            status="ok",
-            git_sha=settings.git_sha,
-            index_version=served({index.version}),
-            generator_model=stages.generator.model,
-            embedding_model=stages.embedder.model,
-            reranker_model=stages.scorer.model,
-            corpus=settings.corpus,
-            doc_count=index.documents,
-            chunk_count=index.chunks,
-        )
+        return reported
 
     about = schemas.Meta(
         models=schemas.Models(
@@ -857,22 +869,15 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         # The day first, so a chat the spent day refuses uses none of its client's hour.
         limits.cap.admit()
         limits.chats.admit(client(http))
-        tab = budget.Tab()
-        try:
-            return turn(request, settings, stages, tab, limits.ceilings)
-        finally:
-            limits.cap.charge(tab.usd)
+        return turn(request, settings, stages, budget.Tab(limits.cap), limits.ceilings)
 
     @app.post(COMPARE, responses=documented(400, 429, 500, 503))
     def compare(request: schemas.CompareRequest, http: Request) -> schemas.CompareResponse:
         # A rung's failure is its own answer, so the request fails only at the cap or the limit.
         limits.cap.admit()
         limits.comparisons.admit(client(http))
-        tabs: list[budget.Tab] = []
-        try:
-            return comparison(request, settings, stages, limits.ceilings, tabs)
-        finally:
-            limits.cap.charge(sum(tab.usd for tab in tabs))
+        tabs = [budget.Tab(limits.cap) for _ in RUNGS]
+        return comparison(request, settings, stages, limits.ceilings, tabs)
 
     app.openapi = partial(contract, app)
     return app

@@ -14,6 +14,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 from app.retrieval import hybrid
 from ingest import embed
 from ingest.embed import Embedder, EmbeddingFailed, secured
+from tests.contract.test_limits import flooding
 from tests.integration.test_generation import answering, cut_off, serving
 from tests.unit.test_rrf import capture
 
@@ -201,6 +202,29 @@ def test_a_reply_that_does_not_answer_each_input_with_a_direction_is_refused(rep
     assert (refused.value.refusal, refused.value.status) == (check, None)
 
 
+@pytest.mark.parametrize("declared", [False, True], ids=["unannounced", "declared"])
+def test_a_reply_past_its_bound_is_refused_before_it_is_read_whole(declared):
+    # Two queries of two dimensions are bounded at 2 x 2 x 64 + 65,536 = 65,792 bytes, so a reply
+    # of 32 MiB is refused, and the client hangs up before the server has sent it all.
+    respond, written = flooding(32 * 2**20, declared)
+    with serving(respond) as url, pytest.raises(EmbeddingFailed) as refused:
+        hosted(url).queries(["where is it?", "and here?"])
+    assert (refused.value.refusal, refused.value.status) == ("oversized", None)
+    assert len(written) == 1 and written[0] < 32 * 2**20
+
+
+def test_a_reply_of_its_whole_bound_is_read_and_one_byte_more_is_refused():
+    # One query of two dimensions is bounded at 1 x 2 x 64 + 65,536 = 65,664 bytes, which JSON's
+    # whitespace after the reply fills.
+    status, body = embedded([3.0, 4.0])
+    whole = body + b" " * (65_664 - len(body))
+    with serving(answering((status, whole), (status, whole + b" "))) as url:
+        vectors, _ = hosted(url).queries(["where is it?"])
+        with pytest.raises(EmbeddingFailed, match="more than 65,664 bytes"):
+            hosted(url).queries(["where is it?"])
+    assert vectors.tolist() == [[pytest.approx(0.6), pytest.approx(0.8)]]
+
+
 def test_an_error_status_is_raised_with_the_start_of_its_body():
     respond = answering((401, b'{"error":{"message":"missing API key"}}'))
     with (
@@ -235,6 +259,12 @@ def test_a_redirect_is_not_followed_so_the_key_reaches_no_other_host(status):
     assert forwarded == []
 
 
+class Undeclared(io.BytesIO):
+    """A response's body, sent with no length declared, as a reply's can be."""
+
+    length = None
+
+
 class Opener:
     """Answers each request with a vector an input, recording the timeout it was sent with."""
 
@@ -244,7 +274,7 @@ class Opener:
     def open(self, request, timeout):
         self.timeouts.append(timeout)
         inputs = json.loads(request.data)["input"]
-        return io.BytesIO(embedded(*[[1, 0]] * len(inputs))[1])
+        return Undeclared(embedded(*[[1, 0]] * len(inputs))[1])
 
 
 def test_a_query_waits_for_its_measured_p95_and_a_batch_of_documents_longer(monkeypatch):

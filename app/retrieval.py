@@ -26,7 +26,17 @@ from psycopg.rows import tuple_row
 
 from app import telemetry
 from ingest.build_index import HNSW_EF_SEARCH, PROMPT_CHUNKS, RERANK_CANDIDATES, RRF_K
-from ingest.embed import Embedder, EmbeddingFailed, Unredirected, error_detail, secured, send
+from ingest.embed import (
+    NUMBER_BYTES,
+    REPLY_ALLOWANCE,
+    Embedder,
+    EmbeddingFailed,
+    Unredirected,
+    error_detail,
+    read_within,
+    secured,
+    send,
+)
 from ingest.run_ingest import TEXT_SEARCH_CONFIG
 
 BM25_K1 = 1.2
@@ -310,6 +320,12 @@ class CorpusCache:
         return self._corpus
 
 
+def _whole(count: object) -> int | None:
+    """`count` if it is a whole number from 0, the only count a provider can bill, else None."""
+    whole = isinstance(count, int) and not isinstance(count, bool) and count >= 0
+    return count if whole else None
+
+
 def _embedding(embedder: Embedder) -> dict[str, str]:
     """The embedding model's attributes under both conventions."""
     return dict.fromkeys(("embedding.model", "embedding.model_name"), embedder.model)
@@ -336,7 +352,7 @@ def _vectors(queries: Sequence[str], embedder: Embedder) -> tuple[list[list[floa
                 span.set_attribute("app.embedding.refusal", error.refusal)
             marked(error, "embedding")
             raise
-        price = EMBEDDING_PRICES.get(embedder.model)
+        tokens, price = _whole(tokens), EMBEDDING_PRICES.get(embedder.model)
         cost = None if tokens is None or price is None else tokens * price
         if tokens is not None:
             span.set_attribute("gen_ai.usage.input_tokens", tokens)
@@ -480,8 +496,15 @@ class Reranker:
         except urllib.error.HTTPError as error:
             failure = f"{self.endpoint} answered {error.code}: {error_detail(error)}"
             raise RerankFailed(failure, status=error.code) from error
+        # Read no further than a score for each text can take, so none is read without end.
+        most = len(texts) * NUMBER_BYTES + REPLY_ALLOWANCE
         with response:
-            reply = json.load(response)
+            raw = read_within(response, most)
+        if raw is None:
+            raise RerankFailed(
+                f"{self.endpoint} answered more than {most:,} bytes", refusal="oversized"
+            )
+        reply = json.loads(raw)
         scores = reply["scores"]
         if not isinstance(scores, list) or len(scores) != len(texts):
             raise RerankFailed(
@@ -509,15 +532,13 @@ class Reranker:
                 f"{self.endpoint} answered a score outside [0, 1], so not a probability",
                 refusal="out_of_range",
             )
-        tokens = reply.get("input_tokens")
-        counted = isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0
-        return values.tolist(), tokens if counted else None
+        return values.tolist(), _whole(reply.get("input_tokens"))
 
 
 def _billed(model: str, tokens: int | None) -> dict[str, int | float]:
     """A rerank's input tokens and their cost, each left out when it is not known, never zeroed."""
     billed: dict[str, int | float] = {}
-    if tokens is not None:
+    if (tokens := _whole(tokens)) is not None:
         billed["rag.rerank.input_tokens"] = tokens
         if (price := RERANKER_PRICES.get(model)) is not None:
             billed["app.cost_usd"] = tokens * price
