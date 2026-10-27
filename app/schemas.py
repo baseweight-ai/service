@@ -1,5 +1,3 @@
-"""The API's request, response and error bodies, from which its OpenAPI schema is generated."""
-
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,8 +20,6 @@ class Body(BaseModel):
 
 
 class Question(Body):
-    """A query and an optional session id; no other key, and no coercion."""
-
     model_config = ConfigDict(extra="forbid", strict=True)
 
     query: str = Field(min_length=1, max_length=QUERY_CHARACTERS, pattern=NO_NUL)
@@ -31,18 +27,12 @@ class Question(Body):
 
 
 class ChatRequest(Question):
-    """A question, and how many retrieved chunks the prompt takes.
-
-    The query's length bounds its characters and not its BM25 terms, which retrieval caps once it
-    has counted them, after the rewrite and the query's embedding are paid for.
-    """
+    """The query's length bounds characters, not BM25 terms, which are capped after paid calls."""
 
     top_k: int | None = Field(default=None, ge=1, le=PROMPT_CHUNKS)
 
 
 class Citation(Body):
-    """One citation: its marker in the answer, the chunk and page it cites, and its verdict."""
-
     marker: str
     chunk_id: str
     source_doc_id: str
@@ -62,8 +52,6 @@ class Usage(Body):
 
 
 class ChatResponse(Body):
-    """A cited answer; a value that does not exist, such as an uncited answer's ratio, is null."""
-
     answer: str
     citations: list[Citation]
     citation_supported_ratio: float | None
@@ -72,22 +60,15 @@ class ChatResponse(Body):
     index_version: str
     usage: Usage
     latency_ms: int
-    # What the daily cap charged the turn, an unreported cost at its most. The service always
-    # sets it, though the published schema leaves it nullable.
+    # The cap's charge, an unreported cost at its most; always set, though the schema allows null.
     charged_usd: float | None = None
 
 
 class CompareRequest(Question):
-    """A question for each rung of the ladder to answer.
-
-    Every rung that searches passes its top 8 to the generator, as the eval's rungs do, and
-    closed_book passes none, so no `top_k` is taken.
-    """
+    """Takes no `top_k`: each rung that searches passes its top 8, as the eval's rungs do."""
 
 
 class Health(Body):
-    """What is served and from which index."""
-
     status: Literal["ok"]
     git_sha: str
     index_version: str
@@ -100,15 +81,11 @@ class Health(Body):
 
 
 class Model(Body):
-    """A model's id as it is served, and its licence; null when none is on record for that id."""
-
     id: str
     license: str | None
 
 
 class Models(Body):
-    """The models a turn calls."""
-
     generator: Model
     judge: Model
     embedding: Model
@@ -124,8 +101,6 @@ class Limits(Body):
 
 
 class Meta(Body):
-    """The models and licences, the corpus and its attribution, the pipeline served and limits."""
-
     models: Models
     corpus: str
     attribution: str
@@ -135,24 +110,17 @@ class Meta(Body):
 
 
 class Error(Body):
-    """What failed, as one of five codes, and the id of the request it failed in."""
-
     code: Code
     message: str
     request_id: str
 
 
 class Envelope(Body):
-    """The body of every response that is not a 2xx."""
-
     error: Error
 
 
 class Rung(Body):
-    """One rung's cited answer, the titles of the passages it took, its latency and its usage.
-
-    A rung that failed has no answer, citations, titles or usage, and names its failure in `error`.
-    """
+    """A failed rung names its failure in `error`, with no answer, citations, titles or usage."""
 
     name: Literal["closed_book", "bm25", "hybrid", "full"]
     label: str
@@ -162,13 +130,12 @@ class Rung(Body):
     latency_ms: int
     usage: Usage
     error: Error | None
-    # What the daily cap charged the rung, a failed one too. The service always sets it, though
-    # the published schema leaves it nullable.
+    # The cap's charge, a failed rung's too; always set, though the schema allows null.
     charged_usd: float | None = None
 
 
 class CompareResponse(Body):
-    """Each rung's answer to one question, in ladder order, from one trace."""
+    """`rungs` is in ladder order."""
 
     rungs: list[Rung]
     trace_id: str | None

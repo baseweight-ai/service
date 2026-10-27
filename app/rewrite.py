@@ -1,9 +1,4 @@
-"""Decompose a question into the searches for the separate facts it needs, to add to its own.
-
-The rewrite reads the question alone, as data, and asks for at most three self-contained search
-queries, none for a question of one fact; it decomposes and never expands. A reply is checked
-against both caps as it arrives, and a reply that passes loses the sub-queries that repeat.
-"""
+"""Decompose a question into the searches its separate facts need, and never expand it."""
 
 import urllib.error
 from collections.abc import Callable
@@ -36,27 +31,23 @@ MAX_SUB_QUERIES = 3
 SUB_QUERY_CHARACTERS = 200
 MAX_OUTPUT_TOKENS = 1024
 REASONING_EFFORT = "low"
-# Firing it costs the turn its sub-queries rather than its answer, so it sits below the call's
-# measured p95, where a stage with no fallback would sit above it. Provisional: the final value
-# waits on the eval measuring what falling back costs retrieval.
+# Below the call's measured p95, since firing costs only the sub-queries. Provisional until the
+# eval measures what falling back costs retrieval.
 TIMEOUT_S = 1.0
 
 
 def _collapsed(text: str) -> str:
-    """`text` with each run of whitespace made one space and none left at either end."""
     return " ".join(text.split())
 
 
 def _folded(text: str) -> str:
-    """`text` casefolded with every whitespace character removed, the form repeats compare in."""
     return "".join(text.casefold().split())
 
 
 class Decomposed(BaseModel):
-    """The reply the model must give: its schema is sent to the provider and checks what returns.
+    """The caps are checked here rather than declared in the schema.
 
-    The caps are checked here, on the reply as it arrives, rather than declared in the schema,
-    since Groq's page on structured outputs names no keyword for them in strict mode.
+    Groq's structured-outputs page, read on 2026-10-19, names no strict-mode keyword for them.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True, json_schema_extra=_undescribed)
@@ -66,7 +57,6 @@ class Decomposed(BaseModel):
     @field_validator("sub_queries")
     @classmethod
     def _within_the_caps(cls, sub_queries: list[str]) -> list[str]:
-        """At most three sub-queries, each of 1 to 200 characters once collapsed, as collapsed."""
         if len(sub_queries) > MAX_SUB_QUERIES:
             raise ValueError(f"{len(sub_queries)} sub-queries, more than {MAX_SUB_QUERIES}")
         searched = [_collapsed(sub_query) for sub_query in sub_queries]
@@ -86,7 +76,6 @@ PROMPT_ID = (REWRITE.name, REWRITE.version)
 
 
 def request_body(query: str) -> dict[str, Any]:
-    """The rewrite's request: the static prompt and schema, then the query alone, as data."""
     return {
         "messages": [
             {"role": "system", "content": SYSTEM},
@@ -99,11 +88,7 @@ def request_body(query: str) -> dict[str, Any]:
 
 
 def kept(query: str, reply: Decomposed) -> tuple[str, ...]:
-    """`reply`'s sub-queries less each that repeats `query` or an earlier one, which is kept.
-
-    One holding a NUL is dropped too, flagging the current span: Postgres text cannot store it, so
-    its search would fail.
-    """
+    """A sub-query holding a NUL is dropped, since Postgres text cannot store it."""
     seen, chosen = {_folded(query)}, []
     for sub_query in reply.sub_queries:
         if "\x00" in sub_query:
@@ -116,8 +101,6 @@ def kept(query: str, reply: Decomposed) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class Rewrite:
-    """The sub-queries kept, whether the turn fell back to the query alone, and the call's cost."""
-
     sub_queries: tuple[str, ...]
     fallback: bool
     usage: Usage
@@ -128,7 +111,6 @@ class RewriteTruncated(Exception):
 
 
 def _limited(error: ProviderError) -> bool:
-    """Whether the provider refused for a rate limit or for its spend limit, as generation would."""
     return error.status == 429 or error.code == SPEND_LIMIT
 
 
@@ -141,15 +123,13 @@ def _timed_out(error: ProviderError) -> bool:
 
 
 def _called(query: str, provider: Callable[..., Any], body: dict[str, Any], span: Span) -> Rewrite:
-    """The one call's kept sub-queries, or none on a fallback, failing `span` unless timed out."""
     timed = partial(provider, timeout_s=TIMEOUT_S)
     try:
         response, spent = asked(timed, body, Usage())
     except ProviderError as error:
         if _limited(error):
             raise
-        # The timeout is set to cut the slowest calls, so its firing is designed rather than a
-        # fault and leaves the span's status unset; every other cause is unexpected.
+        # The timeout cuts the slowest calls by design, so its firing is no fault.
         if not _timed_out(error):
             telemetry.failed(span, error, client=True)
         # A whole error response bills nothing; a call that never answered may have been billed.
@@ -165,12 +145,6 @@ def _called(query: str, provider: Callable[..., Any], body: dict[str, Any], span
 
 
 def rewrite(query: str, provider: Callable[..., Any]) -> Rewrite:
-    """`query`'s sub-queries from one call to `provider`, waiting TIMEOUT_S, or none on a fallback.
-
-    A rate limit or the spend limit raises, as it would at generation. Any other provider error, a
-    reply outside the schema or the caps, or one cut short falls back, marking the span failed
-    unless it was the timeout, which cuts the slowest calls by design; anything else raises.
-    """
     body = request_body(query)
     called = {**telemetry.requested(provider, body, PROMPT_ID), "rag.query.strategy": "decompose"}
     with telemetry.span(TRACER, "query.rewrite", "LLM", called, trace.SpanKind.CLIENT) as span:

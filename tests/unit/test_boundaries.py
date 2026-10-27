@@ -15,7 +15,6 @@ def modules(package):
 
 
 def imported(path):
-    """Top-level package of every absolute import in a module."""
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
             yield from (alias.name.partition(".")[0] for alias in node.names)

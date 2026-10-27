@@ -58,20 +58,16 @@ USAGE = {"prompt_tokens": 100, "completion_tokens": 20}
 
 
 def reply(output, model="fake", usage=USAGE, finish_reason="stop"):
-    """A chat completion saying `output`, as JSON for a dict and as written for a string or None."""
     content = json.dumps(output) if isinstance(output, dict) else output
     choice = {"message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}
     return {"model": model, "choices": [choice], "usage": usage}
 
 
 def tags(text):
-    """How many literal opening and closing wrapper tags `text` holds."""
     return text.count("<untrusted source_id="), text.count("</untrusted>")
 
 
 class Fake:
-    """A provider returning, or raising, each of `responses` in turn and copying each request."""
-
     def __init__(self, *responses):
         self.responses, self.requests = list(responses), []
 
@@ -85,20 +81,16 @@ class Fake:
 
 
 def ask(*responses, question=QUESTION, chunks=CHUNKS):
-    """The generation for `question` over `chunks`, and the fake provider that answered it."""
     provider = Fake(*responses)
     return generate(question, chunks, provider), provider
 
 
 def messages(provider):
-    """The system and user message of each request `provider` received."""
     return [tuple(m["content"] for m in request["messages"]) for request in provider.requests]
 
 
 @contextmanager
 def serving(respond):
-    """A loopback HTTP server that answers every GET and POST with `respond(handler)`."""
-
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             respond(self)
@@ -120,11 +112,7 @@ def serving(respond):
 
 @contextmanager
 def redirecting(status, path, body):
-    """A loopback server answering `status` toward `path` on a second, which answers `body`.
-
-    The second records each Authorization header it is sent and reads no body, since a followed
-    301, 302 or 303 arrives as a GET without one. It yields the first's URL and those headers.
-    """
+    """A followed 301, 302 or 303 arrives at the second server as a GET with no body to read."""
     forwarded = []
 
     def elsewhere(handler):
@@ -147,10 +135,7 @@ def redirecting(status, path, body):
 
 @contextmanager
 def stalled():
-    """A loopback server that reads each request and answers none until the `with` block ends.
-
-    It sends nothing until the client has given up, so no ordering is left to chance.
-    """
+    """Nothing is answered until the client has given up, so no ordering is left to chance."""
     released = threading.Event()
 
     def stall(handler):
@@ -165,10 +150,7 @@ def stalled():
 
 
 def answering(*answers, seen=None):
-    """A loopback responder that reads each request and answers the next status and body.
-
-    Each request's path, Authorization header and JSON body go to `seen`, when it is given.
-    """
+    """Each request's path, Authorization header and JSON body go to `seen`, when it is given."""
     pending = list(answers)
 
     def respond(handler):
@@ -184,10 +166,7 @@ def answering(*answers, seen=None):
 
 
 def recording(monkeypatch, module):
-    """Each Authorization header a request is built with, and each URL sent through `module`.
-
-    Sending raises instead, so nothing leaves a test whatever the code under test does.
-    """
+    """Sending raises instead, so nothing leaves a test whatever the code under test does."""
     authorized, sent = [], []
 
     class Recorded(urllib.request.Request):
@@ -205,7 +184,6 @@ def recording(monkeypatch, module):
 
 
 def put(monkeypatch, name, value):
-    """Set the environment variable `name` to `value`, or unset it when `value` is None."""
     if value is None:
         monkeypatch.delenv(name, raising=False)
     else:
@@ -213,13 +191,10 @@ def put(monkeypatch, name, value):
 
 
 def hanging_up(handler):
-    """Reads the request and closes the connection without answering it."""
     handler.rfile.read(int(handler.headers["Content-Length"]))
 
 
 def erring(status):
-    """A loopback responder that answers `status` whole, asking to be retried in 7 seconds."""
-
     def respond(handler):
         handler.rfile.read(int(handler.headers["Content-Length"]))
         handler.send_response(status)
@@ -231,8 +206,6 @@ def erring(status):
 
 
 def cut_off(status, headers):
-    """A loopback responder that sends `status` and `headers`, then a body that breaks off."""
-
     def respond(handler):
         handler.rfile.read(int(handler.headers["Content-Length"]))
         handler.send_response(status)
@@ -250,7 +223,6 @@ ASKED = {"messages": [], "max_completion_tokens": 1}
 
 
 def completion_of(size):
-    """A well-formed chat completion's body of exactly `size` bytes, padded with spaces."""
     body = json.dumps(reply(WELL_FORMED)).encode()
     return body[:-1] + b" " * (size - len(body)) + b"}"
 
@@ -833,7 +805,6 @@ def test_counts_no_provider_could_have_billed_are_unknown_and_never_priced(count
 @pytest.mark.paid
 @pytest.mark.network
 def test_a_real_query_cites_only_chunks_that_exist():
-    """The first committed question, retrieved hybrid top 8 and answered by the configured model."""
     question = committed()[0]["question"]
     provider = OpenAICompatible.from_env()
     responses = []
@@ -866,7 +837,6 @@ def test_a_real_query_cites_only_chunks_that_exist():
 @pytest.mark.paid
 @pytest.mark.network
 def test_a_question_the_passages_cannot_answer_is_declined_with_no_claim():
-    """The first committed question, asked of the top 8 retrieved for the second."""
     asked, other = committed()[:2]
     retrieved = hybrid(
         other["question"], connect=db.connect, embedder=embedder(), statistics=corpus

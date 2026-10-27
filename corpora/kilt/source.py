@@ -1,8 +1,6 @@
-"""Where KILT's files are fetched from, the pins that identify them, and how a page is identified.
+"""The source is too large to hash on every fetch, so it is pinned by its response headers.
 
-The knowledge source at URL is too large to hash on every fetch, so it is pinned by the response
-headers in PINNED_HEADERS: a response whose headers differ is a different file. Gold ids and
-cluster ids name a page as ID_PREFIX followed by its page id.
+Gold ids and cluster ids name a page as ID_PREFIX followed by its page id.
 """
 
 import json
@@ -27,5 +25,4 @@ ID_PREFIX = "enwiki:"
 
 
 def page_id(line: bytes) -> str:
-    """The id of the page on one raw line of the knowledge source."""
     return json.loads(line)["wikipedia_id"]

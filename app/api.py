@@ -1,10 +1,3 @@
-"""The HTTP API: health, meta, cited chat over the served pipeline, `full`, and rung comparisons.
-
-Every response that is not a 2xx is one error envelope, and no failure is ever served as an answer.
-A provider's rate limit and spend limit keep their meaning; any other failure of a hosted model's
-call or its provider is an upstream error, while the rewrite's falls back to the query alone.
-"""
-
 import ipaddress
 import json
 import logging
@@ -72,13 +65,11 @@ from ingest.embed import floor
 PIPELINE = "full"
 ROUTE = "/v1/chat"
 COMPARE = "/v1/compare"
-# Where Fly's proxy puts the address of the client it took a request from.
 CLIENT_HEADER = "Fly-Client-IP"
-# The prefix an IPv6 client is keyed by: a host can take any address inside its /64.
 CLIENT_PREFIX = 64
 MAX_STEPS = 1
-# The most of a request's body that is read. The longest request either route accepts, written
-# compactly with every character escaped, is 25,574 bytes, and 32 KiB leaves room for whitespace.
+# The longest request either route accepts, compact with every character escaped, is 25,574
+# bytes; 32 KiB leaves room for whitespace.
 BODY_BYTES = 32_768
 LICENSES = {
     "openai/gpt-oss-120b": "Apache-2.0",
@@ -90,9 +81,7 @@ ORIGIN = re.compile(r"(?P<scheme>https?)://[a-z0-9-]+(\.[a-z0-9-]+)*(:(?P<port>[
 DEFAULT_PORTS = {"http": "80", "https": "443"}
 PROBE = "SELECT text, embedding::text FROM chunks ORDER BY id LIMIT 1"
 FLOORS = Path(__file__).parent / "probe.toml"
-# Seconds to wait before each further attempt at the probe's call: five attempts across 30 s of
-# waiting, longer than the one burst of failed calls measured, in which every call failed for
-# about 21 s, while a lone failure is retried after 2 s.
+# Five attempts across 30 s, longer than the one burst of failed calls measured, about 21 s.
 PROBE_WAITS_S = (2.0, 4.0, 8.0, 16.0)
 
 NO_TELEMETRY = {"tracing": False, "metrics": False, "logs": False}
@@ -124,8 +113,6 @@ LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Settings:
-    """The commit the service runs, what it says of its corpus, and the origins that may call it."""
-
     git_sha: str
     corpus: str
     attribution: str
@@ -151,14 +138,10 @@ def sent(origin: str) -> bool:
 
 
 class Named(Protocol):
-    """Whatever runs a model, named by the id of the model it runs."""
-
     model: str
 
 
 class Embeds(Named, Protocol):
-    """A hosted embedder, which retrieval embeds queries with and whose names imply a version."""
-
     provider: str
     dimensions: int
     query_prompt: str
@@ -169,20 +152,15 @@ class Embeds(Named, Protocol):
 
 
 class Serves(Named, Protocol):
-    """A provider of one model, which generation and judging call with a request body."""
-
     def __call__(self, body: dict[str, Any]) -> Any: ...
 
 
 @dataclass(frozen=True)
 class Stages:
-    """The pipeline's stages, each replaceable, and the objects that run its models.
+    """The pipeline's stages and the objects that run its models.
 
-    A turn hands each model's stage its object, and health and meta name each model by that same
-    object, so what they report is what runs. Retrieval opens its own connection, the others use
-    `connect`, and hands its last argument the candidates before it reranks them. `lexical` and
-    `fused` are the lower rungs' searches, and `closed_book` answers with no passage at all.
-    `index_version` is the one the embedder implies.
+    Health and meta name each model by the object a turn runs, so what they report is what runs.
+    `retrieve` hands its last argument the candidates before it reranks them.
     """
 
     connect: Callable[[], psycopg.Connection]
@@ -217,11 +195,7 @@ UPSTREAM = {
 
 
 def revision(root: Path = Path(__file__).parent) -> str:
-    """The commit checked out in the repository holding `root`, `-dirty` if its work tree differs.
-
-    Any file in the whole work tree counts, untracked ones too, since the process may be running
-    it. Without git, or with a repository git refuses, the service does not start, and says why.
-    """
+    """Untracked files make it `-dirty` too, since the process may be running one."""
 
     def git(*args: str) -> str:
         run = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
@@ -236,17 +210,13 @@ def revision(root: Path = Path(__file__).parent) -> str:
 def configured(
     corpus: str, attribution: str, page_url: Callable[[str, str], str], git_sha: str
 ) -> Settings:
-    """Settings naming the commit `git_sha` and the origins listed in CORS_ORIGINS."""
     listed = os.environ.get("CORS_ORIGINS", "").split(",")
     origins = [origin for origin in map(str.strip, listed) if origin]
     return Settings(git_sha, corpus, attribution, page_url, origins)
 
 
 def live(load: Callable[[], Embeds]) -> Stages:
-    """The real stages over DATABASE_URL, with the models LLM_*, JUDGE_MODEL and RERANKER_* name.
-
-    `load` builds the embedder last, so a missing variable fails before the embedder is built.
-    """
+    """`load` runs last, so a missing variable fails before the embedder is built."""
     generator, judge = OpenAICompatible.from_env(), OpenAICompatible.from_env("JUDGE_MODEL")
     scorer = Reranker.from_env()
     db.url()
@@ -283,9 +253,8 @@ def live(load: Callable[[], Embeds]) -> Stages:
 def matched(carried: Collection[str | None], implied: str) -> str:
     """The one index version in `carried`, refused unless it is the one the embedder `implied`.
 
-    A query embedded by one implementation and searched against vectors from another fails
-    without an error, so only the versions can tell them apart, and a refusal names both sides.
-    A ranking that found nothing carries none to differ, so it passes on, to be declined.
+    Vectors from another implementation rank a query without error, so only the versions tell
+    them apart. A ranking that found nothing carries none, so it passes on, to be declined.
     """
     if carried and set(carried) != {implied}:
         raise Unservable(
@@ -296,14 +265,12 @@ def matched(carried: Collection[str | None], implied: str) -> str:
 
 
 def waits(seconds: int | None) -> dict[str, str]:
-    """The Retry-After header asking a client to wait `seconds`, none where no wait is known."""
     return {} if seconds is None else {"Retry-After": str(seconds)}
 
 
 def provider_failure(
     provider: str, status: int | None, wait: int | None
 ) -> tuple[int, schemas.Code, str, Mapping[str, str]]:
-    """How a failed call to `provider` is answered: its 429 as a rate limit, any other as failed."""
     if status == 429:
         return 429, "rate_limited", f"{provider} is rate limiting the service", waits(wait)
     return 502, "upstream_error", f"{provider} failed", {}
@@ -312,8 +279,7 @@ def provider_failure(
 def invalid(error: RequestValidationError) -> str:
     """Each problem with the request once, named by the schema's field and never by what was sent.
 
-    A key the route's schema does not take is "unknown field", whichever route it was sent to, and
-    a problem with no field of its own is the body's, so the message is bounded by the schema.
+    An unknown key is named "unknown field", so the message is bounded by the schema.
     """
     problems = {}
     for problem in error.errors():
@@ -324,10 +290,7 @@ def invalid(error: RequestValidationError) -> str:
 
 
 def answered(error: Exception) -> tuple[int, schemas.Code, str, Mapping[str, str] | None]:
-    """The status, code, message and headers that a request raising `error` is answered with.
-
-    The message is the service's own, never the error's text, which can hold a provider's reply.
-    """
+    """`error`'s answer, in the service's or framework's words, never a provider's."""
     if isinstance(error, RequestValidationError):
         return 400, "invalid_request", invalid(error), {}
     if isinstance(error, HTTPException):
@@ -335,16 +298,13 @@ def answered(error: Exception) -> tuple[int, schemas.Code, str, Mapping[str, str
         code = "invalid_request" if error.status_code < 500 else "internal"
         return error.status_code, code, str(error.detail), error.headers
     if isinstance(error, ProviderError):
-        # The spend limit is named by the code in the provider's error object, which no status
-        # or wording of its message changes.
+        # The error object's code names the spend limit, whatever its status or message.
         if error.code == SPEND_LIMIT:
             return 503, "budget_exhausted", "the model provider's spend limit is reached", {}
         return provider_failure("the model provider", error.status, error.retry_after)
     if isinstance(error, TooManyTerms):
         return 400, "invalid_request", f"query: holds more than {MAX_TERMS} search terms", {}
     if (call := hosted_call(error)) is not None:
-        # The embedding or rerank call failed, by an error status, a refused reply, a timeout or a
-        # dropped connection, so its provider failed, as generation's provider can.
         status, wait = getattr(error, "status", None), getattr(error, "retry_after", None)
         return provider_failure(f"the {call} provider", status, wait)
     if isinstance(error, budget.Exhausted):
@@ -359,11 +319,7 @@ def answered(error: Exception) -> tuple[int, schemas.Code, str, Mapping[str, str
 
 
 def logged(error: Exception, request_id: str, status: int, code: schemas.Code) -> None:
-    """Log a failure that is not the client's by its type, code and frames.
-
-    The frames name each file, line and function, but no message or argument is logged, since a
-    provider's reply or the model's output can quote the query; the turn's span records the same.
-    """
+    """Log by type, code and frames only: a message or argument can quote the query."""
     if code != "invalid_request" and not isinstance(error, budget.Limited):
         failure = type(error).__qualname__
         LOG.error(
@@ -377,11 +333,6 @@ def logged(error: Exception, request_id: str, status: int, code: schemas.Code) -
 
 
 def recorded(error: Exception) -> tuple[int, schemas.Error, Mapping[str, str] | None]:
-    """The status, error and headers that answer `error`, under a request id of its own.
-
-    A failure the client did not cause is logged under that id; invalid input and the client's own
-    hourly limit are not logged.
-    """
     status, code, message, headers = answered(error)
     request_id = uuid.uuid4().hex
     logged(error, request_id, status, code)
@@ -389,14 +340,11 @@ def recorded(error: Exception) -> tuple[int, schemas.Error, Mapping[str, str] | 
 
 
 def failed(error: Exception) -> JSONResponse:
-    """The envelope answering `error`, as `recorded` makes it."""
     status, body, headers = recorded(error)
     return JSONResponse(schemas.Envelope(error=body).model_dump(), status, headers)
 
 
 class Enveloped(APIRoute):
-    """A route that answers every exception escaping it, invalid input included, as an envelope."""
-
     def get_route_handler(self) -> Callable[[Request], Any]:
         handle = super().get_route_handler()
 
@@ -410,12 +358,10 @@ class Enveloped(APIRoute):
 
 
 async def unrouted(request: Request, error: HTTPException) -> JSONResponse:
-    """The envelope for a path or method that no route serves."""
     return failed(error)
 
 
 def documented(*statuses: int) -> dict[int | str, dict[str, Any]]:
-    """The schema's entries for the envelope at each of `statuses`."""
     return {status: {"model": schemas.Envelope, **DOCUMENTED[status]} for status in statuses}
 
 
@@ -431,12 +377,11 @@ def contract(app: FastAPI) -> dict[str, Any]:
 
 
 def licensed(model_id: str) -> schemas.Model:
-    """`model_id` with the licence on record for it, None when there is none."""
     return schemas.Model(id=model_id, license=LICENSES.get(model_id))
 
 
 def marked(answer: str, ends: Sequence[int]) -> str:
-    """`answer` with a marker after each of `ends`, in ascending order, numbered from c1."""
+    """`answer` with a marker after each of `ends`, which must ascend."""
     parts, at = [], 0
     for n, end in enumerate(ends, 1):
         parts += [answer[at:end], f"[c{n}]"]
@@ -450,7 +395,6 @@ def cited(
     verdict: Verdict,
     settings: Settings,
 ) -> schemas.Citation:
-    """`citation` as the response gives it, under `marker`."""
     hit = citation.source
     return schemas.Citation(
         marker=marker,
@@ -465,7 +409,6 @@ def cited(
 
 
 def invoked(name: str) -> dict[str, str]:
-    """The attributes of a span that invokes the workflow `name`, under the GenAI conventions."""
     return {"gen_ai.operation.name": "invoke_workflow", "gen_ai.workflow.name": name}
 
 
@@ -475,7 +418,6 @@ def workflow(
     name: str = PIPELINE,
     route: str = ROUTE,
 ) -> dict[str, str]:
-    """A request's attributes as it opens: workflow, route, any session, and any captured query."""
     attributes = {**invoked(name), "app.route": route}
     if request.session_id is not None:
         attributes |= dict.fromkeys(("session.id", "gen_ai.conversation.id"), request.session_id)
@@ -485,21 +427,18 @@ def workflow(
 
 
 def traced(span: trace.Span) -> str | None:
-    """The id of `span`'s trace, None unless the span is recording."""
     return trace.format_trace_id(span.get_span_context().trace_id) if span.is_recording() else None
 
 
 def elapsed(stages: Stages, started: float) -> int:
-    """The whole milliseconds since `started`, by the stages' clock."""
     return round((stages.clock() - started) * 1000)
 
 
 def client(request: Request) -> str:
     """Who a request came from, by the address Fly's proxy names in Fly-Client-IP, else the peer's.
 
-    An IPv6 address is keyed by the /64 it lies in, since a host can take any address inside its
-    own; an IPv4 address keys on itself, written plainly or mapped into IPv6, as every mapped
-    address shares one /64. A value that is no address keys on itself as written.
+    An IPv6 address keys by its /64, since a host can take any address inside it; an IPv4-mapped
+    address keys by its IPv4 address, as every mapped address shares one /64.
     """
     peer = request.client.host if request.client else ""
     address = request.headers.get(CLIENT_HEADER) or peer
@@ -515,7 +454,6 @@ def client(request: Request) -> str:
 
 
 def ceilings(stages: Stages) -> budget.Ceilings:
-    """The most each stage of a chat can bill, on the models `stages` run."""
     return budget.Ceilings(
         generator=stages.generator.model,
         judge=stages.judge.model,
@@ -527,11 +465,6 @@ def ceilings(stages: Stages) -> budget.Ceilings:
 
 @dataclass(frozen=True)
 class Answered:
-    """An answer, its citations, the titles of its passages, and what writing it cost.
-
-    `index_version` is None for an answer that read no index.
-    """
-
     answer: str
     citations: list[schemas.Citation]
     ratio: float | None
@@ -544,13 +477,11 @@ class Answered:
 def searched_full(
     question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilings
 ) -> tuple[Ranking, Usage]:
-    """The served search: `question` rewritten, then retrieved and reranked, and its cost."""
     with tab.stage(most.rewrite(question)) as paid:
         rewritten = stages.rewrite(question, stages.generator)
         paid(rewritten.usage.cost_usd)
     queries = [question, *rewritten.sub_queries]
-    # No rerank call is made until retrieval hands over the candidates it will send, so until
-    # then the embedding alone bounds the stage, and from then on their text bounds the rerank.
+    # Until retrieval names the candidates it will rerank, the embedding alone bounds the stage.
     with tab.stage(most.retrieval(queries)) as paid:
 
         def reranking(candidates: Sequence[Hit]) -> None:
@@ -560,15 +491,13 @@ def searched_full(
             question, rewritten.sub_queries, stages.embedder, stages.scorer, reranking
         )
         paid(retrieved.cost_usd)
-    # Tokens count the language-model calls alone, the rewrite among them, and the cost adds
-    # retrieval's calls to theirs.
+    # Tokens count the language-model calls alone; the cost adds retrieval's calls.
     return retrieved.ranking, rewritten.usage + Usage(cost_usd=retrieved.cost_usd)
 
 
 def searched_hybrid(
     question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilings
 ) -> tuple[Ranking, Usage]:
-    """`question` searched by dense and BM25 fused, with no rewrite and no rerank, and its cost."""
     with tab.stage(most.retrieval([question])) as paid:
         retrieved = stages.fused(question, stages.embedder)
         paid(retrieved.cost_usd)
@@ -578,7 +507,7 @@ def searched_hybrid(
 def searched_bm25(
     question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilings
 ) -> tuple[Ranking, Usage]:
-    """`question` searched by BM25 alone, which calls no other service, so costs nothing."""
+    """BM25 calls no paid service, so its stage's ceiling is zero."""
     with tab.stage(0.0) as paid:
         retrieved = stages.lexical(question)
         paid(retrieved.cost_usd)
@@ -595,10 +524,6 @@ def cited_answer(
     most: budget.Ceilings,
     span: trace.Span,
 ) -> Answered:
-    """`question` answered from `ranking`'s first `top_k`: generated, then verified.
-
-    Each stage is charged to `tab` as it ends, by its cost or else the most its requests could bill.
-    """
     carried = {hit.index_version for hit in ranking}
     try:
         index_version = matched(carried, stages.index_version)
@@ -647,7 +572,6 @@ def turn(
     tab: budget.Tab,
     most: budget.Ceilings,
 ) -> schemas.ChatResponse:
-    """One cited answer: rewrite, retrieve, cut to the prompt, generate, verify."""
     started = stages.clock()
     captured = telemetry.capturing()
     with telemetry.span(TRACER, "chat.turn", "CHAIN", workflow(request, captured)) as span:
@@ -671,7 +595,6 @@ def turn(
 
 
 def recalled(question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilings) -> Answered:
-    """`question` answered from what the model knows, with no passage to cite or judge."""
     with tab.stage(most.generation(question, [], CLOSED_BOOK)) as paid:
         generation = stages.closed_book(question, stages.generator)
         paid(generation.usage.cost_usd)
@@ -686,8 +609,7 @@ def recalled(question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilin
     )
 
 
-# Each rung served, in ladder order: the plain words it is labelled with, and how it searches;
-# closed_book does not.
+# In ladder order, the order a comparison answers in.
 RUNGS = {
     "closed_book": (
         "No search: the model answers from what it learned in training, and cites nothing.",
@@ -720,7 +642,6 @@ def rung(
     most: budget.Ceilings,
     captured: bool,
 ) -> schemas.Rung:
-    """One rung's answer to `question`, or its failure named and logged as a failed request's is."""
     label, search = RUNGS[name]
     started = stages.clock()
     attributes = {**invoked(name), "app.rung": name}
@@ -772,11 +693,6 @@ def comparison(
     most: budget.Ceilings,
     cap: budget.DailyCap,
 ) -> schemas.CompareResponse:
-    """Each rung's answer to `request`, the rungs run at once, each on a tab of its own.
-
-    Each rung runs in a thread handed this comparison's span, which a thread does not inherit, so
-    every rung's spans fall in the comparison's one trace.
-    """
     started = stages.clock()
     captured = telemetry.capturing()
     opening = workflow(request, captured, "compare", COMPARE)
@@ -795,7 +711,6 @@ def comparison(
 
 
 def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None = None) -> FastAPI:
-    """The API over `stages`, reporting `settings`, enforcing `limits` or else the service's own."""
     limits = limits or budget.Limits(ceilings(stages))
     app = FastAPI(
         title="service",
@@ -856,7 +771,6 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         corpus=settings.corpus,
         attribution=settings.attribution,
         pipeline=PIPELINE,
-        # Taken from the limiter the chat route admits by, so the limit reported is the one held.
         limits=schemas.Limits(
             max_turns_per_hour=limits.chats.limit,
             max_output_tokens=MAX_OUTPUT_TOKENS,
@@ -888,7 +802,6 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
 
 
 def lowest(conn: psycopg.Connection) -> tuple[str, str | None]:
-    """The lowest-id chunk's text, and its stored vector as pgvector writes it, if it has one."""
     return conn.execute(PROBE).fetchone() or ("", None)
 
 
@@ -904,9 +817,8 @@ def probed(
 ) -> float:
     """The cosine of `text` embedded now with its `stored` vector, refused below `least`.
 
-    A cosine below the floor is the finding the probe exists for, and refuses at once. A failed
-    call finds nothing, so it is made again after each of PROBE_WAITS_S, and only one that never
-    completes refuses the start, as unverified. A reply with no token count is no failed call.
+    A low cosine refuses at once. A failed call finds nothing, so it is retried, and only one that
+    never completes refuses the start, as unverified.
     """
     for wait in (*PROBE_WAITS_S, None):
         try:
@@ -928,8 +840,6 @@ def probed(
             f" vector, below the probe's floor of {least}"
         )
     if tokens is None:
-        # The vector passed, so only the cost is unknown, which a turn already reports as null:
-        # the start goes on, and the log says why turns may report no cost.
         LOG.warning(
             "the embedder gave the startup probe no token count; its cosine of %.6f is at or above"
             " the floor of %s, so the service starts, but a turn whose embedding goes uncounted"
@@ -945,9 +855,8 @@ def ready(
 ) -> float:
     """The probe's cosine, once the index carries the version the embedder implies and it passes.
 
-    Started over a version mismatch, every turn would fail while health answered ok; started over
-    a changed implementation behind the same model id, which changes no version, every turn would
-    be ranked against another's vectors. The connection closes before the probe's calls begin.
+    A version mismatch would fail every turn while health answered ok; a changed implementation
+    behind the same model id changes no version, and only the probe finds it.
     """
     least = floor(stages.embedder.provider, stages.embedder.model, floors)
     with opened(stages.connect) as conn:
@@ -961,10 +870,7 @@ def ready(
 def launched(
     corpus: str, attribution: str, page_url: Callable[[str, str], str], load: Callable[[], Embeds]
 ) -> FastAPI:
-    """The API a running process serves: its commit read, its spans exported, its stages checked.
-
-    A model whose spend the daily cap cannot bound refuses the start before the probe's paid call.
-    """
+    """A model whose spend the cap cannot bound refuses the start before the probe's paid call."""
     git_sha = revision()
     telemetry.install(git_sha)
     settings = configured(corpus, attribution, page_url, git_sha)

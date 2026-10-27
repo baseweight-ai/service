@@ -1,5 +1,3 @@
-"""What the Makefile's targets reach and record, the secrets they need, and the tests they run."""
-
 import hashlib
 import os
 import re
@@ -79,10 +77,7 @@ def named(url):
 
 @pytest.fixture
 def project(tmp_path):
-    """A project with the stack's compose file, no migration yet, and a docker standing in.
-
-    The .env a case writes can hold the owner's password, so it is removed once the case ends.
-    """
+    """The .env a case writes can hold the owner's password, so it is deleted after the case."""
     (tmp_path / "ops" / "migrations").mkdir(parents=True)
     shutil.copy(ROOT / "ops" / "compose.yaml", tmp_path / "ops")
     (tmp_path / "bin").mkdir()
@@ -95,7 +90,6 @@ def project(tmp_path):
 
 @pytest.fixture
 def database():
-    """An owner URL for a database of its own on the local server, dropped once the case ends."""
     owner = os.environ["OWNER_DATABASE_URL"]
     params = conninfo_to_dict(owner)
     dropped = sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(SCRATCH))
@@ -109,10 +103,7 @@ def database():
 
 
 def shell(first, exported=None):
-    """A shell's environment: `first` and uv's directory ahead on PATH, HOME, and `exported`.
-
-    It holds nothing else of the owner's or the app's, whatever this process holds.
-    """
+    """No owner or app setting of this process reaches the shell, only `exported`."""
     uv = Path(os.environ.get("UV") or shutil.which("uv")).parent
     held = {name: value for name, value in os.environ.items() if name.startswith("DOCKER_")}
     return held | {
@@ -238,13 +229,11 @@ def test_the_owner_connection_ingest_and_index_write_through_names_its_database(
 
 
 def migrated(project, database):
-    """make migrate's status and output in `project`, writing to `database`."""
     app = os.environ["APP_DB_PASSWORD"]
     return made(project, "migrate", OWNER_DATABASE_URL=database, APP_DB_PASSWORD=app)
 
 
 def recorded(database):
-    """Each migration `database` records as applied, by name and sha256."""
     with psycopg.connect(database) as conn:
         return conn.execute("SELECT name, sha256 FROM migrations.applied ORDER BY name").fetchall()
 

@@ -1,7 +1,4 @@
-"""The API served over the KILT index: its embedder, and what it says of the corpus.
-
-Run as `uvicorn --factory corpora.kilt.service:create`.
-"""
+"""Run as `uvicorn --factory corpora.kilt.service:create`."""
 
 from urllib.parse import quote
 

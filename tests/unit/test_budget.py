@@ -1,5 +1,3 @@
-"""The service's own limits: stage ceilings worked by hand, the daily cap, and a request's tab."""
-
 import math
 from collections import deque
 from datetime import UTC, datetime, timedelta, timezone
@@ -19,13 +17,10 @@ NOON = datetime(2026, 10, 20, 12, tzinfo=UTC)
 
 
 def hit(text):
-    """A retrieved chunk holding `text`."""
     return Hit(1, "7", 0, 1, text, "v1", 0.5, "Larkmoor")
 
 
 class Clock:
-    """A wall clock that reads the time it is set to."""
-
     def __init__(self, now):
         self.now = now
 
@@ -34,7 +29,6 @@ class Clock:
 
 
 def tabbed(usd=1.0):
-    """A request's tab, and the day's cap of `usd` that its stages are held against."""
     cap = DailyCap(usd, Clock(NOON))
     return Tab(cap), cap
 
@@ -194,7 +188,6 @@ def test_a_hold_made_before_midnight_utc_takes_nothing_from_the_new_day():
 
 
 def refused(status, spent):
-    """A whole error response's ProviderError, after attempts that cost `spent`."""
     error = ProviderError("the provider answered an error", status)
     error.usage = spent
     return error
@@ -295,8 +288,6 @@ def test_an_admission_reads_its_own_clients_history_and_the_longest_idle_clients
     read = []
 
     class Watched(deque):
-        """A client's admissions, noting each read of one of them."""
-
         def __getitem__(self, at):
             read.append(id(self))
             return super().__getitem__(at)

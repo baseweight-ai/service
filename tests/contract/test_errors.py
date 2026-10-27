@@ -1,5 +1,3 @@
-"""Every non-2xx response is the one error envelope, and no failure is ever served as an answer."""
-
 import email.message
 import gzip
 import io
@@ -46,12 +44,10 @@ AS_GZIP = {**AS_JSON, "Content-Encoding": "gzip"}
 
 
 def logged(caplog):
-    """The records the API's own logger wrote."""
     return [record for record in caplog.records if record.name == "app.api"]
 
 
 def enveloped(response, status, code):
-    """`response`'s message, once it is checked to be the envelope with `status` and `code`."""
     assert response.status_code == status
     body = response.json()
     assert set(body) == {"error"}
@@ -76,13 +72,10 @@ def provider_error(status, body, headers=()):
 
 
 def failing(stage, error, **headers):
-    """The response to a chat whose `stage` raises `error`."""
     return posted(Service(fails={stage: error}), **headers)
 
 
 def replying(status, body, headers=()):
-    """A loopback responder answering every request whole, with `status`, `headers` and `body`."""
-
     def respond(handler):
         handler.rfile.read(int(handler.headers["Content-Length"]))
         sent = json.dumps(body).encode()
@@ -166,7 +159,6 @@ def test_a_failure_is_logged_by_its_type_and_code_without_its_text(caplog):
 
 
 def raised_from_a_cause():
-    """A RuntimeError raised from a KeyError, each carrying the secret, with both tracebacks."""
     try:
         try:
             raise KeyError(SECRET)

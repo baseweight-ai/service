@@ -1,8 +1,6 @@
-"""Tracing: one provider exporting every span over OTLP, and spans whose failures carry no text.
+"""Spans record an exception's type and frames, never its message, which can quote the question.
 
-A provider's reply and the model's output pass through exception messages and can quote the user's
-question, so a span records an exception's type and frames, as the API's log does, and a client span
-an error response's status. A question or answer is recorded only on opt-in, on the turn alone.
+A question, an answer or a sub-query is recorded only when the CAPTURE variable opts in.
 """
 
 import json
@@ -34,12 +32,10 @@ PARAMETERS = ("max_completion_tokens", "temperature", "reasoning_effort")
 EXPORT_TIMEOUT_S = 10.0
 # The exporter reads its headers from the first of these that is set.
 HEADER_VARIABLES = ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS")
-# True on a span where a guard refused; the Collector keeps every trace holding such a span.
 FLAGGED = "app.guard.flagged"
 
 
 def located(error: BaseException) -> str:
-    """Where `error` and each exception it was raised from broke: types and frames, no text."""
     lines, seen = [], set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
@@ -53,21 +49,12 @@ def located(error: BaseException) -> str:
 
 
 def flag(span: Span | None = None) -> None:
-    """Mark `span`, or the current span, as one where a guard refused.
-
-    The Collector keeps every trace holding such a span whatever its base rate, so a refusal the
-    turn survives, such as a sub-query dropped, is kept as surely as a failure.
-    """
+    """The Collector keeps every trace holding a flagged span, whatever its base rate."""
     (trace.get_current_span() if span is None else span).set_attribute(FLAGGED, True)
 
 
 def failed(span: Span, error: BaseException, client: bool = False) -> None:
-    """Mark `span` failed by `error`: its status, its type and an event holding its frames.
-
-    A `client` span also records the status of the error response that failed it, where the error
-    carries one, so that a retry can be judged by what the provider answered; a rate limit, which
-    the turn is refused for, flags it too.
-    """
+    """A `client` span records the error response's status, so a retry can be judged by it."""
     kind, module = type(error).__qualname__, type(error).__module__
     qualified = f"{module}.{kind}" if module and module != "builtins" else kind
     span.set_attribute("error.type", kind)
@@ -82,11 +69,7 @@ def failed(span: Span, error: BaseException, client: bool = False) -> None:
 
 
 class _Spanned:
-    """A span current for a `with` block; an exception leaving the block marks it failed.
-
-    The SDK's own recording would write the exception's message into the span's status and event,
-    so it is off, and the failure is recorded from the frames the exception passed through.
-    """
+    """The SDK's own recording would write the exception's message into the span, so it is off."""
 
     def __init__(
         self,
@@ -130,7 +113,6 @@ def span(
     attributes: Mapping[str, Any],
     span_kind: SpanKind = SpanKind.INTERNAL,
 ) -> _Spanned:
-    """A span named `name` of OpenInference kind `kind`, current for the `with` block it opens."""
     return _Spanned(tracer, name, kind, attributes, span_kind)
 
 
@@ -149,22 +131,15 @@ def handed[**P, R](call: Callable[P, R]) -> Callable[P, R]:
 
 
 def capturing() -> bool:
-    """Whether questions and answers are recorded, under the switch the GenAI conventions name."""
     return os.environ.get(CAPTURE, "").strip().lower() == "true"
 
 
 def provider_named(host: str | None) -> str | None:
-    """The provider the conventions name for `host`, or `host` itself where they name none."""
     return PROVIDERS.get(host, host)
 
 
 def requested(provider: Any, body: Mapping[str, Any], prompt: tuple[str, str]) -> dict[str, Any]:
-    """An LLM call's attributes known before it is made, under both conventions.
-
-    The provider is named by the host it calls, and a host the conventions name no provider for is
-    named by itself, since nothing else in the request says who serves it. A URL that does not parse
-    names none, so that the call fails as the provider's, as it would untraced.
-    """
+    """A URL that does not parse names no provider, so the call fails as it would untraced."""
     name, version = prompt
     parameters = {key: body[key] for key in PARAMETERS if key in body}
     attributes: dict[str, Any] = {
@@ -198,10 +173,6 @@ def requested(provider: Any, body: Mapping[str, Any], prompt: tuple[str, str]) -
 
 
 def responded(model: str | None, stopped: Sequence[str], usage: "Usage") -> dict[str, Any]:
-    """An LLM call's attributes once answered: the model, why it stopped, its tokens and its cost.
-
-    A count or cost that is None is left out, never recorded as 0.
-    """
     attributes: dict[str, Any] = {}
     if model:
         attributes |= dict.fromkeys(("gen_ai.response.model", "llm.model_name"), model)
@@ -225,11 +196,7 @@ def responded(model: str | None, stopped: Sequence[str], usage: "Usage") -> dict
 
 
 def provider(git_sha: str, processor: SpanProcessor) -> TracerProvider:
-    """A provider sending every span to `processor`, on a resource naming the commit and schema.
-
-    Every span is kept whatever OTEL_TRACES_SAMPLER says: which traces to keep is the Collector's
-    decision, made once a trace has ended and whether it failed is known.
-    """
+    """ALWAYS_ON: the Collector samples, once a trace has ended and whether it failed is known."""
     resource = Resource.create(
         {
             "service.name": SERVICE,
@@ -246,8 +213,7 @@ def vet_headers() -> None:
     """Refuse the exporter's header variable when the SDK would log it, secret and all.
 
     The SDK's parse logs an entry its pattern refuses, and its transport logs the value of a header
-    it cannot send, such as one a %0A decodes into a line break. So the variable is read first, by
-    the SDK's own pattern and decoding, and passes only if each header decodes to printable ASCII.
+    it cannot send, such as one a %0A decodes into a line break.
     """
     variable = next((name for name in HEADER_VARIABLES if os.environ.get(name)), None)
     if variable is None:
@@ -265,11 +231,10 @@ def vet_headers() -> None:
 
 
 def install(git_sha: str) -> None:
-    """Make this process's provider one that exports in batches over OTLP/HTTP.
+    """Export in batches over OTLP/HTTP, configured by OTEL_EXPORTER_OTLP_* but for the timeout.
 
-    The endpoint and headers come from OTEL_EXPORTER_OTLP_*, and default to the local Collector. The
-    timeout does not: the exporter's retries within it cover a Collector briefly out of reach, and a
-    longer one would only hold up shutdown.
+    The exporter's retries within the timeout cover a Collector briefly out of reach, and a longer
+    one would only hold up shutdown.
     """
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.trace.export import BatchSpanProcessor

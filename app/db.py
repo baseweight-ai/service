@@ -1,5 +1,3 @@
-"""Postgres access as the RLS-bound app role in DATABASE_URL, one tenant per transaction."""
-
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -22,39 +20,31 @@ SNAPSHOT = "SELECT pg_current_snapshot()::text"
 
 @dataclass(frozen=True)
 class Index:
-    """The served index's version, None unless every chunk carries the same one, and its size."""
-
     version: str | None
     documents: int
     chunks: int
 
 
 def url() -> str:
-    """The database DATABASE_URL names, refused when it is not set."""
     if not (named := os.environ.get("DATABASE_URL", "").strip()):
         raise RuntimeError("DATABASE_URL is not set; see .env.example")
     return named
 
 
 def connect() -> psycopg.Connection:
-    """Connect as the role in DATABASE_URL, in autocommit mode with tuple rows.
-
-    The API opens one per request rather than pooling them, so none it hands out can be stale.
-    """
+    """One connection per request, not pooled, so none handed out can be stale."""
     return connected("DATABASE_URL", url(), autocommit=True, row_factory=tuple_row)
 
 
 def index(conn: psycopg.Connection) -> Index:
-    """The version every chunk carries, None unless one, and how many documents and chunks."""
     return Index(*conn.execute(INDEX).fetchone())
 
 
 class IndexCache:
-    """`index`, read again only once some transaction has ended since it was last read.
+    """`index`, read again only once the snapshot moves, as it does when any writer ends.
 
-    The database's snapshot moves whenever a transaction that wrote anything ends, so no commit goes
-    unseen, and it is read before the index, so a stored index is never older than its key. Key and
-    index are stored as one pair, so two requests at once cannot pair one's key with the other's.
+    The snapshot is read first, so a stored index is never older than its key, and the pair is
+    stored as one, so two requests at once cannot pair one's key with the other's index.
     """
 
     def __init__(self) -> None:

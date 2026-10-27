@@ -1,5 +1,3 @@
-"""POST /v1/compare: one question answered by each rung of the ladder, each with its own costs."""
-
 import threading
 from datetime import timedelta
 
@@ -19,12 +17,10 @@ USAGE = {"input_tokens": 1600, "output_tokens": 212, "cost_usd": pytest.approx(0
 
 
 def compared(service, limits=None, body=QUESTION):
-    """The response to `body` posted to /v1/compare over `service`'s stages."""
     return client(service, limits=limits).post("/v1/compare", json=body)
 
 
 def rungs(response):
-    """Each rung of a comparison that answered, by name."""
     assert response.status_code == 200, response.text
     return {rung["name"]: rung for rung in response.json()["rungs"]}
 
@@ -41,7 +37,6 @@ def test_each_rung_answers_in_ladder_order_under_its_name_and_a_plain_label_of_i
 def test_each_rung_answers_from_its_own_search_and_cites_as_a_chat_does():
     service = Service()
     answered = rungs(compared(service))
-    # BM25 alone, dense and BM25 fused, and the served path, which rewrites the question first.
     assert sorted(service.searched) == [("fused", QUERY), ("lexical", QUERY)]
     assert service.rewrites == service.questions == [QUERY]
     for rung in (answered[name] for name in ("bm25", "hybrid", "full")):

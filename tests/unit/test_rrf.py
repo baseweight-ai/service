@@ -47,7 +47,6 @@ def hit(chunk_id, score=0.0):
 
 
 def arm(*chunk_ids):
-    """A ranking of `chunk_ids`, best first, scored as an arm might score it."""
     return [Scored(chunk_id, 1 / rank) for rank, chunk_id in enumerate(chunk_ids, 1)]
 
 
@@ -134,7 +133,6 @@ class ByChunkId:
 
 
 def stages(dense=(), bm25=()):
-    """Retrieval's stages, with arms that return `dense` and `bm25`, best first, and no database."""
     return {
         "connect": FakeConnection,
         "embedder": FakeEmbedder(),
@@ -145,16 +143,11 @@ def stages(dense=(), bm25=()):
 
 
 def run(scorer, dense=(), bm25=()):
-    """The ranking `retrieve` gives over `stages`."""
     return retrieve("q", scorer=scorer, **stages(dense, bm25)).ranking
 
 
 def capture(monkeypatch, *modules):
-    """Send the spans of `modules`, or of retrieval when none is given, to an in-memory exporter.
-
-    Only those modules' tracers are swapped, so a span opened on another module's tracer goes
-    uncaught, and nothing OTEL_* says changes that.
-    """
+    """Only the named modules' tracers are swapped, so another module's spans go uncaught."""
     monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
     exporter = InMemorySpanExporter()
     provider = TracerProvider(sampler=ALWAYS_ON, span_limits=UNLIMITED)

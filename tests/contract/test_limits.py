@@ -1,5 +1,3 @@
-"""The service's limits: the daily cap, each client's hourly chats, and requests refused unread."""
-
 import json
 import threading
 import time
@@ -43,7 +41,6 @@ CITED = bind(Service.answer, Service.claims, labelled(PROMPTED)).citations
 MOST = ceilings(Service().stages())
 # What the fake's generation and verification report they cost.
 GENERATED, VERIFIED = 0.00027, 0.000528
-# The most of a request's body the service reads, 32 KiB.
 BOUND = 32_768
 ELSEWHERE = "https://elsewhere.example"
 PREFLIGHT = {
@@ -53,17 +50,13 @@ PREFLIGHT = {
 
 
 def served(service, cap_usd=DAILY_CAP_USD):
-    """The day's cap, and a client of the API over `service` that charges it."""
     cap = DailyCap(cap_usd, Clock(NOON))
     limits = Limits(ceilings(service.stages()), cap)
     return cap, client(service, limits=limits)
 
 
 def guarded(service, per_hour):
-    """The day's cap, and a client of the API over `service` allowing `per_hour` chats a client.
-
-    The hour's clock stays at 0 s, so every chat it admits is admitted at the same moment.
-    """
+    """The hour's clock stays at 0 s, so every chat it admits is admitted at the same moment."""
     cap = DailyCap(DAILY_CAP_USD, Clock(NOON))
     limits = Limits(ceilings(service.stages()), cap, Limiter(per_hour, 3600.0, Clock(0.0)))
     return cap, client(service, limits=limits)
@@ -176,10 +169,7 @@ def test_the_providers_spend_limit_is_503_budget_exhausted_by_its_code_not_its_t
 
 
 def replies(*answers):
-    """A loopback responder answering each request with the next status, headers and body.
-
-    An answer of None sends nothing for a second, past the rerank's timeout in these tests.
-    """
+    """An answer of None sends nothing for a second, past the rerank's timeout in these tests."""
     pending = list(answers)
 
     def respond(handler):
@@ -364,11 +354,7 @@ def test_search_terms_are_counted_as_bm25_counts_them():
 
 
 def flooding(size, declared):
-    """A loopback responder answering 200 with `size` bytes of spaces, declaring them if asked.
-
-    The body goes out 64 KiB at a time for as long as the client takes it, and `written` holds how
-    many bytes each request was sent before its client hung up or the body ended.
-    """
+    """`written` holds what each request was sent before its client hung up or the body ended."""
     written = []
 
     def respond(handler):
@@ -597,8 +583,6 @@ def test_a_listed_origins_preflight_is_still_allowed():
     assert (response.status_code, response.headers["access-control-allow-origin"]) == (200, ORIGIN)
 
 
-# Requests answered with their body unread: by no route, by none for their method, by a route that
-# takes no body, and by CORS for a listed origin.
 UNREAD = {
     "a path no route serves": ("POST", "/v1/nowhere", {}),
     "a method the route does not serve": ("PUT", "/v1/chat", {}),
@@ -644,17 +628,12 @@ def test_a_spent_day_answers_503_before_the_request_is_traced_to_a_client(monkey
 
 
 def padded(size):
-    """A valid chat request of exactly `size` bytes: the question, then whitespace JSON allows."""
     opened = json.dumps(QUESTION).encode()[:-1]
     return opened + b" " * (size - len(opened) - 1) + b"}"
 
 
 def posted_in(chunks, declared=None):
-    """The status, headers and body of a chat posted in `chunks`, and how many the app asked for.
-
-    Each chunk is handed over only when the app asks for more of the body, so the count shows how
-    far into the body the app read before it answered. `declared` is the length the request states.
-    """
+    """Each chunk is handed over only when the app asks, so the count shows how far it read."""
     service, pending = Service(), list(chunks)
 
     async def receive():

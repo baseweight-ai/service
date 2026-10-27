@@ -74,7 +74,6 @@ class ByLength:
 
 
 def write(conn, texts):
-    """Insert a one-paragraph chunk per text, named c1, c2 and so on in id order."""
     for i, text in enumerate(texts, 1):
         place = {"source_doc_id": f"c{i}", "paragraph_from": 0, "paragraph_to": 1, "chunk_index": 0}
         stamp = {"chunker_version": "1", "source_sha256": ""}
@@ -86,7 +85,6 @@ def restamp(conn, index_version):
 
 
 def named(conn, ranked):
-    """The page of each chunk an arm ranked, in its order, whatever `conn`'s row factory."""
     with conn.cursor(row_factory=tuple_row) as cursor:
         pages = dict(cursor.execute("SELECT id, source_doc_id FROM chunks").fetchall())
     return [pages[r.chunk_id] for r in ranked]
@@ -109,7 +107,6 @@ def otters(owner):
 
 @pytest.fixture
 def indexed(owner):
-    """The fixture's 16 chunks in temporary tables, embedded by `Fake` and indexed."""
     temporary(owner, "documents", "chunks")
     run_ingest(SOURCE, parse, tokenize, gold={}, conn=owner)
     build_index(owner, Fake())
@@ -136,7 +133,6 @@ def shared():
 
 
 def sharing():
-    """An owner connection that reads the shared schema's tables in place of public's."""
     conn = connect()
     conn.execute(f"SET search_path TO {SNAPSHOT}, public")
     return conn
@@ -150,11 +146,7 @@ def bounded():
 
 
 def queued(writer, monitor, reingest):
-    """`reingest` running on `writer` in a thread, once `monitor` sees it wait for a lock.
-
-    It gives up watching after 10 s or once the reingest has finished, and says whether and when
-    it saw the wait; the caller joins the thread, and any error the reingest raises is kept.
-    """
+    """Watching gives up after 10 s or once the reingest ends; the caller joins the thread."""
     started = SimpleNamespace(failures=[], waited=False, at=None)
 
     def run():
@@ -178,7 +170,6 @@ def queued(writer, monitor, reingest):
 
 
 def search(monkeypatch, query):
-    """The ranking `retrieve` returns for `query` over the shared schema, and its spans by name."""
     exporter = capture(monkeypatch)
     ranking = retrieve(
         query, connect=sharing, embedder=Fake(), scorer=ByLength(), statistics=corpus
@@ -256,14 +247,11 @@ def test_bm25_puts_the_smaller_chunk_id_first_between_equal_scores(owner):
 
 
 class Keyed:
-    """A caller's connection, as the cache sees it: the key it reads and the statistics it would."""
-
     def __init__(self, name, key, row=(5, 2.0)):
         self.name, self.key, self.row = name, key, row
 
 
 def computed_by(monkeypatch, computing):
-    """The cache's statements answered from each caller's Keyed, `computing` run on each compute."""
 
     def rows(conn, query, params=None):
         if query == retrieval.CORPUS_KEY:
@@ -275,8 +263,6 @@ def computed_by(monkeypatch, computing):
 
 
 class Blocked:
-    """A connection in the transaction state `status`, counting the transaction blocks opened."""
-
     def __init__(self, status):
         self.info, self.blocks = SimpleNamespace(transaction_status=status), 0
 
@@ -543,8 +529,6 @@ def test_a_reingest_queued_while_a_turn_retrieves_fails_the_turn_rather_than_han
 
 
 class Held:
-    """`conn`, which, once it has locked `chunks`, calls `then` before it goes on."""
-
     def __init__(self, conn, then):
         self.conn, self.then = conn, then
 
@@ -692,7 +676,6 @@ def test_the_dense_arm_returns_its_full_depth_from_the_real_index():
 @pytest.mark.network
 @pytest.mark.paid
 def test_a_real_query_returns_a_reranked_ranking_50_deep(monkeypatch):
-    """The first committed question, embedded and reranked through the hosted APIs."""
     question = committed()[0]["question"]
     fused = hybrid(question, connect=db.connect, embedder=embedder(), statistics=corpus).ranking
     exporter = capture(monkeypatch)

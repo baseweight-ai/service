@@ -1,5 +1,3 @@
-"""A turn's response: markers rendered from the claims, citations, ratio, usage, trace and steps."""
-
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
@@ -26,7 +24,6 @@ from tests.unit.test_rrf import capture
 
 
 def chat(service):
-    """The body of a successful chat served by `service`."""
     response = posted(service)
     assert response.status_code == 200, response.text
     return response.json()
@@ -97,7 +94,6 @@ def test_usage_counts_the_language_model_tokens_and_every_calls_cost_an_unknown_
         "output_tokens": None,
         "cost_usd": None,
     }
-    # A retrieval whose cost is not known leaves the turn's unknown, whatever the rest cost.
     assert chat(Service(retrieved_cost=None))["usage"]["cost_usd"] is None
 
 
@@ -128,7 +124,6 @@ def test_the_prompt_takes_the_fused_ranking_in_order():
 def test_the_question_is_rewritten_then_retrieved_with_its_sub_queries_beside_it():
     service = Service(rewritten=Rewrite(("age of the ford",), False, Usage()))
     chat(service)
-    # The question is rewritten once, and retrieval searches it and its sub-query together.
     assert service.rewrites == service.questions == [QUESTION["query"]]
     assert service.sub_queries == [("age of the ford",)]
 

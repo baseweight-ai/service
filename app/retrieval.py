@@ -1,9 +1,4 @@
-"""Hybrid retrieval: dense and BM25 arms, fused by Reciprocal Rank Fusion, then reranked.
-
-`hybrid` returns the whole fused ranking and `retrieve` that ranking reranked, as deep as fusion
-keeps it, because retrieval is measured over all of it; `prompt_chunks` cuts either to the prompt's
-chunks afterwards. Each stage takes its collaborators as arguments and records its own span.
-"""
+"""Rankings are returned whole, not cut to the prompt, since retrieval is measured over all."""
 
 import json
 import os
@@ -114,9 +109,8 @@ READ = (
     " d.title FROM chunks AS c LEFT JOIN documents AS d ON d.source_doc_id = c.source_doc_id"
     " WHERE c.id = ANY(%(ids)s)"
 )
-# The most search terms a query or sub-query may hold, counted as BM25 counts them. BM25 scores
-# every chunk holding any term, so its cost grows with them; the committed questions hold at most
-# 20.
+# BM25 scores every chunk holding any term, so its cost grows with them; the committed questions
+# hold at most 20.
 MAX_TERMS = 32
 TERMS = (
     f"SELECT cardinality({lexemes('given.query')})"
@@ -129,8 +123,6 @@ EXPORT = "SELECT pg_export_snapshot()"
 
 @dataclass(frozen=True)
 class Hit:
-    """A chunk, the score the stage that ranked it gave it, and its page's title once it is read."""
-
     chunk_id: int
     source_doc_id: str
     paragraph_from: int
@@ -143,25 +135,20 @@ class Hit:
 
 @dataclass(frozen=True)
 class Scored:
-    """A chunk's id and the score an arm or fusion gave it, all an arm returns of a chunk."""
-
     chunk_id: int
     score: float
 
 
 @dataclass(frozen=True)
 class Corpus:
-    """What BM25 needs of the whole corpus: the chunk count and their mean length in lexemes."""
+    """`mean_length` is in lexemes, counted with repeats."""
 
     chunks: int
     mean_length: float
 
 
 class Scorer(Protocol):
-    """A reranker: a score per text for `query`, higher meaning more relevant, and tokens billed.
-
-    The count is the provider's own, or None where it reported none.
-    """
+    """A score per text, higher meaning more relevant, and the tokens billed, if reported."""
 
     model: str
 
@@ -173,14 +160,13 @@ Ranking = list[Hit]
 
 @dataclass(frozen=True)
 class Retrieval:
-    """A ranking, and the USD its calls cost: None when any one of them has no known cost."""
+    """`cost_usd` is None when any call's cost is unknown."""
 
     ranking: Ranking
     cost_usd: float | None
 
 
 def _searched(method: str, k: int, query_index: int | None = None) -> dict[str, Any]:
-    """A search's attributes under both conventions: how it ranks, how deep, and for which query."""
     searched = {
         "rag.retrieval.method": method,
         "rag.retrieval.k": k,
@@ -193,7 +179,6 @@ def _searched(method: str, k: int, query_index: int | None = None) -> dict[str, 
 
 
 def _found(hits: Sequence[Hit | Scored]) -> dict[str, list]:
-    """The span attributes for `hits`: their chunk ids and scores, in rank order."""
     return {
         "rag.retrieval.doc_ids": [str(hit.chunk_id) for hit in hits],
         "rag.retrieval.scores": [hit.score for hit in hits],
@@ -201,7 +186,6 @@ def _found(hits: Sequence[Hit | Scored]) -> dict[str, list]:
 
 
 def _retrieved(hits: Sequence[Hit]) -> dict[str, Any]:
-    """`_found` for a ranking read whole, with its index version when every hit carries the same."""
     retrieved: dict[str, Any] = _found(hits)
     if len(versions := {hit.index_version for hit in hits}) == 1 and None not in versions:
         retrieved["rag.index.version"] = versions.pop()
@@ -211,7 +195,6 @@ def _retrieved(hits: Sequence[Hit]) -> dict[str, Any]:
 def _rows(
     conn: psycopg.Connection, query: str, params: Mapping[str, Any] | None = None
 ) -> list[tuple[Any, ...]]:
-    """`query`'s rows as tuples, whatever row factory `conn` was opened with."""
     with conn.cursor(row_factory=tuple_row) as cursor:
         return cursor.execute(query, params).fetchall()
 
@@ -225,16 +208,14 @@ class TooManyTerms(Exception):
 
 
 def terms(conn: psycopg.Connection, queries: Sequence[str]) -> list[int]:
-    """Each query's search terms, in order: the distinct lexemes of its tsvector, as BM25 reads."""
     return [held for (held,) in _rows(conn, TERMS, {"queries": list(queries)})]
 
 
 def bounded(conn: psycopg.Connection, queries: Sequence[str]) -> list[int]:
-    """The places in `queries` of those within MAX_TERMS search terms, all counted at once.
+    """The places in `queries` of those within MAX_TERMS search terms; the first must be.
 
-    The first query is the question, refused with TooManyTerms past the cap; a sub-query past it is
-    dropped, as a repeat is, and either refusal flags the current span. Only the database's parser
-    and stemmer give BM25's terms, so they are counted on the connection the search will use.
+    Only the database's parser and stemmer give BM25's terms, so they are counted on the
+    connection the search will use.
     """
     counts = terms(conn, queries)
     within = [place for place, held in enumerate(counts) if held <= MAX_TERMS]
@@ -246,27 +227,17 @@ def bounded(conn: psycopg.Connection, queries: Sequence[str]) -> list[int]:
 
 
 def marked(error: BaseException, call: str) -> BaseException:
-    """`error`, marked as raised by the hosted `call`, with its type and text left as they were.
-
-    A timeout or a dropped connection raises the same type wherever it happens, so the mark is
-    what tells a caller that a hosted model's provider failed, while every span records the error
-    as it was raised.
-    """
+    """A timeout or dropped connection is the same type anywhere, so this mark names the call."""
     error.hosted_call = call
     return error
 
 
 def hosted_call(error: BaseException) -> str | None:
-    """The hosted call, "embedding" or "reranking", that `error` was raised by, if any."""
     return getattr(error, "hosted_call", None)
 
 
 def _checked(conn: psycopg.Connection) -> psycopg.Connection:
-    """`conn`, refused unless it is in autocommit mode with tuple rows.
-
-    On any other connection a read outside an explicit transaction would begin one that nothing
-    ends, holding its lock on chunks for as long as the connection lived.
-    """
+    """Without autocommit, a lone read would open a transaction nothing ends, holding its locks."""
     if not conn.autocommit or conn.row_factory is not tuple_row:
         raise Unservable("the connection is not in autocommit mode with tuple rows")
     return conn
@@ -274,7 +245,6 @@ def _checked(conn: psycopg.Connection) -> psycopg.Connection:
 
 @contextmanager
 def opened(connect: Callable[[], psycopg.Connection]) -> Iterator[psycopg.Connection]:
-    """A connection for one block, closed after it, refused unless autocommit with tuple rows."""
     conn = connect()
     try:
         yield _checked(conn)
@@ -285,11 +255,7 @@ def opened(connect: Callable[[], psycopg.Connection]) -> Iterator[psycopg.Connec
 def _connected(
     held: ExitStack, pool: Executor, connect: Callable[[], psycopg.Connection], n: int
 ) -> list[psycopg.Connection]:
-    """`n` connections from `connect`, opened at once, each closed when `held` unwinds.
-
-    Every one that opened is handed to `held` before any is checked, so one that failed to open or
-    is refused leaves none of the others open.
-    """
+    """Every opened one goes to `held` before any is checked, so a failure leaves none open."""
     attempts = [pool.submit(connect) for _ in range(n)]
     for attempt in attempts:
         if attempt.exception() is None:
@@ -298,7 +264,6 @@ def _connected(
 
 
 def _leading(held: ExitStack, conn: psycopg.Connection, export: bool) -> str | None:
-    """Begin `conn`'s transaction under ACCESS SHARE on chunks, exporting its snapshot if asked."""
     conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
     held.enter_context(conn.transaction())
     conn.execute(LOCK)
@@ -307,10 +272,10 @@ def _leading(held: ExitStack, conn: psycopg.Connection, export: bool) -> str | N
 
 @contextmanager
 def _joined(conn: psycopg.Connection, snapshot: str) -> Iterator[None]:
-    """A transaction on `conn` reading `snapshot` under ACCESS SHARE, refused rather than waiting.
+    """Take the lock without waiting, so the turn fails rather than deadlocks.
 
-    A reingest's TRUNCATE queued behind the leading connection's lock would hold this lock while
-    the leading connection waits for this one, a deadlock Postgres cannot see, so the turn fails.
+    A reingest's TRUNCATE queued behind the leading connection's lock would block this lock while
+    the leading connection waits for this one, a deadlock Postgres cannot see.
     """
     conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
     with conn.transaction():
@@ -320,16 +285,14 @@ def _joined(conn: psycopg.Connection, snapshot: str) -> Iterator[None]:
 
 
 def corpus(conn: psycopg.Connection) -> Corpus:
-    """The chunk count and mean chunk length that BM25 scores against."""
     return Corpus(*_rows(conn, CORPUS)[0])
 
 
 class CorpusCache:
-    """`corpus` for a connection, computed again whenever the chunks may have changed.
+    """`corpus`, computed again once the key moves, as it does with every ingest.
 
-    Chunk ids are never reused, so the key's id range moves with every ingest, the index version
-    changed or not. Key and corpus are stored as one pair and the key read with no lock held, so a
-    caller waits only while another computes.
+    Chunk ids are never reused, so the key's id range moves even when the index version does not.
+    The key is read with no lock held, so a caller waits only while another computes.
     """
 
     def __init__(self) -> None:
@@ -348,23 +311,15 @@ class CorpusCache:
 
 
 def _whole(count: object) -> int | None:
-    """`count` if it is a whole number from 0 below MOST_COUNTED, a count billed, else None."""
     whole = isinstance(count, int) and not isinstance(count, bool) and 0 <= count < MOST_COUNTED
     return count if whole else None
 
 
 def _embedding(embedder: Embedder) -> dict[str, str]:
-    """The embedding model's attributes under both conventions."""
     return dict.fromkeys(("embedding.model", "embedding.model_name"), embedder.model)
 
 
 def _vectors(queries: Sequence[str], embedder: Embedder) -> tuple[list[list[float]], float | None]:
-    """Each query's vector, from one embedding call for all of them, and that call's cost.
-
-    The call is a client span. Answered, it records the tokens billed and their cost at a listed
-    price, each if known; failed, why: an error response's status, the check that refused the reply,
-    or for a timeout or a lost connection its error type, its duration showing how long it took.
-    """
     called = {
         **_embedding(embedder),
         "gen_ai.operation.name": "embeddings",
@@ -390,11 +345,7 @@ def dense(
     k: int = RERANK_CANDIDATES,
     query_index: int = 0,
 ) -> list[Scored]:
-    """The `k` chunks whose embeddings are nearest the query's `embedding`, by cosine similarity.
-
-    An HNSW scan returns at most `HNSW_EF_SEARCH` rows, so a deeper `k` is refused rather than
-    returned short. The span names the query by `query_index`, 0 for the original.
-    """
+    """An HNSW scan returns at most HNSW_EF_SEARCH rows, so a deeper `k` is refused."""
     if k > HNSW_EF_SEARCH:
         raise ValueError(f"k = {k} is deeper than hnsw.ef_search = {HNSW_EF_SEARCH} can return")
     searched = _searched("dense", k, query_index)
@@ -418,10 +369,9 @@ def bm25(
     k: int = RERANK_CANDIDATES,
     query_index: int = 0,
 ) -> list[Scored]:
-    """The `k` chunks with the highest Okapi BM25 scores for any of `query`'s english lexemes.
+    """Okapi BM25 over any of `query`'s lexemes, summed in byte order so ties hold under any plan.
 
-    Terms are summed in byte order, so chunks whose terms score alike tie exactly under any plan.
-    `corpus` takes a pass over every chunk, so callers take it from a `CorpusCache`, not per query.
+    `corpus` takes a pass over every chunk, so callers take it from a `CorpusCache`.
     """
     searched = _searched("bm25", k, query_index)
     with telemetry.span(
@@ -443,11 +393,7 @@ def bm25(
 def rrf(
     rankings: Sequence[Sequence[Scored]], k: int = RRF_K, depth: int = RERANK_CANDIDATES
 ) -> list[Scored]:
-    """The `depth` best chunks by Reciprocal Rank Fusion, the sum over rankings of 1 / (k + rank).
-
-    Ranks count from 1 and the sums are exact fractions, so chunks tie only when their sums are
-    equal. A tie goes to the smaller chunk id, whatever order the rankings come in.
-    """
+    """Sums are exact fractions, so chunks tie only when their sums are equal."""
     method = {"rag.retrieval.method": "rrf", "rag.retrieval.k": depth, "rag.retrieval.rrf_k": k}
     with telemetry.span(TRACER, "retrieve.fuse", "CHAIN", method) as span:
         sums: defaultdict[int, Fraction] = defaultdict(Fraction)
@@ -461,11 +407,7 @@ def rrf(
 
 
 def read(conn: psycopg.Connection, fused: Sequence[Scored]) -> Ranking:
-    """Each of `fused`'s chunks whole, with its page's title, in its order and with its score.
-
-    One statement reads them all, so the text crosses once, for the chunks fusion kept. A page
-    with no row in `documents` gives a title of None.
-    """
+    """Reads text only for the chunks fusion kept, in one statement, so it crosses once."""
     found = {row[0]: row for row in _rows(conn, READ, {"ids": [r.chunk_id for r in fused]})}
     hits = []
     for ranked in fused:
@@ -475,10 +417,7 @@ def read(conn: psycopg.Connection, fused: Sequence[Scored]) -> Ranking:
 
 
 class RerankFailed(RuntimeError):
-    """The endpoint answered an error `status`, or a reply that failed the check `refusal` names.
-
-    An error response that asked for a wait in seconds lends it `retry_after`.
-    """
+    """`retry_after` is the seconds an error response asked the client to wait, if any."""
 
     def __init__(
         self,
@@ -492,11 +431,10 @@ class RerankFailed(RuntimeError):
 
 
 class Reranker:
-    """`model` behind DeepInfra's inference API under `base_url`, scoring every text in one request.
+    """Scores every text in one request to DeepInfra's inference API.
 
-    A score is the model's probability that the text answers the query, so a reply is refused
-    unless it gives each text, in order, one finite number in [0, 1]. No instruction is sent: the
-    provider's default is the one the model's own files give.
+    A score is the model's probability that the text answers the query, so each must be a finite
+    number in [0, 1]. No instruction is sent: the provider's default is the model's own.
     """
 
     def __init__(self, base_url: str, key: str, model: str = RERANKER_MODEL):
@@ -506,11 +444,7 @@ class Reranker:
 
     @classmethod
     def from_env(cls) -> "Reranker":
-        """The pinned model under RERANKER_BASE_URL, keyed by RERANKER_API_KEY.
-
-        Only the base is configured, so the endpoint cannot name a model the span does not. Both are
-        read without the whitespace around them, which would otherwise travel inside the request.
-        """
+        """Only the base is configured, so the endpoint cannot name a model the span does not."""
         names = ("RERANKER_BASE_URL", "RERANKER_API_KEY")
         base_url, key = (os.environ.get(name, "").strip() for name in names)
         if missing := [name for name, value in zip(names, (base_url, key)) if not value]:
@@ -519,7 +453,6 @@ class Reranker:
         return cls(secured("RERANKER_BASE_URL", base_url), key)
 
     def __call__(self, query: str, texts: Sequence[str]) -> tuple[list[float], int | None]:
-        """Each text's score for `query`, in order, and the input tokens the provider counted."""
         body = {"queries": [query] * len(texts), "documents": list(texts)}
         sent = urllib.request.Request(
             self.endpoint,
@@ -532,7 +465,6 @@ class Reranker:
             failure = f"{self.endpoint} answered {error.code}: {error_detail(error, self._key)}"
             wait = delay(error.headers)
             raise RerankFailed(failure, status=error.code, retry_after=wait) from error
-        # Read no further than a score for each text can take, so none is read without end.
         most = len(texts) * NUMBER_BYTES + REPLY_ALLOWANCE
         with response:
             raw = read_within(response, most)
@@ -578,7 +510,6 @@ class Reranker:
 
 
 def _billed(tokens: int | None, price: float | None, counted: str) -> dict[str, int | float]:
-    """The input tokens, as `counted`, and their cost at `price`: each left out unless known."""
     billed: dict[str, int | float] = {}
     if (tokens := _whole(tokens)) is not None:
         billed[counted] = tokens
@@ -588,11 +519,6 @@ def _billed(tokens: int | None, price: float | None, counted: str) -> dict[str, 
 
 
 def rerank(query: str, candidates: Sequence[Hit], scorer: Scorer) -> Retrieval:
-    """`candidates` scored by `scorer`, best first with ties in their given order, and the cost.
-
-    Scoring calls another service, so the span is a client span: a refused reply names there the
-    check that refused it, and an answered call the tokens billed and what they cost.
-    """
     ids = [str(hit.chunk_id) for hit in candidates]
     given = {
         "reranker.model_name": scorer.model,
@@ -624,7 +550,6 @@ def rerank(query: str, candidates: Sequence[Hit], scorer: Scorer) -> Retrieval:
 
 
 def prompt_chunks(ranking: Sequence[Hit], n: int = PROMPT_CHUNKS) -> Ranking:
-    """The first `n` chunks of a ranking, fused or reranked, for the prompt; it is left whole."""
     return list(ranking[:n])
 
 
@@ -639,12 +564,7 @@ def hybrid(
     bm25: Callable[..., list[Scored]] = bm25,
     fuse: Callable[[Sequence[Sequence[Scored]]], list[Scored]] = rrf,
 ) -> Retrieval:
-    """`query` and its `sub_queries` fused, not reranked, with its cost; any stage may be replaced.
-
-    Every query is embedded in one request before `connect` is called, so no connection waits on
-    it. `query` is refused if it holds too many terms, and a sub-query that does is dropped; each
-    one left reads in a thread on its own connection, on one snapshot under ACCESS SHARE.
-    """
+    """Every query is embedded before `connect` is called, so no connection waits on the call."""
     queries = [query, *sub_queries]
     setup = {**_searched("hybrid", RERANK_CANDIDATES), **_embedding(embedder)}
     with telemetry.span(TRACER, "retrieve", "RETRIEVER", setup) as span:
@@ -655,7 +575,6 @@ def hybrid(
             snapshot = _leading(held, conns[0], export=len(searched) > 1)
             corpus_stats = statistics(conns[0])
 
-            # A thread does not inherit the current span, so each query's thread is handed this one.
             @telemetry.handed
             def search(i: int) -> list[list[Scored]]:
                 with _joined(conns[i], snapshot) if i else nullcontext():
@@ -677,12 +596,7 @@ def lexical(
     statistics: Callable[[psycopg.Connection], Corpus],
     bm25: Callable[..., list[Scored]] = bm25,
 ) -> Retrieval:
-    """`query`'s BM25 ranking alone, read whole: no embedding, so no call to another service.
-
-    One connection counts the query's terms, refusing too many, then reads the statistics, the arm
-    and the chunks in one transaction under ACCESS SHARE on `chunks`, so a reingest waits for it
-    rather than landing between them.
-    """
+    """One transaction under ACCESS SHARE, so a reingest waits rather than lands between reads."""
     with telemetry.span(
         TRACER, "retrieve", "RETRIEVER", _searched("bm25", RERANK_CANDIDATES)
     ) as span:
@@ -709,12 +623,7 @@ def retrieve(
     rerank: Callable[[str, Sequence[Hit], Scorer], Retrieval] = rerank,
     reranking: Callable[[Sequence[Hit]], None] = lambda candidates: None,
 ) -> Retrieval:
-    """The hybrid ranking of `query` and its `sub_queries`, reranked against `query` alone.
-
-    Its cost is the embedding's and the rerank's together, unknown if either one's is. The
-    candidates are handed to `reranking`, read whole, before the rerank is called with them, so a
-    caller holds the text of any rerank call made, however the call ends.
-    """
+    """`reranking` gets the candidates first, so a caller can bound a rerank however it ends."""
     fused = hybrid(
         query,
         sub_queries=sub_queries,

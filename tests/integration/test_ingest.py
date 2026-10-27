@@ -293,10 +293,7 @@ def test_ingesting_the_same_fixture_twice_fails_and_leaves_the_chunk_count_uncha
 
 @pytest.fixture
 def ingested(owner):
-    """`owner` with `documents` and `chunks` as temporary copies, unique keys kept, of the fixture.
-
-    The real corpus is neither read nor changed.
-    """
+    """Temporary copies, unique keys kept, hold the fixture; the real corpus is untouched."""
     for table in ("documents", "chunks"):
         owner.execute(f"CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL)")
     run_ingest(SOURCE, parse, tokenize, gold={}, conn=owner)

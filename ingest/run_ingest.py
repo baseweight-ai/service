@@ -1,5 +1,3 @@
-"""Parse a fetched subset, chunk each page, and write the pages to `documents` and `chunks`."""
-
 import hashlib
 import os
 import statistics
@@ -45,11 +43,7 @@ class Ingested:
 
 
 def connect() -> psycopg.Connection:
-    """Connect as the role in OWNER_DATABASE_URL, in autocommit mode, printing where it connected.
-
-    The database is named by its user, host, port and name, never its password, so that ingest and
-    index say where they are about to write.
-    """
+    """Says where ingest and index will write, by user, host, port and name, never the password."""
     url = os.environ.get(URL_VARIABLE, "").strip()
     if not url:
         raise RuntimeError(f"{URL_VARIABLE} is not set; see .env.example")
@@ -60,11 +54,10 @@ def connect() -> psycopg.Connection:
 
 
 def connected(variable: str, url: str, **options: Any) -> psycopg.Connection:
-    """A connection to `url`, which `variable` holds, refused by name alone if `url` does not parse.
+    """Refuse `url` by `variable` alone if it does not parse, since libpq's refusal quotes it.
 
-    libpq's refusal of a URL quotes it, password included, and an error encoding it holds it whole,
-    so the URL is parsed before connecting and either failure replaced by an error that shows none
-    of it, raised outside the handler with nothing chained.
+    Its password is in that quote, and in an error encoding it, so the replacement is raised
+    outside the handler with nothing chained.
     """
     try:
         conninfo_to_dict(url)
@@ -79,7 +72,6 @@ def connected(variable: str, url: str, **options: Any) -> psycopg.Connection:
 
 
 def pretrained(model: str, revision: str) -> Tokenizer:
-    """The Hugging Face tokenizer of `model` at `revision`, adding no special tokens."""
     # Imported on use, since the served API imports this module but never tokenizes.
     import tokenizers
 
@@ -96,11 +88,7 @@ def run_ingest(
     conn: psycopg.Connection,
     replace: bool = False,
 ) -> Ingested:
-    """Write every page in `subset` and its chunks; `tokens` counts each chunk's whole text.
-
-    With `replace`, both tables are emptied in the transaction that refills them, so a run that
-    fails leaves them as they were rather than empty.
-    """
+    """With `replace`, both tables are emptied in the transaction that refills them."""
     documents, rows = [], []
     # Split at line feeds alone, as fetch split the source, so a record is the line page_id read.
     for record in subset.read_bytes().removesuffix(b"\n").split(b"\n"):
@@ -149,7 +137,6 @@ def search_indexes(conn: psycopg.Connection) -> int:
 
 
 def against_budget(size: int, *, budget: int, limit: int) -> str:
-    """`size` in MiB and as a share of `budget`, and `budget` as a share of the storage `limit`."""
     return (
         f"{size / MIB:,.1f} MiB, {size / budget:.1%} of the {budget / MIB:,.1f} MiB budget for the"
         f" index, which is {budget / limit:.0%} of the {limit / MIB:,.0f} MiB storage limit"
@@ -157,10 +144,7 @@ def against_budget(size: int, *, budget: int, limit: int) -> str:
 
 
 def report(ingested: Ingested, size: int, *, indexed: int, budget: int, limit: int) -> str:
-    """Page, chunk and token counts, and the size on disk against the budget for the index.
-
-    `indexed` bytes of that size are search indexes, which an earlier build leaves in place.
-    """
+    """`indexed` bytes of `size` are search indexes an earlier build left in place."""
     tokens = ingested.tokens
     pages = ingested.gold_pages + ingested.distractor_pages
     held = (

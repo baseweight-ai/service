@@ -1,5 +1,3 @@
-"""A chat request is checked at its boundaries before anything is retrieved or paid for."""
-
 import json
 
 import pytest
@@ -8,7 +6,6 @@ from tests.contract.fakes import Service, client, posted
 
 
 def chat(body):
-    """The status of `body` posted to /v1/chat, and the fake service that served it."""
     service = Service()
     return posted(service, body).status_code, service
 
@@ -19,7 +16,7 @@ def test_a_query_holds_1_to_2000_characters(length, status):
     query = "é" * length
     answered, service = chat({"query": query})
     assert answered == status
-    # The bound is what caps a query's BM25 terms, so a refused query reaches no stage.
+    # A query outside the bounds is refused before any stage runs, so nothing is paid for it.
     assert service.questions == ([query] if status == 200 else [])
 
 

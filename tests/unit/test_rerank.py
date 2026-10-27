@@ -1,5 +1,3 @@
-"""The hosted reranker: what it sends and accepts back, what its span records, and how it fails."""
-
 import json
 import math
 import traceback
@@ -23,7 +21,6 @@ def reply(**fields):
 
 
 def scored(*scores, tokens=42):
-    """A rerank reply giving `scores`, in order, for `tokens` input tokens."""
     return reply(scores=list(scores), input_tokens=tokens, request_id=None)
 
 
@@ -131,8 +128,6 @@ def test_a_redirect_is_not_followed_so_the_key_reaches_no_other_host(status):
 
 
 class Opener:
-    """Answers each request with a score a text, recording the timeout it was sent with."""
-
     def __init__(self):
         self.timeouts = []
 
@@ -242,8 +237,6 @@ def test_a_rerank_records_its_input_tokens_and_their_cost_on_a_client_span(monke
 
 
 class Billed:
-    """A scorer giving every text the same score, billed `tokens` under `model`."""
-
     def __init__(self, model, tokens):
         self.model, self.tokens = model, tokens
 

@@ -1,5 +1,3 @@
-"""The rewrite's request, and the checks a reply passes before any of its sub-queries is kept."""
-
 import hashlib
 import http.client
 import json
@@ -37,21 +35,17 @@ STRICT_SUBSET = {"type", "properties", "required", "additionalProperties", "item
 
 
 def checked(*sub_queries, question=QUESTION):
-    """The sub-queries kept from a reply holding `sub_queries`, once the reply passes its checks."""
     body = json.dumps({"sub_queries": list(sub_queries)})
     return kept(question, Decomposed.model_validate_json(body))
 
 
 @pytest.fixture
 def spans(monkeypatch):
-    """The rewrite's spans, kept in memory whatever OTEL_* says, with content capture off."""
     monkeypatch.delenv(telemetry.CAPTURE, raising=False)
     return capture(monkeypatch, rewrite)
 
 
 class Answering:
-    """A provider at Groq giving, or raising, each of `responses` in turn, recording each call."""
-
     model, base_url = GENERATOR, "https://api.groq.com/openai/v1"
 
     def __init__(self, *responses):
@@ -339,7 +333,6 @@ def test_an_unexpected_fallback_is_recorded_on_the_span_as_any_failure_is_while_
 
 
 def designed(span):
-    """Whether `span` records a fallback and nothing of an error: no status, type or event."""
     found = span.attributes
     return (
         span.status.status_code == StatusCode.UNSET
@@ -383,7 +376,6 @@ def test_the_kept_sub_queries_are_recorded_one_per_line_only_with_capture_on(spa
 @pytest.mark.paid
 @pytest.mark.network
 def test_a_real_rewrite_is_answered_under_the_strict_schema(monkeypatch):
-    """The first committed question rewritten by the configured model, its schema accepted."""
     # A turn waits the provisional timeout; this checks that the schema is accepted, so it waits
     # as generation does rather than fall back on a slow reply.
     monkeypatch.setattr(rewrite, "TIMEOUT_S", 60.0)

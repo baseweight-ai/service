@@ -1,8 +1,7 @@
-"""Decide whether each citation's chunk supports its claim as the answer asserts it.
+"""A low-overlap claim is unsupported unjudged: cheap, but blind to a true paraphrase.
 
-A claim sharing too few words with its chunk is unsupported unjudged: cheap, but blind to a true
-paraphrase. Every other claim goes to a judge that reads it marked in place in the whole answer,
-because text copied from an answer can be what the answer denies. Judge calls run concurrently.
+The judge reads every other claim marked in place in the whole answer, because text copied from
+an answer can be what the answer denies.
 """
 
 import re
@@ -37,7 +36,6 @@ from app.retrieval import Hit
 
 
 def read_config(path: Path) -> tuple[float, str]:
-    """The overlap floor and judge prompt version in `path`, refused unless each is well formed."""
     config = tomllib.loads(path.read_text(encoding="utf-8"))
     floor, version = config.get("overlap_floor"), config.get("judge_prompt_version")
     if not isinstance(floor, float) or not 0 <= floor <= 1:
@@ -69,10 +67,9 @@ STOP_WORDS = frozenset(
 
 
 class Verdict(BaseModel):
-    """A citation's verdict: the judge's reply, checked without coercion, or the floor's refusal.
+    """The judge's JSON mode enforces no schema, so the reply is checked here, without coercion.
 
-    The judge's JSON mode enforces no schema, so the reply is checked here. A verdict is an object
-    rather than a bare flag so that a field added to it reaches every caller unchanged.
+    A verdict is an object rather than a bare flag so that a field added to it reaches every caller.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
@@ -85,11 +82,6 @@ UNJUDGED = Verdict(supported=False)
 
 @dataclass(frozen=True)
 class Verification:
-    """Each citation's overlap and verdict in bound order, their ratio, the markers unsupported.
-
-    `model` is the one the last judged citation's verdict named, and None when none was judged.
-    """
-
     overlaps: tuple[float, ...]
     verdicts: tuple[Verdict, ...]
     ratio: float | None
@@ -99,8 +91,6 @@ class Verification:
 
 
 class JudgeFailed(Exception):
-    """A citation's verdict was invalid: `reason` says why, `usage` what verification had cost."""
-
     def __init__(self, reason: str, usage: Usage):
         super().__init__(reason, usage)
         self.reason, self.usage = reason, usage
@@ -121,18 +111,15 @@ class JudgeTruncated(Exception):
 
 
 def _content(text: str) -> set[str]:
-    """The distinct casefolded words of `text`, accents composed, that are not stop words."""
     return set(WORDS.findall(unicodedata.normalize("NFC", text.casefold()))) - STOP_WORDS
 
 
 def overlap(claim: str, chunk: str) -> float:
-    """The share of the claim's content words that the chunk holds; 1 for a claim with none."""
     words = _content(claim)
     return len(words & _content(chunk)) / len(words) if words else 1.0
 
 
 def request_body(answer: str, citation: Citation[Hit]) -> dict[str, Any]:
-    """The judge's request: the prompt, the answer with the claim marked, then the cited chunk."""
     before, claim, after = (
         neutralised(part)
         for part in (answer[: citation.start], citation.claim, answer[citation.end :])
@@ -152,11 +139,7 @@ def request_body(answer: str, citation: Citation[Hit]) -> dict[str, Any]:
 
 
 def _judged(body: dict[str, Any], judge: Provider) -> tuple[Verdict, str | None, Usage]:
-    """The judge's verdict on `body`, the model it named, and the call's cost.
-
-    An invalid or cut-short verdict is not asked for again: at temperature 0 the same request would
-    give the same reply, so a retry would only pay twice. A failure carries this call's cost alone.
-    """
+    """Never retried: at temperature 0 a retry gives the same reply and pays twice."""
     called = telemetry.requested(judge, body, ("judge", PROMPT_VERSION))
     with telemetry.span(TRACER, "judge", "LLM", called, trace.SpanKind.CLIENT) as span:
         response, spent = asked(judge, body, Usage())
@@ -170,11 +153,7 @@ def _judged(body: dict[str, Any], judge: Provider) -> tuple[Verdict, str | None,
 
 
 def _charged(failure: Exception, spent: Usage) -> Exception:
-    """`failure` carrying `spent`, the cost of every judge call made, as verification raises it.
-
-    The judge's own errors also hold their cost among the arguments that rebuild them, so it is
-    replaced there too.
-    """
+    """The judge's own errors also hold their cost in the arguments that rebuild them."""
     failure.usage = spent
     if isinstance(failure, JudgeFailed | JudgeTruncated):
         failure.args = (*failure.args[:-1], spent)
@@ -184,13 +163,7 @@ def _charged(failure: Exception, spent: Usage) -> Exception:
 def _judgements(
     bodies: Sequence[dict[str, Any]], judge: Provider
 ) -> tuple[list[tuple[Verdict, str | None]], Usage]:
-    """Each body's verdict and the model it named, in order, and what the calls cost together.
-
-    Up to JUDGES calls are in flight at once, each in a thread handed this thread's span context,
-    which a thread does not inherit. Once a failure has been seen no further call starts, and the
-    first failure in order is raised when the calls in flight have returned, carrying all their
-    cost; a cost one call could not report leaves the sum unknown rather than counting it as none.
-    """
+    """Once a failure is seen no call starts; the first is raised with every call's cost."""
     judged = telemetry.handed(partial(_judged, judge=judge))
     calls: list[Future] = []
     with ThreadPoolExecutor(max_workers=JUDGES) as pool:
@@ -218,7 +191,6 @@ def _judgements(
 
 
 def verify(generation: Generation, judge: Provider) -> Verification:
-    """Each citation of `generation` checked against its chunk, by the floor and then `judge`."""
     citations = generation.bound.citations
     with telemetry.span(TRACER, "verify.citations", "EVALUATOR", {}) as span:
         overlaps = tuple(overlap(c.claim, c.source.text) for c in citations)

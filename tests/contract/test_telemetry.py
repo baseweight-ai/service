@@ -1,5 +1,3 @@
-"""What one turn records: the span tree, both attribute namespaces, and failures without text."""
-
 import contextlib
 import hashlib
 import json
@@ -84,7 +82,6 @@ TREE = [
     ("judge", "verify.citations"),
 ]
 FAILING = ((500, json.dumps({"error": {"message": SECRET}}).encode()),)
-# A rung's answer and its check, under the rung's span.
 ANSWERING = [("generate", "compare.rung"), ("verify.citations", "compare.rung")]
 ANSWERING.append(("judge", "verify.citations"))
 FUSING = [("retrieve", "compare.rung"), ("embed", "retrieve"), ("retrieve.dense", "retrieve")]
@@ -122,10 +119,7 @@ def by_shape(handler):
 
 
 class Database:
-    """A connection answering each statement a turn sends with the rows `ROWS` holds for it.
-
-    Rows that depend on what the statement is sent are held as a function of its parameters.
-    """
+    """A row that depends on a statement's parameters is held in ROWS as a function of them."""
 
     def __init__(self):
         self.autocommit, self.row_factory = True, tuple_row
@@ -155,10 +149,7 @@ def cleared(monkeypatch):
 
 
 def unset(monkeypatch):
-    """Let this process's tracer provider be set again, and leave it unset after the test.
-
-    Each module's tracer forwards to the first provider it finds and keeps it, so it is reset too.
-    """
+    """Each module's tracer keeps the first provider it finds, so it is reset with the provider."""
     cleared(monkeypatch)
     monkeypatch.setattr(trace, "_TRACER_PROVIDER", None)
     monkeypatch.setattr(trace, "_TRACER_PROVIDER_SET_ONCE", Once())
@@ -184,7 +175,6 @@ def receiving(delay=0.0):
 
 
 def served(monkeypatch, **chat):
-    """The response to one chat through the live wiring, and the spans it recorded in memory."""
     cleared(monkeypatch)
     exporter = InMemorySpanExporter()
     tracing = telemetry.provider(SETTINGS.git_sha, SimpleSpanProcessor(exporter))
@@ -203,11 +193,7 @@ def chatted(
     route="/v1/chat",
     **fields,
 ):
-    """The response to `QUESTION` posted to `route` through the live wiring, traced as it runs.
-
-    Only what lies past the process is faked: the database's rows, the provider behind a loopback
-    server answering `answers` unless `respond` answers instead, and an embedder loading no model.
-    """
+    """Only what lies past the process is faked: database rows, the provider and the embedder."""
     if capture:
         monkeypatch.setenv(telemetry.CAPTURE, "true")
     monkeypatch.setattr(db, "connect", database)
@@ -225,7 +211,6 @@ def chatted(
 
 
 def named(spans):
-    """Each span by its name, refused if two share one."""
     by_name = {span.name: span for span in spans}
     assert len(by_name) == len(spans)
     return by_name
@@ -247,7 +232,6 @@ def test_one_comparison_is_one_trace_with_each_rungs_stages_under_a_span_of_its_
     by_id = {span.context.span_id: span for span in spans}
 
     def rung(span):
-        """The rung whose span `span` is or lies under, None above the rungs."""
         while span is not None and span.name != "compare.rung":
             span = by_id[span.parent.span_id] if span.parent else None
         return span.attributes["app.rung"] if span else None
@@ -345,8 +329,6 @@ def test_no_database_connection_is_open_while_a_turn_calls_another_service(monke
     open_during = []
 
     class Counted(Database):
-        """A fake connection counting how many of its kind are open."""
-
         open = 0
 
         def __init__(self):
@@ -688,7 +670,6 @@ def test_a_client_span_records_the_status_of_the_error_response_that_failed_it(
     assert "http.response.status_code" not in by_name["chat.turn"].attributes
 
 
-# The attribute the Collector keeps every trace by that holds a span with it true.
 FLAG = "app.guard.flagged"
 COLLECTOR = Path(__file__).resolve().parents[2] / "ops" / "otel-collector.yaml"
 NUL = reply({"sub_queries": ["age of the\x00 ford"]}, GENERATOR, REWRITTEN["usage"])
@@ -701,7 +682,6 @@ LIMITED = (429, json.dumps({"error": {"message": SECRET}}).encode())
 
 
 def ok(completion):
-    """The provider's 200 carrying `completion`."""
     return 200, json.dumps(completion).encode()
 
 

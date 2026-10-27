@@ -1,5 +1,3 @@
-"""The hosted embedder: what it sends and accepts back, where its key may go, and how it fails."""
-
 import contextlib
 import http.client
 import io
@@ -25,7 +23,6 @@ PROMPT = "Instruct: find it\nQuery:"
 
 
 def embedded(*vectors, tokens=7, indices=None):
-    """An embeddings reply holding `vectors` at `indices`, by default in order."""
     indices = range(len(vectors)) if indices is None else indices
     data = [{"index": i, "embedding": list(v)} for i, v in zip(indices, vectors, strict=True)]
     body = {"data": data, "model": "served/embedder", "usage": {"prompt_tokens": tokens}}
@@ -41,7 +38,6 @@ def unconnected(*args):
 
 
 def retrieving(url):
-    """Retrieval of one question embedded at `url`, refused if it reaches the database."""
     return hybrid("where is it?", connect=unconnected, embedder=hosted(url), statistics=unconnected)
 
 
@@ -146,7 +142,6 @@ UNCOUNTED_IDS = ["none", "null", "empty", "null-count", "string", "negative", "f
 
 
 def uncounted(usage):
-    """A reply embedding one input as [1, 0], with `usage`'s fields where a count would be."""
     body = {"data": [{"index": 0, "embedding": [1, 0]}], "model": "served/embedder", **usage}
     return 200, json.dumps(body).encode()
 
@@ -276,14 +271,10 @@ def test_a_redirect_is_not_followed_so_the_key_reaches_no_other_host(status):
 
 
 class Undeclared(io.BytesIO):
-    """A response's body, sent with no length declared, as a reply's can be."""
-
     length = None
 
 
 class Opener:
-    """Answers each request with a vector an input, recording the timeout it was sent with."""
-
     def __init__(self):
         self.timeouts = []
 
@@ -428,7 +419,6 @@ KEYS = ("embedding-key", "llm-key", "reranker-key")
 
 
 def configured(monkeypatch, url):
-    """Every client's variables, set to reach `url`, each client with a key of its own."""
     variables = {
         "EMBEDDING_ENDPOINT": f"{url}/v1/openai/embeddings",
         "EMBEDDING_API_KEY": KEYS[0],
@@ -468,11 +458,7 @@ def echoing(cut_into=None, missing=0, chunked=None):
 
 
 def shown(error):
-    """All `error` holds: its traceback and the arguments of every error linked to it.
-
-    Both links are followed, since a cause keeps a context out of the traceback but not off the
-    error, which still holds it.
-    """
+    """Both links are followed: a cause hides a context from the traceback, not from the error."""
     text, pending, visited = "".join(traceback.format_exception(error)), [error], set()
     while pending:
         if id(held := pending.pop()) not in visited:

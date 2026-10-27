@@ -1,8 +1,7 @@
-"""Structure-aware chunking of a document's paragraph list.
+"""The caller gives sections by paragraph index, each heading's marker already stripped.
 
-The caller gives the structure by paragraph index, with any marker already stripped from the
-paragraph that names a section. Paragraph 0 always opens the lead section, and no section's opening
-paragraph adds body text. Token counts are per paragraph and exclude the breadcrumb.
+Paragraph 0 always opens the lead section, and no section's opening paragraph adds body text.
+Token counts are per paragraph and exclude the breadcrumb.
 """
 
 import re
@@ -41,7 +40,7 @@ def chunk_page(
     sections: Collection[int] = (),
     tables: Collection[int] = (),
 ) -> list[Chunk]:
-    """Chunk `paragraphs`; `tokenize` gives each token's (start, end) offsets in a paragraph."""
+    """`tokenize` gives each token's (start, end) offsets in a paragraph."""
     lines = [p.strip() for p in paragraphs]
     sections, tables = frozenset(sections), frozenset(tables)
     starts = [i for i in range(len(lines)) if i == 0 or i in sections]
@@ -71,7 +70,6 @@ def _tokens(
 
 
 def _strength(line: str, spans: Sequence[tuple[int, int]], k: int, table: bool) -> int:
-    """Strength of a cut before token `k` of a paragraph."""
     if k == 0:
         return _PARAGRAPH
     if table:
@@ -83,7 +81,6 @@ def _strength(line: str, spans: Sequence[tuple[int, int]], k: int, table: bool) 
 
 
 def _text(lines: Sequence[str], tokens: Sequence[tuple[int, int, int]]) -> str:
-    """The text the tokens span, one line per paragraph."""
     parts = []
     for i, run in groupby(tokens, key=lambda token: token[0]):
         spans = list(run)
@@ -92,7 +89,6 @@ def _text(lines: Sequence[str], tokens: Sequence[tuple[int, int, int]]) -> str:
 
 
 def _windows(cuts: Sequence[int]) -> list[tuple[int, int]]:
-    """Overlapping token windows [a, b) over a section of len(cuts) - 1 tokens."""
     n = len(cuts) - 1
     windows = []
     a = 0
@@ -137,5 +133,4 @@ def _next_start(cuts: Sequence[int], a: int, end: int, n: int) -> int:
 
 
 def _first_cut(cuts: Sequence[int], p: int) -> int:
-    """The first position at or after `p` where a window may end or start."""
     return next(q for q in range(p, len(cuts)) if cuts[q])

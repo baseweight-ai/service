@@ -56,28 +56,21 @@ GRACE_S = 0.5
 
 
 def generated(answer, *claims, chunks=CHUNKS):
-    """A generation of `answer` whose claims, each a text and a source_id, bind to `chunks`."""
     return Generation(answer, bind(answer, claims, labelled(chunks)), "fake", Usage())
 
 
 def claimed(*claims):
-    """A generation whose answer is `claims` in turn, each citing c1, a chunk holding them all.
-
-    Every word of a claim is in its chunk, so the overlap floor sends each one to the judge.
-    """
+    """Every word of a claim is in its chunk, so the overlap floor sends each one to the judge."""
     answer = " ".join(claims)
     holding = [replace(CHUNKS[0], text=answer)]
     return generated(answer, *((claim, "c1") for claim in claims), chunks=holding)
 
 
 class Judge:
-    """A judge answering each request by the claim it marks, whatever order the requests come in.
+    """Answers each request by the claim it marks, so the test, not arrival, sets reply order.
 
-    `answers` holds each claim's reply, or the error to raise. Each claim in `together` waits until
-    all of them are in flight, and each in `after` until the claim it names has been answered, so
-    the order replies return in is set here. Every call first waits to see `crowd` calls in flight
-    at once, giving up after `wait_s` as the others do. The claims answered, in order, and the most
-    calls in flight at once are recorded.
+    Each claim in `together` waits until all are in flight, and each in `after` until the claim it
+    names is answered. Every call waits up to `wait_s` to see `crowd` calls in flight at once.
     """
 
     def __init__(self, answers, together=(), after=None, crowd=0, wait_s=WAIT_S):
@@ -124,8 +117,6 @@ MISCITED = generated(
 
 
 class Recording:
-    """A provider that prints each response's usage, model and reply before passing it on."""
-
     def __init__(self, provider, name):
         self.provider, self.name = provider, name
 
@@ -522,7 +513,6 @@ def test_the_real_judge_passes_a_correct_citation_and_flags_a_miscited_one(
 @pytest.mark.paid
 @pytest.mark.network
 def test_a_second_real_query_reports_a_supported_ratio():
-    """The second committed question, retrieved hybrid top 8, answered, then verified."""
     question = committed()[1]["question"]
     fused = hybrid(question, connect=db.connect, embedder=embedder(), statistics=corpus).ranking
     generation = generate(

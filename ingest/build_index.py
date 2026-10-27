@@ -1,5 +1,3 @@
-"""Embed and stamp every chunk, then build the HNSW index on `embedding` and GIN on `tsv`."""
-
 import hashlib
 import json
 import time
@@ -66,7 +64,6 @@ class Sample:
 
 
 def _digest(inputs: Mapping[str, Any]) -> str:
-    """The sha256, in hex, of `inputs` as compact JSON with sorted keys."""
     canonical = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -84,12 +81,10 @@ def embedding_version(chunker_version: str, provider: str, model: str, dimension
 
 
 def index_version(embedding_version: str, hnsw: Mapping[str, int] = HNSW) -> str:
-    """The sha256 of `embedding_version` and the HNSW build and search parameters."""
     return _digest({"embedding_version": embedding_version, **hnsw})
 
 
 def versions(embedder: Embedder) -> tuple[str, str]:
-    """The embedding and index versions of chunks `embedder` embeds under this chunker and graph."""
     vectors = embedding_version(
         CHUNKER_VERSION, embedder.provider, embedder.model, embedder.dimensions
     )
@@ -97,10 +92,9 @@ def versions(embedder: Embedder) -> tuple[str, str]:
 
 
 def build_index(conn: psycopg.Connection, embedder: Embedder) -> Built:
-    """Embed the chunks whose vectors are stale, then restamp and rebuild if the graph is.
+    """Batches commit with no index version, so a stopped build resumes and still rebuilds.
 
-    Batches commit without an index version, so a stopped build resumes without re-embedding and
-    still rebuilds; restamp and rebuild commit together, so an index version names a built graph.
+    Restamp and rebuild commit together, so an index version names a built graph.
     """
     vectors, graph = versions(embedder)
     stamp = {
@@ -160,7 +154,6 @@ def build_index(conn: psycopg.Connection, embedder: Embedder) -> Built:
 
 
 def sample_query(conn: psycopg.Connection, embedder: Embedder, query: str) -> Sample:
-    """The chunks nearest `query`, as many as are reranked, and the time to embed and search."""
     start = time.perf_counter()
     # Offline, like a batch of documents, so it waits as long as one: a served query's timeout
     # would fail the tool after a build it had already paid for.
@@ -174,7 +167,6 @@ def sample_query(conn: psycopg.Connection, embedder: Embedder, query: str) -> Sa
 
 
 def report(built: Built, size: int, *, budget: int, limit: int) -> str:
-    """The build and the size on disk, which stand whatever the sample query does next."""
     graph = (
         f"restamped {built.restamped:,} chunks with the index version; HNSW (m = {HNSW['hnsw_m']},"
         f" ef_construction = {HNSW['hnsw_ef_construction']}) and GIN indexes rebuilt in"
@@ -197,7 +189,6 @@ def report(built: Built, size: int, *, budget: int, limit: int) -> str:
 
 
 def sampled(sample: Sample, gold: Mapping[str, Collection[int]]) -> str:
-    """The sample query's times, and the ranks of the chunks covering its gold paragraphs."""
     ranks = [
         str(rank)
         for rank, (page, first, end) in enumerate(sample.chunks, 1)
@@ -211,7 +202,6 @@ def sampled(sample: Sample, gold: Mapping[str, Collection[int]]) -> str:
 
 
 def _rebuild(conn: psycopg.Connection, stamp: Mapping[str, str]) -> None:
-    """Drop both indexes beside `chunks`, restamp it, recreate them and refresh its statistics."""
     schema = conn.execute(
         "SELECT relnamespace::regnamespace::text FROM pg_class WHERE oid = 'chunks'::regclass"
     ).fetchone()[0]

@@ -1,8 +1,7 @@
-"""Answer a question from retrieved chunks, with each claim of the answer bound to its chunk.
+"""The static prompt and schema come first, so a provider can cache them as a prefix.
 
-The static prompt and schema come first, the same for every query, so a provider can cache them as
-a prefix; the untrusted question and chunks come last. A reply that fails to validate or bind is
-retried once and then fails, so an answer never sheds its citations in order to pass.
+A reply that fails to validate or bind is retried once and then fails, so an answer never sheds
+its citations in order to pass.
 """
 
 import hashlib
@@ -41,10 +40,9 @@ TIMEOUT_S = 60.0
 # The opening angle bracket, and the fullwidth and small forms that Unicode compatibility folds
 # to it. No tag can form without one, so the closing bracket is left as written.
 ESCAPES = str.maketrans(dict.fromkeys("<\uff1c\ufe64", "&lt;"))
-# The marker the response puts after each claim, which an answer must not already hold.
 MARKER = re.compile(r"\[c[0-9]+\]")
-# The most claims a reply may make. Each becomes a citation, carried with its chunk's whole text and
-# judged on its own, so the count bounds a response's size and a turn's judge calls.
+# Each claim becomes a citation, carried with its chunk's whole text and judged on its own, so the
+# count bounds a response's size and a turn's judge calls.
 MAX_CLAIMS = 16
 # The code Groq's error object names in the 400 it answers every key of an organisation with once
 # its spend limit is reached.
@@ -97,7 +95,6 @@ class TooManyClaims(ValueError):
 
 
 def capped(error: ValidationError) -> bool:
-    """Whether `error` refused a reply for listing more than MAX_CLAIMS claims."""
     return any(isinstance(e.get("ctx", {}).get("error"), TooManyClaims) for e in error.errors())
 
 
@@ -128,7 +125,6 @@ class Answer(BaseModel):
     @field_validator("claims")
     @classmethod
     def _within_the_cap(cls, claims: list[Claim]) -> list[Claim]:
-        """At most MAX_CLAIMS claims, counted as the reply lists them."""
         if len(claims) > MAX_CLAIMS:
             raise TooManyClaims(f"{len(claims)} claims, more than {MAX_CLAIMS}")
         return claims
@@ -143,8 +139,6 @@ RESPONSE_FORMAT = {
 
 @dataclass(frozen=True)
 class Prompt:
-    """A system message, and the name and version its span records: a digest of the message."""
-
     name: str
     system: str
 
@@ -154,49 +148,34 @@ class Prompt:
 
 
 def prompted(name: str, schema: Mapping[str, Any] = SCHEMA) -> Prompt:
-    """The prompt file `name` followed by `schema`, the answer's unless another is given."""
     return Prompt(name, (PROMPTS / f"{name}.txt").read_text(encoding="utf-8") + json.dumps(schema))
 
 
-# Answering from the passages retrieved, as the served pipeline and every rung that searches do.
 SERVED = prompted("generate")
-# Answering from what the model knows, with no passage: the closed_book rung's.
 CLOSED_BOOK = prompted("closed_book")
 SYSTEM = SERVED.system
 
 
 class Message(BaseModel):
-    """A choice's message, of which only the content is read."""
-
     content: str | None = None
 
 
 class Choice(BaseModel):
-    """A choice of a chat completion: what the model said, and why it stopped."""
-
     message: Message
     finish_reason: str | None = None
 
 
 class Completion(BaseModel):
-    """A chat completion's model and choices; a body without a choice in this shape is malformed."""
-
     model: str | None = None
     choices: list[Choice] = Field(min_length=1)
 
 
 class Cached(BaseModel):
-    """The details of a prompt's tokens, of which only the cached count is read."""
-
     cached_tokens: StrictInt | None = Field(default=None, ge=0, lt=MOST_COUNTED)
 
 
 class Counts(BaseModel):
-    """A chat completion's token counts as the provider reports them, refused if none could be.
-
-    A count below zero, or more tokens cached than read, would price below zero, which a cap
-    would take as money returned; a count is a JSON integer below MOST_COUNTED, so it is priced.
-    """
+    """A count below zero, or more tokens cached than read, would price as money returned."""
 
     prompt_tokens: StrictInt | None = Field(default=None, ge=0, lt=MOST_COUNTED)
     completion_tokens: StrictInt | None = Field(default=None, ge=0, lt=MOST_COUNTED)
@@ -211,19 +190,13 @@ class Counts(BaseModel):
 
 
 class Billed(BaseModel):
-    """The model that served a chat completion, and its token counts."""
-
     model: str | None = None
     usage: Counts | None = None
 
 
 @dataclass(frozen=True)
 class Usage:
-    """The provider's token counts and the USD they cost; a count it did not report is None.
-
-    Cached input tokens are counted within the input tokens, and are 0 when a response reports
-    none. Cost is None for a model with no listed price or a count that went unreported.
-    """
+    """Cached input tokens are counted within `input_tokens`; None is a count unreported."""
 
     input_tokens: int | None = 0
     cached_input_tokens: int | None = 0
@@ -239,14 +212,11 @@ class Usage:
         )
 
 
-# The usage of a call that reported nothing readable, which leaves any sum it enters unknown.
 UNKNOWN = Usage(None, None, None, None)
 
 
 @dataclass(frozen=True)
 class Generation:
-    """An answer, its claims bound to the chunks they cite, the model that wrote it and its cost."""
-
     answer: str
     bound: Bound[Hit]
     model: str | None
@@ -254,8 +224,6 @@ class Generation:
 
 
 class GenerationFailed(Exception):
-    """Every attempt's reply was invalid: `reasons` says why, `usage` what the attempts cost."""
-
     def __init__(self, reasons: Sequence[str], usage: Usage):
         # The arguments themselves, so that unpickling rebuilds the error as it was raised.
         super().__init__(tuple(reasons), usage)
@@ -277,11 +245,9 @@ class GenerationTruncated(Exception):
 
 
 class ProviderError(RuntimeError):
-    """The provider gave no chat completion; `status` is that of a whole error response, if any.
+    """Only a whole error response gives `status`, `code` and `retry_after`, in seconds.
 
-    Such a response also gives `code`, the one its error object names, and `retry_after`, the whole
-    seconds it asked to wait, each None when it gave none. `usage` is what the attempts before this
-    one cost, None until the stage making them sets it.
+    `usage` is what the attempts before this one cost, None until the stage making them sets it.
     """
 
     def __init__(
@@ -296,12 +262,7 @@ class ProviderError(RuntimeError):
 
 
 def refused(base_url: str, error: urllib.error.HTTPError, key: str) -> ProviderError:
-    """The ProviderError for a whole error response: its status, code, delay and opening text.
-
-    Up to ERROR_BYTES of the body are read, so a long message cannot push the code out of reach;
-    a body that breaks off sooner raises instead, since only a whole response lends its status.
-    The request's `key` is blanked wherever the body holds it before any of it is kept.
-    """
+    """A body that breaks off raises instead, since only a whole response lends its status."""
     body = error_body(error, ERROR_BYTES, key)
     try:
         code = parsed(body)["error"]["code"]
@@ -316,10 +277,7 @@ def refused(base_url: str, error: urllib.error.HTTPError, key: str) -> ProviderE
 
 
 def longest(body: Mapping[str, Any]) -> int:
-    """The most bytes a reply to `body` can take: each token its output limit allows, at most.
-
-    A body naming no limit leaves its reply unbounded, so it is refused.
-    """
+    """A body naming no output limit leaves its reply unbounded, so it is refused."""
     limit = body.get("max_completion_tokens")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ValueError("a request must name its max_completion_tokens, which bounds its reply")
@@ -327,7 +285,6 @@ def longest(body: Mapping[str, Any]) -> int:
 
 
 def within(base_url: str, response: http.client.HTTPResponse, most: int) -> bytes:
-    """`response`'s body as `read_within` reads it, raising ProviderError for one past `most`."""
     if (raw := read_within(response, most)) is None:
         raise ProviderError(f"{base_url} answered more than {most:,} bytes")
     return raw
@@ -337,17 +294,14 @@ Provider = Callable[[dict[str, Any]], Any]
 
 
 def neutralised(text: str) -> str:
-    """`text` with every opening angle bracket written as `&lt;`, so that no tag can form in it."""
     return text.translate(ESCAPES)
 
 
 def wrapped(source_id: str, text: str) -> str:
-    """`text` as untrusted data under `source_id`."""
     return f'<untrusted source_id="{source_id}">\n{neutralised(text)}\n</untrusted>'
 
 
 def request_body(question: str, sources: Mapping[str, Hit], system: str = SYSTEM) -> dict[str, Any]:
-    """The chat request: the static prompt and schema, the question, then each chunk by label."""
     passages = "\n\n".join(wrapped(label, hit.text) for label, hit in sources.items())
     return {
         "messages": [
@@ -360,11 +314,7 @@ def request_body(question: str, sources: Mapping[str, Hit], system: str = SYSTEM
 
 
 def usage(response: Any) -> Usage:
-    """One response's token counts as the provider reported them, priced by the model it names.
-
-    A response that reports no cached tokens is priced as if none were cached, which can only
-    overstate the cost. One whose counts cannot be read at all reports none of them.
-    """
+    """No cached count prices as if none were cached, which can only overstate the cost."""
     try:
         billed = Billed.model_validate(response)
     except ValidationError:
@@ -381,11 +331,6 @@ def usage(response: Any) -> Usage:
 
 
 def asked(provider: Provider, body: dict[str, Any], spent: Usage) -> tuple[Any, Usage]:
-    """`provider`'s response to `body`, and `spent` with that response's usage added.
-
-    Whatever the provider raises arrives as a ProviderError carrying `spent`, the cost of the
-    attempts before it, with anything else it raised as its cause.
-    """
     try:
         response = provider(body)
     except ProviderError as error:
@@ -399,7 +344,6 @@ def asked(provider: Provider, body: dict[str, Any], spent: Usage) -> tuple[Any, 
 
 
 def replied(response: Any) -> tuple[str | None, tuple[str, ...]]:
-    """The model `response` names and why each of its choices stopped, as far as it says."""
     try:
         completion = Completion.model_validate(response)
     except ValidationError:
@@ -408,11 +352,6 @@ def replied(response: Any) -> tuple[str | None, tuple[str, ...]]:
 
 
 def said(response: Any, truncated: Exception) -> tuple[str | None, str | None]:
-    """The content of `response`'s first choice, and the model the response names.
-
-    A response that is not a chat completion raises ValidationError. A reply that stopped at the
-    output token limit raises `truncated`, because the same request would stop there again.
-    """
     completion = Completion.model_validate(response)
     choice = completion.choices[0]
     if choice.finish_reason == "length":
@@ -423,7 +362,6 @@ def said(response: Any, truncated: Exception) -> tuple[str | None, str | None]:
 def generate(
     question: str, chunks: Sequence[Hit], provider: Provider, prompt: Prompt = SERVED
 ) -> Generation:
-    """`question` answered from `chunks` by `provider` under `prompt`, retried once if invalid."""
     sources = labelled(chunks)
     body = request_body(question, sources, prompt.system)
     total, reasons, response = Usage(), [], None
@@ -461,19 +399,13 @@ def generate(
 
 
 class OpenAICompatible:
-    """A provider calling a chat completions endpoint in OpenAI's wire format, such as Groq's."""
-
     def __init__(self, base_url: str, api_key: str, model: str):
         self.base_url, self.model = base_url.rstrip("/"), model
         self._api_key = api_key
 
     @classmethod
     def from_env(cls, model_variable: str = "LLM_MODEL") -> "OpenAICompatible":
-        """The endpoint, key and model named in LLM_BASE_URL, LLM_API_KEY and `model_variable`.
-
-        Each is read without the whitespace around it, which inside the key's header would have
-        every request refused.
-        """
+        """Values are stripped: whitespace in the key's header would have every request refused."""
         names = ("LLM_BASE_URL", "LLM_API_KEY", model_variable)
         values = {name: os.environ.get(name, "").strip() for name in names}
         if missing := [name for name, value in values.items() if not value]:
@@ -483,12 +415,7 @@ class OpenAICompatible:
         return cls(*values.values())
 
     def __call__(self, body: Mapping[str, Any], timeout_s: float | None = None) -> Any:
-        """The chat completion for `body` as parsed JSON, or the body's text if it is not JSON.
-
-        Each socket operation waits `timeout_s`, or TIMEOUT_S unless a caller sets one. Any failure
-        raises ProviderError. Only a whole error response gives it a status, code and delay, and
-        that response is its cause.
-        """
+        """`timeout_s` bounds each socket operation, not the whole call."""
         try:
             raw = self._answered(body, TIMEOUT_S if timeout_s is None else timeout_s)
         except ProviderError:
@@ -505,11 +432,6 @@ class OpenAICompatible:
             return raw.decode(errors="replace")
 
     def _answered(self, body: Mapping[str, Any], timeout_s: float) -> bytes:
-        """The body of this endpoint's answer to `body`; an error status raises ProviderError.
-
-        The answer is read no further than `body`'s output limit lets a model write, so an endpoint
-        that is broken or hostile cannot have it read without end.
-        """
         most = longest(body)
         sent = urllib.request.Request(
             f"{self.base_url}/chat/completions",

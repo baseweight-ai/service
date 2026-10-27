@@ -1,5 +1,3 @@
-"""The smoke run: every check it cannot make fails it, and no reply it gets ends it early."""
-
 import json
 import math
 
@@ -16,10 +14,7 @@ CAP_USD = 0.05
 
 
 class Transport:
-    """Requests to the API over fake stages, recorded; one that `answers` names gets that reply.
-
-    The smoke's own cap is what is tested, so the service's daily cap is set where none reaches it.
-    """
+    """The service's daily cap is set out of reach, so only the smoke's own cap is tested."""
 
     def __init__(self, service=None, answers=None):
         service = service or Service()
@@ -39,7 +34,6 @@ class Transport:
         return [body for _, path, body in self.sent if path == "/v1/chat" and body["query"]]
 
     def comparisons(self):
-        """The body of each comparison sent."""
         return [body for _, path, body in self.sent if path == "/v1/compare"]
 
 

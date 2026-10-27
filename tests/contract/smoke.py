@@ -1,9 +1,7 @@
-"""Exercise every route of the API running at a URL, stopping paid requests at a spend cap.
+"""Run as `python -m tests.contract.smoke URL QUESTIONS CAP_USD`.
 
-Run as `python -m tests.contract.smoke URL QUESTIONS CAP_USD`. Each body is checked against the
-contract's own models. Two chats and a comparison are asked, each charged what the service's daily
-cap reports it charged, rung by rung for the comparison, and none is asked once a charge is
-unbounded or could pass the cap; one not asked, or a rung that failed, fails the run.
+No request is asked once a charge is unbounded or could pass CAP_USD, and one not asked, or a
+rung that failed, fails the run.
 """
 
 import http.client
@@ -28,12 +26,10 @@ HEALTH = (
     "git_sha index_version doc_count chunk_count generator_model embedding_model reranker_model"
 )
 CHAT = "model index_version latency_ms trace_id citation_supported_ratio usage"
-# The rungs a comparison answers with, as the contract names them.
 RUNGS = get_args(schemas.Rung.model_fields["name"].annotation)
 
 
 def parsed(raw: bytes) -> Any:
-    """`raw` read as JSON, None if it is not."""
     try:
         return json.loads(raw)
     except ValueError:
@@ -41,10 +37,7 @@ def parsed(raw: bytes) -> Any:
 
 
 def call(url: str, method: str, path: str, body: dict | None = None) -> tuple[int | None, Any]:
-    """The status and JSON body of one request to the API at `url`.
-
-    A body that is not JSON is None, and so is the status of a request that got no response.
-    """
+    """A body that is not JSON is None, and so is the status of a request that got no response."""
     data = None if body is None else json.dumps(body).encode()
     headers = {"Content-Type": "application/json"}
     sent = urllib.request.Request(url + path, data, headers, method=method)
@@ -59,30 +52,25 @@ def call(url: str, method: str, path: str, body: dict | None = None) -> tuple[in
 
 
 def head(method: str, path: str, status: int) -> str:
-    """The start of a request's first line: its method, path and status in fixed columns."""
     return f"{method:4} {path:13} {status}  "
 
 
 def fields(body: dict, keys: str) -> str:
-    """Each of the space-separated `keys` of `body` as key=value, a missing one as None."""
     return " ".join(f"{key}={body.get(key)}" for key in keys.split())
 
 
 def code(reply: Any) -> str | None:
-    """The error code of an envelope, and None for any other body."""
     error = reply.get("error") if isinstance(reply, dict) else None
     return error.get("code") if isinstance(error, dict) else None
 
 
 def came(got: int | None, reply: Any) -> str:
-    """What came back from a request that failed its check."""
     if got is None:
         return "no response"
     return "a body that is not JSON" if reply is None else code(reply) or "another body"
 
 
 def two_questions(path: Path) -> list[str] | None:
-    """The first two questions of the JSON-lines file at `path`, None unless it holds two."""
     try:
         with path.open(encoding="utf-8") as lines:
             found = [json.loads(line)["question"] for line in itertools.islice(lines, 2)]
@@ -103,10 +91,6 @@ def main(
     failures = []
 
     def asked(method, path, status, shape: type[BaseModel], body=None) -> dict | None:
-        """The body of a request whose status and shape are what the contract says, else None.
-
-        A request that fails its check is counted, and printed with what came back instead.
-        """
         got, reply = send(url, method, path, body)
         try:
             checked = shape.model_validate(reply).model_dump()

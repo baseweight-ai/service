@@ -1,9 +1,4 @@
-"""Fetch the KILT subset that ingest indexes, with the arguments that produced it, and ingest it.
-
-BUDGET is the share of the deployed store's STORAGE_LIMIT that the index should stay within, the
-rest kept as headroom; ingest and index report the size on disk as a share of BUDGET, and BUDGET
-as a share of STORAGE_LIMIT.
-"""
+"""BUDGET is the part of STORAGE_LIMIT the index should stay within; the rest is headroom."""
 
 import json
 import os
@@ -37,12 +32,7 @@ BUDGET = STORAGE_LIMIT * 3 // 5
 
 
 def embedder() -> Embedder:
-    """The hosted embedder for EMBEDDING_MODEL at EMBEDDING_ENDPOINT, keyed by EMBEDDING_API_KEY.
-
-    The model is a design choice, pinned here; the endpoint and key are deployment settings. Both
-    are read without the whitespace around them, such as the line break a file or a secret store
-    can leave, which would otherwise travel inside the request.
-    """
+    """The model is a design choice, pinned here; the endpoint and key are deployment settings."""
     names = ("EMBEDDING_ENDPOINT", "EMBEDDING_API_KEY")
     endpoint, key = (os.environ.get(name, "").strip() for name in names)
     if missing := [name for name, value in zip(names, (endpoint, key)) if not value]:
@@ -84,17 +74,15 @@ def index() -> None:
 
 
 def _questions() -> list[dict]:
-    """Every question in the committed question set, in the file's order.
+    """Lines end at line feeds alone, since select.py writes U+0085, U+2028 and U+2029 raw.
 
-    The file is read line by line, which ends a line at a line feed alone: select.py writes U+0085,
-    U+2028 and U+2029 raw inside a question, and str.splitlines would end a line at each of them.
+    str.splitlines would end a line at each of them.
     """
     with QUESTIONS.open(encoding="utf-8") as lines:
         return [json.loads(line) for line in lines]
 
 
 def _cited(questions: Iterable[dict]) -> dict[str, set[int]]:
-    """Each page `questions` cite as provenance, with the paragraph ids they cite."""
     cited: dict[str, set[int]] = {}
     for question in questions:
         for page in question["provenance"]:

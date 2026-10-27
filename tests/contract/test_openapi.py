@@ -1,5 +1,3 @@
-"""The committed openapi.json is the schema the app generates, and names what the contract names."""
-
 import json
 
 from tests.contract.fakes import GOLDEN, Service, client

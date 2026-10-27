@@ -34,6 +34,8 @@ Do not change, inside any task: the evaluation gating policy, the API contract, 
 
 Docstrings and comments state what the code does and why, in their own words. They never cite a document, a section number or an ADR: the documents may be removed, and the code must still explain itself.
 
+The rule against citing a document covers this repository's own documents; a comment may name an external source with the date it was read where that is the provenance of a figure or of a claim about a provider.
+
 A docstring is one line, in the PEP 257 form — quotes on the same line, ending in a period, no blank line inside. It becomes multi-line only when it carries something a reader cannot get from the signature and the code: a decision, a constraint, a failure mode, a unit. Then it is a summary line, a blank line, the body, and the closing quotes on their own line. Length is not a measure of care; a docstring that restates the signature is noise.
 
 A docstring or comment is never more than six lines. Past that, what is being explained is a decision and belongs in an ADR, or the code is not explaining itself and that is the bug.

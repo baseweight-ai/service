@@ -1,9 +1,4 @@
-"""ASGI middleware refusing a request before any stage runs: an origin not listed, a long body.
-
-CORS alone only keeps a response from the page that asked, and answers a preflight it refuses with
-text of its own, so an origin that is not listed is refused here, ahead of CORS, with the service's
-envelope. A body is read only as far as its bound.
-"""
+"""CORS only hides a response from the page that asked, so an unlisted origin is refused here."""
 
 import re
 from collections.abc import Callable, Collection
@@ -19,10 +14,7 @@ CLOSE = {"Connection": "close"}
 
 
 class ListedOrigins:
-    """Answers a request whose Origin is not one of `origins` with `refused()`, and runs nothing.
-
-    A request with no Origin is not a browser's cross-origin request, so it is let through.
-    """
+    """A request with no Origin is no browser's cross-origin request, so it passes."""
 
     def __init__(self, app: ASGIApp, origins: Collection[str], refused: Callable[[], Response]):
         self.app, self.origins, self.refused = app, frozenset(origins), refused
@@ -36,11 +28,9 @@ class ListedOrigins:
 
 
 class BoundedBody:
-    """Passes on at most `limit` bytes of a request's body, and refuses a longer one with 413.
+    """Refuse a body past `limit` bytes with 413, raised where the route reads it.
 
-    A longer declared length is refused before any of the body is read, and a body sent without a
-    length once what has arrived passes the bound, raised where the route reads it. Any answer that
-    starts before the body has been read to its end closes the connection, as the refusal does.
+    An answer that starts while the body is unread closes the connection, as the refusal does.
     """
 
     def __init__(self, app: ASGIApp, limit: int):
@@ -53,7 +43,6 @@ class BoundedBody:
         headers = Headers(scope=scope)
         declared = headers.get("content-length", "")
         received = 0
-        # A body is unread until a message ends it, unless the request declares none.
         unread = bool(LENGTH.fullmatch(declared)) and int(declared) > 0
         unread = unread or "transfer-encoding" in headers
 
@@ -78,10 +67,6 @@ class BoundedBody:
         await self.app(scope, bounded, closing)
 
     def _refusal(self) -> HTTPException:
-        """The 413 a body past the bound is answered with, closing the connection.
-
-        Left open, the server would go on reading the rest of the body to discard it, for as long
-        as a client kept sending.
-        """
+        """Closes the connection, else the server would read and discard the rest of the body."""
         message = f"the request body is longer than {self.limit:,} bytes"
         return HTTPException(413, message, headers=CLOSE)

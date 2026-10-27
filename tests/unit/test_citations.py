@@ -10,7 +10,6 @@ ANSWER = f"{FORD} {MILL}"
 
 
 def cited(bound):
-    """Each citation as its marker, its claim and the chunk it names."""
     return [(c.marker, c.claim, c.source) for c in bound.citations]
 
 

@@ -23,9 +23,10 @@ OWNER_CHECK = test -n "$$OWNER_DATABASE_URL" || { echo "make $@: set OWNER_DATAB
 LANGFUSE_KEYS := pair=$$(printf "%s:%s" "$$LANGFUSE_INIT_PROJECT_PUBLIC_KEY" "$$LANGFUSE_INIT_PROJECT_SECRET_KEY" | base64 | tr -d "\n"); \
 	wget -q -O /dev/null --header="Authorization: Basic $$pair" http://127.0.0.1:3000/api/public/projects
 
-# Refuses when the shell exports one of $(1) with a value other than .env's: compose and uv would
-# each take the shell's without a word, and write wherever it points. .env's own value is read by
-# uv with the shell's unset, a comparison that cannot be made refuses too, and no value is shown.
+# Refuses when the shell exports one of $(1) and .env sets it to a different, non-empty value:
+# compose and uv would each take the shell's without a word, and write wherever it points. .env's
+# own value is read by uv with the shell's unset, a comparison that cannot be made refuses too, and
+# no value is shown.
 define agreed
 @for name in $(1); do \
 	value=$$(printenv "$$name") || continue; \

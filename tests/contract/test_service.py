@@ -1,5 +1,3 @@
-"""The live wiring: what it reports is read from what it runs, and its database stages."""
-
 import math
 import os
 import subprocess
@@ -52,13 +50,10 @@ def environment(monkeypatch):
 
 
 def settings():
-    """Settings for a fixture corpus, from the environment as the service reads it."""
     return configured("fixture-corpus", "Fixture text.", lambda source_doc_id, title: title, SHA)
 
 
 class Gate:
-    """A statistics call recording each entry and exit, holding "first" inside."""
-
     def __init__(self):
         self.inside, self.released, self.order = threading.Event(), threading.Event(), []
 
@@ -70,7 +65,6 @@ class Gate:
         self.order.append(f"{name} out")
 
     def race(self, call):
-        """The entries and exits when `call` is made twice at once, the first held inside."""
         first = threading.Thread(target=call, args=("first",))
         first.start()
         self.inside.wait(HELD_S)
@@ -84,8 +78,6 @@ class Gate:
 
 
 class Answers(Connection):
-    """A connection answering the snapshot and index statements, recording each one it is sent."""
-
     def __init__(self, snapshot, index):
         super().__init__(True, tuple_row)
         self.snapshot, self.index, self.statements = snapshot, index, []
@@ -335,11 +327,7 @@ def test_a_transaction_ending_anywhere_moves_the_snapshot_so_the_index_is_read_a
 
 
 class Probes:
-    """An embedder at one provider giving every document `vector`, billed as `tokens`.
-
-    Each call notes what it embeds and what `closed` reports, then raises the next of `failing`
-    while any is left. Tokens of None stand for a reply that counted none.
-    """
+    """Tokens of None stand for a reply that counted none."""
 
     provider, model, dimensions = "api.example.com", "served/embedder", 2
 
@@ -356,8 +344,6 @@ class Probes:
 
 
 class Stored(Connection):
-    """A request's connection, answering the probe's read with the lowest-id chunk's `row`."""
-
     def __init__(self, row):
         super().__init__(True, tuple_row)
         self.row = row
@@ -379,11 +365,7 @@ def checks(
     tokens=7,
     waited=None,
 ):
-    """`ready` over a fake index built under `built`, its lowest-id chunk storing `stored`.
-
-    The embedder implies v1, raises each of `failing` before giving every document `fresh` billed
-    as `tokens`, and has `floor` in the floors file. Each wait between its calls goes to `waited`.
-    """
+    """The embedder implies v1; each wait between its calls goes to `waited`."""
     floors = tmp_path / "probe.toml"
     floors.write_text(f'["api.example.com"]\n"served/embedder" = {floor}\n')
     conn = Stored((TEXT, stored))
@@ -525,7 +507,6 @@ def test_a_floor_that_is_not_a_float_in_0_to_1_is_refused(tmp_path, written):
 
 
 def launching(monkeypatch, stages, ready):
-    """The service's launch over `stages`, checked by `ready`, with no telemetry installed."""
     monkeypatch.setattr(api, "revision", lambda: SHA)
     monkeypatch.setattr(api.telemetry, "install", lambda git_sha: None)
     monkeypatch.setattr(api, "live", lambda load: stages)

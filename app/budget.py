@@ -1,10 +1,7 @@
-"""The service's own limits: a daily cap on what every request's calls spend, and on each client.
+"""Each stage holds the most it could cost before it runs, and an unreported cost is charged that.
 
-Each stage that calls a model holds the most it could cost against the day before it runs, and a
-call whose cost went unreported is counted at that most, since a cap that counted it as nothing
-would let an unpriced spend through unseen: the text the service sent it, read a token to a byte up
-to its model's context window, and its output limit written. The counts live in this process, so a
-restart starts them again.
+A cap that counted an unreported cost as nothing would let it through unseen. The counts live in
+this process, so a restart starts them again.
 """
 
 import math
@@ -49,33 +46,27 @@ CONTEXT_TOKENS = {
 
 
 def _summed(*costs: float | None) -> float | None:
-    """The sum of `costs`, None if any one of them is."""
     return None if None in costs else sum(costs)
 
 
 def _bytes(text: str) -> int:
-    """The UTF-8 bytes of `text`."""
     return len(text.encode())
 
 
 def _read(model: str, size: int) -> int:
-    """The tokens one input of `size` bytes to `model` can bill: no more than its window holds."""
     return min(size, CONTEXT_TOKENS.get(model, size))
 
 
 def sent(body: Mapping[str, Any]) -> int:
-    """The bytes of a chat request's messages, as many as the tokens it can be billed for reading.
+    """The messages' bytes, which bound the tokens billed for reading them.
 
-    A tokenizer reads every byte of a text into a token and no token from no byte, so a text is
-    never more tokens than bytes. The template a provider wraps around the messages is covered
-    too: each fixed prompt's bytes outnumber its tokens and the template's together, as measured
-    calls show.
+    A text is never more tokens than bytes, and each fixed prompt's bytes outnumber its tokens and
+    the provider's template's together, as measured calls show.
     """
     return sum(_bytes(message["content"]) for message in body["messages"])
 
 
 def completion(model: str, body: Mapping[str, Any]) -> float | None:
-    """The most a request `body` to `model` bills: its bytes read and its output limit written."""
     price = generation.PRICES.get(model)
     if price is None:
         return None
@@ -84,11 +75,6 @@ def completion(model: str, body: Mapping[str, Any]) -> float | None:
 
 @dataclass(frozen=True)
 class Ceilings:
-    """The most each stage of a chat can bill, from the requests it sends to the models named.
-
-    Each is None where a model it calls has no price on record.
-    """
-
     generator: str
     judge: str
     embedding: str
@@ -96,18 +82,15 @@ class Ceilings:
     query_prompt: str
 
     def rewrite(self, query: str) -> float | None:
-        """The rewrite's request for `query`."""
         return completion(self.generator, rewrite.request_body(query))
 
     def retrieval(
         self, queries: Sequence[str], ranking: Sequence[Hit] | None = None
     ) -> float | None:
-        """The embedding of `queries`, and the rerank of `ranking` once it has been read.
+        """Each query is read behind the embedder's prompt with an end-of-text token, the `+ 1`.
 
-        Each query is read behind the embedder's prompt with an end-of-text token, and each
-        candidate beside the first query in the reranker's template, each up to its model's
-        window. Without a ranking no rerank call was made, since retrieval reads its candidates
-        before it reranks them.
+        Without a ranking no rerank call was made, since retrieval reads its candidates before it
+        reranks them.
         """
         texts = sum(
             _read(self.embedding, _bytes(self.query_prompt + query) + 1) for query in queries
@@ -127,18 +110,15 @@ class Ceilings:
     def generation(
         self, question: str, chunks: Sequence[Hit], prompt: Prompt = SERVED
     ) -> float | None:
-        """Generation's request for `question` over `chunks` under `prompt`, sent twice at most."""
         sources = labelled(chunks)
         once = completion(self.generator, generation.request_body(question, sources, prompt.system))
         return None if once is None else once * generation.ATTEMPTS
 
     def verification(self, answer: str, citations: Sequence[Citation[Hit]]) -> float | None:
-        """The judge's request for each of `citations` in `answer`, as each may be judged."""
         requests = (verification.request_body(answer, citation) for citation in citations)
         return _summed(*(completion(self.judge, body) for body in requests))
 
     def bounded(self) -> "Ceilings":
-        """These ceilings, refused where a role's model has no price on record."""
         priced = {
             "the generator": self.generator in generation.PRICES,
             "the judge": self.judge in generation.PRICES,
@@ -158,23 +138,19 @@ class Exhausted(Exception):
 
 
 def _now() -> datetime:
-    """The time now, in UTC."""
     return datetime.now(UTC)
 
 
 @dataclass(frozen=True)
 class Hold:
-    """What a running stage holds against the day it was made on, in USD."""
-
     day: date
     usd: float
 
 
 class DailyCap:
-    """What the requests charged since midnight UTC spent and hold, admitting more only under `usd`.
+    """Charges since midnight UTC; a hold made before midnight takes nothing from the new day.
 
-    A stage is refused a hold that would take the day past the cap, so requests running at once
-    cannot take it past either, and a hold made before midnight takes nothing from the new day.
+    A stage is refused a hold that would pass the cap, so requests running at once cannot pass it.
     """
 
     def __init__(self, usd: float = DAILY_CAP_USD, now: Callable[[], datetime] = _now):
@@ -184,31 +160,24 @@ class DailyCap:
         self._spent = 0.0
 
     def _today(self) -> float:
-        """The day's charges, begun again whenever the UTC date has changed since the last read."""
         if (day := self._now().astimezone(UTC).date()) != self._day:
             self._day, self._spent = day, 0.0
         return self._spent
 
     def spent(self) -> float:
-        """What the requests charged so far today spent."""
         with self._lock:
             return self._today()
 
     def admit(self) -> None:
-        """Refuse a request with Exhausted once the day's charges have reached the cap."""
         with self._lock:
             if self._today() >= self.usd:
                 raise Exhausted(f"the day's charges have reached the cap of ${self.usd}")
 
     def _held(self, held: Hold | None) -> float:
-        """What today's charges hold for `held`: nothing for a hold made on a day that has ended."""
         return held.usd if held is not None and held.day == self._day else 0.0
 
     def hold(self, usd: float | None, held: Hold | None = None) -> Hold:
-        """`usd` held against today in place of `held`, refused with Exhausted past the cap.
-
-        A stage whose cost has no finite bound is refused whatever the cap; only a rise is refused.
-        """
+        """Only a rise past the cap is refused, and a stage with no finite bound always is."""
         with self._lock:
             today = self._today()
             if usd is None or not math.isfinite(usd):
@@ -220,14 +189,13 @@ class DailyCap:
             return Hold(self._day, usd)
 
     def charge(self, usd: float, held: Hold | None = None) -> None:
-        """Add `usd`, what a request spent, to the day's charges in place of what it `held`."""
         with self._lock:
             today = self._today()
             self._spent = today - self._held(held) + usd
 
 
 class Limited(Exception):
-    """A client has made all the requests its window allows: `retry_after` whole seconds remain."""
+    """`retry_after` is in whole seconds, rounded up."""
 
     def __init__(self, retry_after: int):
         super().__init__(retry_after)
@@ -235,11 +203,7 @@ class Limited(Exception):
 
 
 class Limiter:
-    """At most `limit` requests from each client in any `window_s`, counted as they are admitted.
-
-    A refused request is not counted, so asking again while refused does not lengthen the wait,
-    and a client none of whose admissions is still in the window is forgotten.
-    """
+    """A refusal is not counted, so asking again while refused does not lengthen the wait."""
 
     def __init__(
         self, limit: int, window_s: float = HOUR_S, clock: Callable[[], float] = time.monotonic
@@ -251,7 +215,6 @@ class Limiter:
         self._admitted: OrderedDict[str, deque[float]] = OrderedDict()
 
     def admit(self, client: str) -> None:
-        """Count a request from `client`, or refuse it with Limited once its window is full."""
         with self._lock:
             now = self._clock()
             # An admission exactly one window old has left it.
@@ -283,11 +246,6 @@ def billed(error: Exception) -> float | None:
 
 
 class Bill:
-    """What a stage reports it cost, and the ceiling it holds against the day while it runs.
-
-    A stage may change its ceiling as it learns more; a rise is held too, refused past the cap.
-    """
-
     def __init__(self, cap: DailyCap, ceiling: float | None):
         self._cap, self._held, self.cost = cap, cap.hold(ceiling), None
 
@@ -303,10 +261,7 @@ class Bill:
         self.cost = cost
 
     def settled(self, cost: float | None) -> float:
-        """`cost`, or the ceiling held where it is unknown, charged in place of the hold.
-
-        A cost not finite or below zero is none a provider bills, so it counts as unknown.
-        """
+        """A cost not finite or below zero is none a provider bills, so it counts as unknown."""
         known = cost is not None and math.isfinite(cost) and cost >= 0
         charged = cost if known else self.ceiling
         self._cap.charge(charged, self._held)
@@ -314,19 +269,11 @@ class Bill:
 
 
 class Tab:
-    """What one request has been charged so far, `usd`, each stage held against `cap` as it runs."""
-
     def __init__(self, cap: DailyCap) -> None:
         self.cap, self.usd = cap, 0.0
 
     @contextmanager
     def stage(self, ceiling: float | None) -> Iterator[Bill]:
-        """A stage's block, which reports its cost by calling the bill it is given.
-
-        Its ceiling is held before the block runs, so a stage the day has no room for is refused
-        with Exhausted before it calls anything. A cost left unreported, or a failure whose error
-        does not show what it cost, is charged the ceiling held.
-        """
         bill = Bill(self.cap, ceiling)
         try:
             yield bill
@@ -338,8 +285,6 @@ class Tab:
 
 @dataclass(frozen=True)
 class Limits:
-    """What a request is held to: its ceilings, the daily cap, and its client's hourly limits."""
-
     ceilings: Ceilings
     cap: DailyCap = field(default_factory=DailyCap)
     chats: Limiter = field(default_factory=lambda: Limiter(CHATS_PER_HOUR))

@@ -1,5 +1,3 @@
-"""What the KILT service says of its corpus: each citation links its Wikipedia article."""
-
 from unittest.mock import create_autospec
 
 import pytest

@@ -1,8 +1,7 @@
-"""Bind an answer's claims to the chunks they cite, and find the answer text no claim covers.
+"""The ratio's unit is a citation, one chunk cited for one claim; uncited text is in neither count.
 
-The unit is a citation, one chunk cited for one claim, and the supported ratio is supported
-citations over citations; uncited text is in neither count. A claim binds by containment, which
-cannot tell whether the answer asserts it, so each citation keeps its span for a judge to read.
+A claim binds by containment, which cannot tell whether the answer asserts it, so each citation
+keeps its span for a judge to read.
 """
 
 import re
@@ -14,8 +13,6 @@ WORD = re.compile(r"\w")
 
 @dataclass(frozen=True)
 class Citation[S]:
-    """A chunk cited for a claim: its label, the claim, the chunk, and the claim's span."""
-
     marker: str
     claim: str
     source: S
@@ -25,30 +22,22 @@ class Citation[S]:
 
 @dataclass(frozen=True)
 class Bound[S]:
-    """An answer's citations, the text no claim covers, and the claims and labels binding none."""
-
     citations: tuple[Citation[S], ...]
     uncited: tuple[str, ...]
     unmatched: tuple[str, ...]
     unknown: tuple[str, ...]
 
     def supported_ratio(self, supported: Sequence[bool]) -> float | None:
-        """Supported citations over citations, from one verdict per citation; None with none."""
         if len(supported) != len(self.citations):
             raise ValueError(f"{len(supported)} verdicts for {len(self.citations)} citations")
         return sum(supported) / len(supported) if self.citations else None
 
 
 def labelled[S](chunks: Sequence[S]) -> dict[str, S]:
-    """Each chunk under the source_id that names it: c1 for the first, c2 for the next."""
     return {f"c{i}": chunk for i, chunk in enumerate(chunks, 1)}
 
 
 def bind[S](answer: str, claims: Iterable[tuple[str, str]], sources: Mapping[str, S]) -> Bound[S]:
-    """Each claim and its source_id, bound to the source named and placed in `answer`.
-
-    A claim that occurs more than once is placed at its first occurrence.
-    """
     citations: list[Citation[S]] = []
     unmatched: list[str] = []
     unknown: list[str] = []
@@ -66,7 +55,6 @@ def bind[S](answer: str, claims: Iterable[tuple[str, str]], sources: Mapping[str
 
 
 def _uncovered(answer: str, citations: Sequence[Citation]) -> tuple[str, ...]:
-    """The stretches of `answer` outside every claim's span that hold a word, space stripped."""
     stretches, covered = [], 0
     for start, end in sorted((citation.start, citation.end) for citation in citations):
         stretches.append(answer[covered:start])

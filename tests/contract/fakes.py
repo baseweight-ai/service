@@ -1,5 +1,3 @@
-"""The API over fake stages that record what reached them: no database, model or provider."""
-
 import json
 import threading
 from dataclasses import dataclass, replace
@@ -46,16 +44,12 @@ HITS = [
 
 @dataclass(frozen=True)
 class Runs:
-    """A stand-in for whatever runs a model, named by the model it runs."""
-
     model: str
     # As an embedder's, the prompt put before each query: none, as nothing is embedded.
     query_prompt: str = ""
 
 
 class Connection:
-    """A connection that only records whether it was closed."""
-
     def __init__(self, autocommit, row_factory):
         self.autocommit, self.row_factory, self.closed = autocommit, row_factory, False
 
@@ -64,8 +58,6 @@ class Connection:
 
 
 class Service:
-    """Fake stages: the reply, verdicts and failures are set by keyword, the calls recorded."""
-
     answer = f"{FORD} {MILL}"
     claims = ((FORD, "c1"), (MILL, "c2"))
     verdicts = None  # every citation supported
@@ -107,7 +99,6 @@ class Service:
             raise self.fails[stage]
 
     def _ran(self, stage):
-        """Move the clock on by the time `stage` takes, then fail it if it is set to fail."""
         with self._ticking:
             self.now += self.took[stage]
         self._fail(stage)
@@ -185,7 +176,6 @@ class Service:
             generator=self.generator,
             judge=self.judge,
             index_version=self.implied,
-            # The clock reads where the stages have moved it, so a latency is the time they took.
             clock=lambda: self.now,
         )
 
@@ -196,12 +186,10 @@ def client(service, limits=None):
 
 
 def posted(service, body=QUESTION, **headers):
-    """The response to `body` posted to /v1/chat over `service`'s stages."""
     return client(service).post("/v1/chat", json=body, headers=headers)
 
 
 def posted_raw(service, receive, headers=()):
-    """The status, headers and JSON body answering a raw ASGI chat whose body `receive` gives."""
     sent = []
 
     async def send(message):

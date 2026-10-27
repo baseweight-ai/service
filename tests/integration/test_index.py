@@ -32,7 +32,6 @@ def sha(text):
 
 
 def embedding_recipe(chunker_version="1", provider=PROVIDER, model=MODEL, dimensions=DIMENSIONS):
-    """Everything that determines a vector, as compact JSON with its keys sorted."""
     return (
         f'{{"chunker_version":"{chunker_version}","embedding_dimensions":{dimensions},'
         f'"embedding_model":"{model}","embedding_provider":"{provider}"}}'
@@ -40,7 +39,6 @@ def embedding_recipe(chunker_version="1", provider=PROVIDER, model=MODEL, dimens
 
 
 def index_recipe(embedding_version, hnsw_m=16, hnsw_ef_construction=64, hnsw_ef_search=100):
-    """An embedding version and the graph's parameters, as compact JSON with its keys sorted."""
     return (
         f'{{"embedding_version":"{embedding_version}",'
         f'"hnsw_ef_construction":{hnsw_ef_construction},"hnsw_ef_search":{hnsw_ef_search},'
@@ -87,11 +85,7 @@ def unit(text):
 
 
 class Fake:
-    """Embeds a text as a unit vector seeded by its digest, counts texts, calls `during` first.
-
-    Its tokens are the characters it embedded. Its vectors have 1,024 dimensions whatever it
-    names, since that is what the column holds.
-    """
+    """Tokens are characters; vectors are 1,024-dimensional whatever it names, as the column is."""
 
     def __init__(self, model=MODEL, provider=PROVIDER, dimensions=DIMENSIONS, during=None):
         self.model, self.provider, self.dimensions = model, provider, dimensions
@@ -128,7 +122,6 @@ def oids(conn):
 
 
 def vectors(conn):
-    """Each chunk's stored vector, by chunk id."""
     return dict(conn.execute("SELECT id, embedding::text FROM chunks").fetchall())
 
 
@@ -206,10 +199,7 @@ def temporary(conn, *tables):
 
 @pytest.fixture
 def scratch():
-    """An owner connection whose `documents` and `chunks` are temporary tables holding the fixture.
-
-    The real corpus is neither read nor changed.
-    """
+    """The fixture in temporary tables, so the real corpus is neither read nor changed."""
     with connect() as conn, conn.transaction(force_rollback=True):
         temporary(conn, "documents", "chunks")
         run_ingest(SOURCE, parse, tokenize, gold={}, conn=conn)

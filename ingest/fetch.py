@@ -1,5 +1,3 @@
-"""One streaming pass over a one-page-per-line source, keeping gold pages and sampling the rest."""
-
 import hashlib
 import heapq
 import http.client
@@ -19,7 +17,6 @@ TIMEOUT = 60
 
 
 def open_from(url: str, offset: int) -> http.client.HTTPResponse:
-    """A response for `url` from byte `offset` to the end."""
     headers = {"Range": f"bytes={offset}-"} if offset else {}
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=TIMEOUT)
 
@@ -35,7 +32,6 @@ def fetch(
     seed: int = 0,
     opener: Callable[[str, int], Any] = open_from,
 ) -> dict[str, int | str]:
-    """Keep every gold page and at most `cap` pages, write them to `out`; return the manifest."""
     gold = frozenset(gold)
     room = cap - len(gold)
     if room < 0:
@@ -67,7 +63,6 @@ def _rank(seed: int, page: str) -> int:
 def _lines(
     url: str, pinned_headers: Mapping[str, str], opener: Callable[[str, int], Any]
 ) -> Iterator[bytes]:
-    """Each line of the source without its newline, read once from start to end."""
     total = int(pinned_headers["Content-Length"])
     offset, rest, stalls = 0, b"", 0
     while offset < total:
@@ -94,7 +89,6 @@ def _lines(
 def _verify(
     url: str, response: Any, pinned_headers: Mapping[str, str], offset: int, total: int
 ) -> None:
-    """Refuse `response` unless it is the pinned source from byte `offset`."""
     if offset:
         status = 206
         expected = {k: v for k, v in pinned_headers.items() if k.lower() != "content-length"}

@@ -73,7 +73,6 @@ def test_every_selected_question_has_a_provenance_page_and_paragraph_id():
 
 
 def fetching(monkeypatch, rows):
-    """Each task file served as `rows[task]`, a JSON line a row, in place of the network."""
     files = {
         url: b"".join(json.dumps(r).encode() + b"\n" for r in rows[task])
         for task, (url, _) in TASKS.items()

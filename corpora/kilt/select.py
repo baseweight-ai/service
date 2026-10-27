@@ -1,8 +1,4 @@
-"""Select the golden_kilt question set from KILT's HotpotQA and NQ validation tasks.
-
-Every candidate's provenance was found in the pinned knowledge source when it was checked, so the
-corpus is not read here.
-"""
+"""The corpus is not read here: every candidate's provenance was found in it when checked."""
 
 import hashlib
 import json
@@ -18,7 +14,6 @@ OUT = Path(__file__).parents[2] / "evals" / "golden_kilt_questions.jsonl"
 
 
 def fetch(url: str, sha256: str) -> bytes:
-    """The file at `url`, refused unless its sha256 is `sha256`."""
     with urllib.request.urlopen(url, timeout=60) as response:
         data = response.read()
     digest = hashlib.sha256(data).hexdigest()
@@ -28,7 +23,6 @@ def fetch(url: str, sha256: str) -> bytes:
 
 
 def question(task: str, row: dict) -> dict | None:
-    """A task file row as a question citing pages and paragraph ids, or None if it cites none."""
     cited: dict[str, set[int]] = {}
     for output in row["output"]:
         for p in output.get("provenance", ()):
@@ -48,7 +42,6 @@ def question(task: str, row: dict) -> dict | None:
 
 
 def select(questions: Sequence[dict], seed: int = SEED) -> list[dict]:
-    """The first PER_TASK questions of each task by rank, ordered by task and then KILT id."""
     selected = []
     for task in TASKS:
         pool = sorted((q for q in questions if q["task"] == task), key=lambda q: _rank(seed, q))
