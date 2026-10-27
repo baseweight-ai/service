@@ -16,7 +16,8 @@ from ingest.build_index import (
     versions,
 )
 from ingest.chunk import CHUNKER_VERSION
-from ingest.run_ingest import INSERT_CHUNK, connect, run_ingest
+from ingest.embed import EmbeddingFailed
+from ingest.run_ingest import INSERT_CHUNK, connect, run_ingest, search_indexes
 from tests.integration.test_ingest import SOURCE
 from tests.unit.test_chunk import tokenize
 
@@ -195,6 +196,14 @@ def test_each_of_an_embedders_names_enters_the_embedding_version_under_its_own_k
     assert versions(Fake(**{key: value})) == (changed, sha(index_recipe(changed)))
 
 
+def temporary(conn, *tables):
+    """Shadow each of `tables` with an empty temporary copy until the transaction ends."""
+    for table in tables:
+        conn.execute(
+            f"CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL EXCLUDING INDEXES)"
+        )
+
+
 @pytest.fixture
 def scratch():
     """An owner connection whose `documents` and `chunks` are temporary tables holding the fixture.
@@ -202,10 +211,7 @@ def scratch():
     The real corpus is neither read nor changed.
     """
     with connect() as conn, conn.transaction(force_rollback=True):
-        for table in ("documents", "chunks"):
-            conn.execute(
-                f"CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL EXCLUDING INDEXES)"
-            )
+        temporary(conn, "documents", "chunks")
         run_ingest(SOURCE, parse, tokenize, gold={}, conn=conn)
         yield conn
 
@@ -290,10 +296,43 @@ def test_a_change_of_provider_model_or_dimensions_embeds_every_chunk_again(scrat
 
 
 @pytest.mark.db
-def test_a_chunk_written_while_the_build_embeds_fails_the_build(scratch):
+def test_a_chunk_written_while_the_build_embeds_fails_the_build(scratch, capsys):
+    fake = Fake(during=lambda: late(scratch, CHUNKER_VERSION))
     # The 16 fixture chunks are embedded; the one written after they were read is not: 1 of 17.
     with pytest.raises(RuntimeError, match="1 of 17 chunks"):
-        build_index(scratch, Fake(during=lambda: late(scratch, CHUNKER_VERSION)))
+        build_index(scratch, fake)
+    # What the 16 cost was printed before the check that failed.
+    spent = f"embedded 16 of 16 chunks, {fake.tokens:,} tokens as the provider counted them"
+    assert spent in capsys.readouterr().out
+
+
+@pytest.mark.db
+def test_a_build_whose_embedding_fails_partway_prints_what_it_had_spent(scratch, capsys):
+    fake = Fake()
+
+    def failing(texts):
+        batches = Fake.documents(fake, texts)
+        for _ in range(3):
+            yield next(batches)
+        raise EmbeddingFailed("the provider failed")
+
+    fake.documents = failing
+    with pytest.raises(EmbeddingFailed):
+        build_index(scratch, fake)
+    spent = f"embedded 3 of 16 chunks, {fake.tokens:,} tokens as the provider counted them"
+    assert spent in capsys.readouterr().out
+
+
+@pytest.mark.db
+def test_a_reingest_after_a_build_keeps_its_search_indexes_which_are_measured(scratch):
+    # A btree, as on the tables' keys, is no search index.
+    scratch.execute("CREATE INDEX ON chunks (source_doc_id)")
+    assert search_indexes(scratch) == 0
+    build_index(scratch, Fake())
+    run_ingest(SOURCE, parse, tokenize, gold={}, conn=scratch, replace=True)
+    # The truncate kept both indexes, and the inserts refilled the text one.
+    kept = "SELECT pg_relation_size('chunks_tsv_gin') + pg_relation_size('chunks_embedding_hnsw')"
+    assert search_indexes(scratch) == scratch.execute(kept).fetchone()[0]
 
 
 @pytest.mark.db

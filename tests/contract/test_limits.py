@@ -1,48 +1,41 @@
 """The service's limits: the daily cap, each client's hourly chats, and requests refused unread."""
 
-import email.message
-import io
 import json
 import threading
 import time
-import urllib.error
-from datetime import UTC, datetime, timedelta
-from functools import partial
+from datetime import timedelta
 
-import anyio
 import pytest
-from starlette.testclient import TestClient
 
 from app import api, db, retrieval
-from app.api import ceilings, create_app
+from app.api import ceilings
 from app.budget import DAILY_CAP_USD, DailyCap, Limiter, Limits, completion
 from app.citations import bind, labelled
 from app.generation import OpenAICompatible, Usage, generate
 from app.rewrite import Rewrite
 from app.verification import JudgeFailed
 from ingest.build_index import PROMPT_CHUNKS
-from ingest.embed import EmbeddingFailed
+from ingest.embed import Embedder, EmbeddingFailed
 from tests.contract.fakes import (
     GENERATOR,
     HITS,
     JUDGE,
     ORIGIN,
     QUESTION,
-    SETTINGS,
     Runs,
     Service,
     client,
     posted,
+    posted_raw,
 )
 from tests.contract.test_errors import enveloped, logged, provider_error
-from tests.contract.test_service import SHA
-from tests.contract.test_telemetry import ANSWERS, REWRITTEN, ROWS, by_shape, chatted
+from tests.contract.test_service import launching
+from tests.contract.test_telemetry import ANSWERS, REWRITTEN, ROWS, SPLIT, by_shape, chatted
 from tests.contract.test_telemetry import served as traced
-from tests.integration.test_generation import answering, reply, serving
+from tests.integration.test_generation import answering, serving
 from tests.integration.test_index import Fake
-from tests.unit.test_budget import Clock
+from tests.unit.test_budget import NOON, Clock
 
-NOON = datetime(2026, 10, 20, 12, tzinfo=UTC)
 UNKNOWN = Usage(None, None, None, None)
 QUERY, PROMPTED = QUESTION["query"], HITS[:PROMPT_CHUNKS]
 CITED = bind(Service.answer, Service.claims, labelled(PROMPTED)).citations
@@ -63,7 +56,7 @@ def served(service, cap_usd=DAILY_CAP_USD):
     """The day's cap, and a client of the API over `service` that charges it."""
     cap = DailyCap(cap_usd, Clock(NOON))
     limits = Limits(ceilings(service.stages()), cap)
-    return cap, TestClient(create_app(SETTINGS, service.stages(), limits))
+    return cap, client(service, limits=limits)
 
 
 def guarded(service, per_hour):
@@ -73,7 +66,7 @@ def guarded(service, per_hour):
     """
     cap = DailyCap(DAILY_CAP_USD, Clock(NOON))
     limits = Limits(ceilings(service.stages()), cap, Limiter(per_hour, 3600.0, Clock(0.0)))
-    return cap, TestClient(create_app(SETTINGS, service.stages(), limits))
+    return cap, client(service, limits=limits)
 
 
 def test_a_client_past_its_hourly_chats_is_refused_429_with_retry_after_and_nothing_run(caplog):
@@ -121,18 +114,18 @@ def test_a_spent_day_answers_503_without_counting_the_chat_against_the_clients_h
     day = Clock(NOON)
     cap = DailyCap(DAILY_CAP_USD, day)
     limits = Limits(MOST, cap, Limiter(1, 3600.0, Clock(0.0)))
-    client = TestClient(create_app(SETTINGS, Service().stages(), limits))
+    app = client(Service(), limits=limits)
     cap.charge(DAILY_CAP_USD)
-    assert client.post("/v1/chat", json=QUESTION).status_code == 503
+    assert app.post("/v1/chat", json=QUESTION).status_code == 503
     # A new UTC day, and the client still has the one chat its hour allows.
     day.now = NOON + timedelta(days=1)
-    assert [client.post("/v1/chat", json=QUESTION).status_code for _ in range(2)] == [200, 429]
+    assert [app.post("/v1/chat", json=QUESTION).status_code for _ in range(2)] == [200, 429]
 
 
 def test_the_hourly_limit_answers_429_with_retry_after_rounded_up_and_admits_at_the_hour():
     clock = Clock(0.0)
     limits = Limits(MOST, DailyCap(DAILY_CAP_USD, Clock(NOON)), Limiter(2, 3600.0, clock))
-    app = TestClient(create_app(SETTINGS, Service().stages(), limits))
+    app = client(Service(), limits=limits)
 
     def chat(at):
         clock.now = at
@@ -224,20 +217,50 @@ BUSY = [("Retry-After", "3")], b'{"detail": "Model busy, retry later"}'
 def test_a_rerank_that_fails_is_its_providers_failure_not_the_services(
     monkeypatch, reranked, status, code, wait
 ):
-    monkeypatch.setattr(retrieval, "RERANK_TIMEOUT_S", 0.3)
+    if reranked is None:
+        # Only the rerank given no reply waits out its timeout, which `replies` holds it past.
+        monkeypatch.setattr(retrieval, "RERANK_TIMEOUT_S", 0.1)
     response = chatted(monkeypatch, respond=replies(REWRITES, reranked))
     enveloped(response, status, code)
     assert response.headers.get("Retry-After") == wait
 
 
+RERANKS = (200, (), b'{"scores": [0.9, 0.4], "input_tokens": 300}')
+# The busy 429 with its length declared twice, as a proxy can merge two headers, which http.client
+# reads as no length at all.
+TWICE = (429, [*BUSY[0], ("Content-Length", f"{len(BUSY[1])}, {len(BUSY[1])}")], BUSY[1])
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        (REWRITES, TWICE),
+        (REWRITES, RERANKS, TWICE),
+        # Nested past the JSON decoder's depth, which raises RecursionError, not ValueError.
+        (REWRITES, RERANKS, (429, BUSY[0], b"[" * 20_000)),
+    ],
+    ids=["rerank-length-twice", "generation-length-twice", "generation-nested-body"],
+)
+def test_a_providers_429_keeps_its_status_and_delay_however_its_body_is_framed(
+    monkeypatch, answers
+):
+    response = chatted(monkeypatch, respond=replies(*answers))
+    enveloped(response, 429, "rate_limited")
+    assert response.headers.get("Retry-After") == "3"
+
+
+def test_a_query_embeddings_429_carries_the_delay_its_response_asked_for():
+    with serving(replies((429, *BUSY))) as url:
+        embedder = Embedder(f"{url}/v1/openai/embeddings", "served/embedder", "", "key", 2)
+        with pytest.raises(EmbeddingFailed) as refused:
+            embedder.queries(["where is it?"])
+    assert (refused.value.status, refused.value.retry_after) == (429, 3)
+
+
 def refused_for_load():
     """The query embedding's 429 asking for 3 seconds, raised as the embedder raises one."""
-    received = email.message.Message()
-    received["Retry-After"] = "3"
     url = "https://api.example.com/v1/openai/embeddings"
-    error = EmbeddingFailed(f"{url} answered 429: busy", status=429)
-    error.__cause__ = urllib.error.HTTPError(url, 429, "", received, io.BytesIO())
-    return error
+    return EmbeddingFailed(f"{url} answered 429: busy", status=429, retry_after=3)
 
 
 @pytest.mark.parametrize(
@@ -301,10 +324,9 @@ def test_a_chat_whose_query_holds_32_search_terms_is_served(monkeypatch):
 
 
 def test_a_sub_query_past_32_search_terms_is_dropped_and_the_turn_goes_on(monkeypatch):
-    split = reply({"sub_queries": ["age of the ford"]}, GENERATOR, REWRITTEN["usage"])
     # The question's 2 terms and the sub-query's 33, counted in one statement.
     monkeypatch.setitem(ROWS, retrieval.TERMS, [(2,), (33,)])
-    response, spans = traced(monkeypatch, answers=((200, json.dumps(split).encode()), *ANSWERS[1:]))
+    response, spans = traced(monkeypatch, answers=((200, json.dumps(SPLIT).encode()), *ANSWERS[1:]))
     assert response.status_code == 200
     arms = [s for s in spans if s.name in ("retrieve.dense", "retrieve.bm25")]
     # Both arms searched the question, under its index of 0, and nothing searched the sub-query.
@@ -529,11 +551,7 @@ def test_a_call_is_bounded_by_the_smaller_of_its_bytes_and_its_models_context_wi
 def test_the_service_refuses_to_start_on_a_model_whose_spend_the_cap_cannot_bound(monkeypatch):
     stages, probed = Service(generator=Runs("unlisted/generator")).stages(), []
     monkeypatch.setenv("CORS_ORIGINS", "https://site.example")
-    monkeypatch.setattr(api, "revision", lambda: SHA)
-    monkeypatch.setattr(api.telemetry, "install", lambda git_sha: None)
-    monkeypatch.setattr(api, "live", lambda load: stages)
-    monkeypatch.setattr(api, "ready", probed.append)
-    launch = partial(api.launched, "fixture-corpus", "Fixture text.", lambda *_: "", Fake)
+    launch = launching(monkeypatch, stages, probed.append)
     with pytest.raises(RuntimeError, match="cannot bound the generator:"):
         launch()
     # Refused before the startup probe's paid call.
@@ -545,12 +563,8 @@ def test_the_service_starts_under_a_cap_of_0_15_a_day_20_chats_and_7_comparisons
 ):
     built, stages = [], Service().stages()
     monkeypatch.setenv("CORS_ORIGINS", "https://site.example")
-    monkeypatch.setattr(api, "revision", lambda: SHA)
-    monkeypatch.setattr(api.telemetry, "install", lambda git_sha: None)
-    monkeypatch.setattr(api, "live", lambda load: stages)
-    monkeypatch.setattr(api, "ready", lambda stages: None)
     monkeypatch.setattr(api, "create_app", lambda settings, stages, limits: built.append(limits))
-    api.launched("fixture-corpus", "Fixture text.", lambda *_: "", Fake)
+    launching(monkeypatch, stages, lambda stages: None)()
     [limits] = built
     each = (limits.cap.usd, limits.chats.limit, limits.comparisons.limit)
     assert each == (0.15, 20, 7) and limits.chats.window_s == limits.comparisons.window_s == 3600
@@ -583,6 +597,52 @@ def test_a_listed_origins_preflight_is_still_allowed():
     assert (response.status_code, response.headers["access-control-allow-origin"]) == (200, ORIGIN)
 
 
+# Requests answered with their body unread: by no route, by none for their method, by a route that
+# takes no body, and by CORS for a listed origin.
+UNREAD = {
+    "a path no route serves": ("POST", "/v1/nowhere", {}),
+    "a method the route does not serve": ("PUT", "/v1/chat", {}),
+    "health": ("GET", "/v1/health", {}),
+    "meta": ("GET", "/v1/meta", {}),
+    "a listed origin's preflight": ("OPTIONS", "/v1/chat", {"Origin": ORIGIN, **PREFLIGHT}),
+}
+
+
+@pytest.mark.parametrize(("method", "path", "headers"), UNREAD.values(), ids=UNREAD)
+def test_an_answer_sent_with_the_body_unread_closes_the_connection(method, path, headers):
+    # Left open, the server would read the rest of the body to discard it, however long it ran.
+    response = client(Service()).request(method, path, headers=headers, content=b" " * 4096)
+    assert response.headers["connection"] == "close"
+
+
+def test_an_answer_to_a_body_read_whole_or_to_no_body_leaves_the_connection_open():
+    app = client(Service())
+    for response in (app.post("/v1/chat", json=QUESTION), app.get("/v1/health")):
+        assert response.status_code == 200
+        assert "connection" not in response.headers
+
+
+def test_a_route_whose_limit_is_zero_refuses_every_request_429_with_the_window_to_wait():
+    cap = DailyCap(DAILY_CAP_USD, Clock(NOON))
+    limits = Limits(MOST, cap, Limiter(0, 3600.0, Clock(0.0)))
+    response = client(Service(), limits=limits).post("/v1/chat", json=QUESTION)
+    enveloped(response, 429, "rate_limited")
+    # No admission is in the window to wait out, so the wait is the whole window.
+    assert response.headers["retry-after"] == "3600"
+
+
+@pytest.mark.parametrize("route", ["/v1/chat", "/v1/compare"])
+def test_a_spent_day_answers_503_before_the_request_is_traced_to_a_client(monkeypatch, route):
+    def untraceable(http):
+        raise RuntimeError("no client can be named")
+
+    monkeypatch.setattr(api, "client", untraceable)
+    cap = DailyCap(DAILY_CAP_USD, Clock(NOON))
+    cap.charge(DAILY_CAP_USD)
+    response = client(Service(), limits=Limits(MOST, cap)).post(route, json=QUESTION)
+    enveloped(response, 503, "budget_exhausted")
+
+
 def padded(size):
     """A valid chat request of exactly `size` bytes: the question, then whitespace JSON allows."""
     opened = json.dumps(QUESTION).encode()[:-1]
@@ -595,38 +655,16 @@ def posted_in(chunks, declared=None):
     Each chunk is handed over only when the app asks for more of the body, so the count shows how
     far into the body the app read before it answered. `declared` is the length the request states.
     """
-    service, pending, sent = Service(), list(chunks), []
+    service, pending = Service(), list(chunks)
 
     async def receive():
         if not pending:
             return {"type": "http.disconnect"}
         return {"type": "http.request", "body": pending.pop(0), "more_body": len(pending) > 0}
 
-    async def send(message):
-        sent.append(message)
-
-    headers = [(b"content-type", b"application/json")]
-    if declared is not None:
-        headers.append((b"content-length", str(declared).encode()))
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": "/v1/chat",
-        "raw_path": b"/v1/chat",
-        "query_string": b"",
-        "root_path": "",
-        "headers": headers,
-        "client": ("127.0.0.1", 50000),
-        "server": ("testserver", 80),
-    }
-    anyio.run(create_app(SETTINGS, service.stages()), scope, receive, send)
-    [start] = [message for message in sent if message["type"] == "http.response.start"]
-    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-    headers = {name.decode(): value.decode() for name, value in start["headers"]}
-    return start["status"], headers, json.loads(body), len(chunks) - len(pending), service
+    length = [] if declared is None else [(b"content-length", str(declared).encode())]
+    status, headers, body = posted_raw(service, receive, length)
+    return status, headers, body, len(chunks) - len(pending), service
 
 
 def test_a_request_declaring_a_body_past_the_bound_is_refused_413_before_any_of_it_is_read():

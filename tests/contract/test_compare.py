@@ -1,33 +1,26 @@
 """POST /v1/compare: one question answered by each rung of the ladder, each with its own costs."""
 
-import itertools
 import threading
-from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from starlette.testclient import TestClient
 
-from app.api import ceilings, create_app
+from app import api
 from app.budget import DAILY_CAP_USD, DailyCap, Limiter, Limits
-from tests.contract.fakes import FORD, MILL, QUESTION, SETTINGS, Service, client
+from tests.contract.fakes import FORD, MILL, QUESTION, Service, client
 from tests.contract.test_errors import SECRET, enveloped, logged
-from tests.contract.test_limits import NOON
-from tests.unit.test_budget import Clock
+from tests.contract.test_limits import MOST
+from tests.unit.test_budget import NOON, Clock
+from tests.unit.test_rrf import capture
 
 QUERY = QUESTION["query"]
-MOST = ceilings(Service().stages())
 # Each rung generates for $0.00027 and verifies for $0.000528, and no search of the fake costs.
 USAGE = {"input_tokens": 1600, "output_tokens": 212, "cost_usd": pytest.approx(0.000798)}
 
 
 def compared(service, limits=None, body=QUESTION):
-    """The response to `body` posted to /v1/compare over `service`'s stages.
-
-    The rungs read it from their threads at once, so it only moves forward, as a real clock does.
-    """
-    stages = replace(service.stages(), clock=itertools.count(0.0, 0.25).__next__)
-    return TestClient(create_app(SETTINGS, stages, limits)).post("/v1/compare", json=body)
+    """The response to `body` posted to /v1/compare over `service`'s stages."""
+    return client(service, limits=limits).post("/v1/compare", json=body)
 
 
 def rungs(response):
@@ -86,6 +79,28 @@ def test_a_rung_that_fails_is_named_with_its_error_and_the_others_answer(caplog)
     [record] = logged(caplog)
     assert failed["error"]["request_id"] in record.getMessage()
     assert SECRET not in caplog.text
+
+
+def test_the_comparison_and_each_rung_invoke_their_workflows_under_one_operation(monkeypatch):
+    exporter = capture(monkeypatch, api)
+    rungs(compared(Service()))
+    invoking = [s for s in exporter.get_finished_spans() if "gen_ai.workflow.name" in s.attributes]
+    named = {(s.name, s.attributes["gen_ai.workflow.name"]) for s in invoking}
+    assert named == {("compare.turn", "compare")} | {
+        ("compare.rung", rung) for rung in ("closed_book", "bm25", "hybrid", "full")
+    }
+    # Whatever the operation is called, a rung calls it what a turn does.
+    operation = api.invoked("compare")["gen_ai.operation.name"]
+    assert {s.attributes["gen_ai.operation.name"] for s in invoking} == {operation}
+
+
+def test_a_search_that_finds_nothing_is_declined_on_each_rung_that_searches_not_failed():
+    # A question of stop words alone finds nothing, and the generator, given no passage, declines.
+    declined = "The passages do not say who he was."
+    answered = rungs(compared(Service(ranking=[], answer=declined, claims=())))
+    for rung in (answered[name] for name in ("bm25", "hybrid", "full")):
+        assert (rung["error"], rung["answer"], rung["citations"]) == (None, declined, [])
+        assert rung["passage_titles"] == []
 
 
 def test_the_rungs_run_at_once_each_in_a_thread_of_its_own():

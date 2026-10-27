@@ -11,28 +11,29 @@ import unicodedata
 from collections.abc import Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from opentelemetry import context, trace
+from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app import telemetry
 from app.citations import Citation
 from app.generation import (
+    PROMPTS,
+    UNKNOWN,
     Generation,
     Provider,
+    ProviderError,
     Usage,
     asked,
     neutralised,
     replied,
     said,
-    usage,
     wrapped,
 )
 from app.retrieval import Hit
-
-PROMPTS = Path(__file__).parent / "prompts"
 
 
 def read_config(path: Path) -> tuple[float, str]:
@@ -159,7 +160,7 @@ def _judged(body: dict[str, Any], judge: Provider) -> tuple[Verdict, str | None,
     called = telemetry.requested(judge, body, ("judge", PROMPT_VERSION))
     with telemetry.span(TRACER, "judge", "LLM", called, trace.SpanKind.CLIENT) as span:
         response, spent = asked(judge, body, Usage())
-        span.set_attributes(telemetry.responded(*replied(response), usage(response)))
+        span.set_attributes(telemetry.responded(*replied(response), spent))
         try:
             content, model = said(response, truncated=JudgeTruncated(spent))
             verdict = Verdict.model_validate_json(content)
@@ -190,15 +191,7 @@ def _judgements(
     first failure in order is raised when the calls in flight have returned, carrying all their
     cost; a cost one call could not report leaves the sum unknown rather than counting it as none.
     """
-    current = context.get_current()
-
-    def judged(body: dict[str, Any]) -> tuple[Verdict, str | None, Usage]:
-        token = context.attach(current)
-        try:
-            return _judged(body, judge)
-        finally:
-            context.detach(token)
-
+    judged = telemetry.handed(partial(_judged, judge=judge))
     calls: list[Future] = []
     with ThreadPoolExecutor(max_workers=JUDGES) as pool:
         running: set[Future] = set()
@@ -215,8 +208,10 @@ def _judgements(
             spent += call.result()[2]
         else:
             failures.append(failure)
-            # An error raised before any cost was set on it leaves the cost unknown, not zero.
-            spent += getattr(failure, "usage", None) or Usage(None, None, None, None)
+            # An error raised before any cost was set on it leaves the cost unknown, not zero, and
+            # so does a call that ended in no whole error response, which may have been billed.
+            unanswered = isinstance(failure, ProviderError) and failure.status is None
+            spent += UNKNOWN if unanswered else getattr(failure, "usage", None) or UNKNOWN
     if failures:
         raise _charged(failures[0], spent)
     return [call.result()[:2] for call in calls], spent

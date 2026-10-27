@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
-import tokenizers
+from psycopg.conninfo import conninfo_to_dict
 
 from .chunk import CHUNKER_VERSION, Tokenizer, chunk_page
 
@@ -27,6 +27,13 @@ INSERT_CHUNK = (
     f" %(paragraph_to)s, %(chunk_index)s, %(text)s, to_tsvector('{TEXT_SEARCH_CONFIG}', %(text)s),"
     " %(chunker_version)s, %(source_sha256)s)"
 )
+# Every index on the two tables but the btrees their keys need: the text and vector indexes an
+# index build makes, which a truncate keeps.
+SEARCH_INDEXES = (
+    "SELECT coalesce(sum(pg_relation_size(x.indexrelid)), 0)::bigint FROM pg_index x"
+    " JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am a ON a.oid = i.relam"
+    " WHERE x.indrelid IN ('documents'::regclass, 'chunks'::regclass) AND a.amname <> 'btree'"
+)
 
 
 @dataclass(frozen=True)
@@ -38,15 +45,44 @@ class Ingested:
 
 
 def connect() -> psycopg.Connection:
-    """Connect as the role in OWNER_DATABASE_URL, in autocommit mode."""
+    """Connect as the role in OWNER_DATABASE_URL, in autocommit mode, printing where it connected.
+
+    The database is named by its user, host, port and name, never its password, so that ingest and
+    index say where they are about to write.
+    """
     url = os.environ.get(URL_VARIABLE, "").strip()
     if not url:
         raise RuntimeError(f"{URL_VARIABLE} is not set; see .env.example")
-    return psycopg.connect(url, autocommit=True)
+    conn = connected(URL_VARIABLE, url, autocommit=True)
+    info = conn.info
+    print(f"writing to {info.user}@{info.host}:{info.port}/{info.dbname}", flush=True)
+    return conn
+
+
+def connected(variable: str, url: str, **options: Any) -> psycopg.Connection:
+    """A connection to `url`, which `variable` holds, refused by name alone if `url` does not parse.
+
+    libpq's refusal of a URL quotes it, password included, and an error encoding it holds it whole,
+    so the URL is parsed before connecting and either failure replaced by an error that shows none
+    of it, raised outside the handler with nothing chained.
+    """
+    try:
+        conninfo_to_dict(url)
+    except (psycopg.ProgrammingError, UnicodeError):
+        pass
+    else:
+        return psycopg.connect(url, **options)
+    raise RuntimeError(
+        f"{variable} is not a connection string libpq can parse; its value is not shown, since it"
+        " can hold a password; see .env.example"
+    )
 
 
 def pretrained(model: str, revision: str) -> Tokenizer:
     """The Hugging Face tokenizer of `model` at `revision`, adding no special tokens."""
+    # Imported on use, since the served API imports this module but never tokenizes.
+    import tokenizers
+
     hub = tokenizers.Tokenizer.from_pretrained(model, revision=revision)
     return lambda text: hub.encode(text, add_special_tokens=False).offsets
 
@@ -66,7 +102,8 @@ def run_ingest(
     fails leaves them as they were rather than empty.
     """
     documents, rows = [], []
-    for record in subset.read_bytes().splitlines():
+    # Split at line feeds alone, as fetch split the source, so a record is the line page_id read.
+    for record in subset.read_bytes().removesuffix(b"\n").split(b"\n"):
         page = parse(record)
         digest = hashlib.sha256(record).hexdigest()
         documents.append((page["source_doc_id"], page["title"]))
@@ -106,10 +143,34 @@ def on_disk(conn: psycopg.Connection) -> int:
     return conn.execute(query).fetchone()[0]
 
 
-def report(ingested: Ingested, size: int, *, budget: int, limit: int) -> str:
-    """Page, chunk and token counts, and the size on disk against the budget for the index."""
+def search_indexes(conn: psycopg.Connection) -> int:
+    """Bytes the search indexes on `documents` and `chunks` take, 0 before any index build."""
+    return conn.execute(SEARCH_INDEXES).fetchone()[0]
+
+
+def against_budget(size: int, *, budget: int, limit: int) -> str:
+    """`size` in MiB and as a share of `budget`, and `budget` as a share of the storage `limit`."""
+    return (
+        f"{size / MIB:,.1f} MiB, {size / budget:.1%} of the {budget / MIB:,.1f} MiB budget for the"
+        f" index, which is {budget / limit:.0%} of the {limit / MIB:,.0f} MiB storage limit"
+    )
+
+
+def report(ingested: Ingested, size: int, *, indexed: int, budget: int, limit: int) -> str:
+    """Page, chunk and token counts, and the size on disk against the budget for the index.
+
+    `indexed` bytes of that size are search indexes, which an earlier build leaves in place.
+    """
     tokens = ingested.tokens
     pages = ingested.gold_pages + ingested.distractor_pages
+    held = (
+        f"That size includes {indexed / MIB:,.1f} MiB of search indexes an earlier build left in"
+        " place, the text index refilled as the chunks were written and the vector index empty"
+        " until they are embedded; it excludes embeddings, which are not written yet."
+        if indexed
+        else "That size excludes embeddings and search indexes, which are not built yet and are"
+        " most of what the budget protects against."
+    )
     return "\n".join(
         [
             f"pages: {pages:,} ({ingested.gold_pages:,} gold, "
@@ -119,10 +180,7 @@ def report(ingested: Ingested, size: int, *, budget: int, limit: int) -> str:
             f" median {statistics.median(tokens):,g}, mean {statistics.fmean(tokens):,.1f},"
             f" max {max(tokens):,}; {sum(tokens):,} in all",
             f"gold paragraphs: {ingested.gold_paragraphs:,}, each inside some chunk's range",
-            f"documents + chunks on disk: {size / MIB:,.1f} MiB, {size / budget:.1%} of the"
-            f" {budget / MIB:,.1f} MiB budget for the index, which is {budget / limit:.0%} of"
-            f" the {limit / MIB:,.0f} MiB storage limit",
-            "That size excludes embeddings and search indexes, which are not built yet and are"
-            " most of what the budget protects against.",
+            f"documents + chunks on disk: {against_budget(size, budget=budget, limit=limit)}",
+            held,
         ]
     )

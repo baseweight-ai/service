@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 from pydantic import ValidationError
 
-from app import db, retrieval, verification
+from app import db, verification
 from app.citations import bind, labelled
 from app.generation import (
     Completion,
@@ -55,14 +55,19 @@ WAIT_S = 5
 GRACE_S = 0.5
 
 
-def generated(answer, *claims):
-    """A generation of `answer` whose claims, each a text and a source_id, bind to CHUNKS."""
-    return Generation(answer, bind(answer, claims, labelled(CHUNKS)), "fake", Usage())
+def generated(answer, *claims, chunks=CHUNKS):
+    """A generation of `answer` whose claims, each a text and a source_id, bind to `chunks`."""
+    return Generation(answer, bind(answer, claims, labelled(chunks)), "fake", Usage())
 
 
 def claimed(*claims):
-    """A generation whose answer is `claims` in turn, each claim citing c1."""
-    return generated(" ".join(claims), *((claim, "c1") for claim in claims))
+    """A generation whose answer is `claims` in turn, each citing c1, a chunk holding them all.
+
+    Every word of a claim is in its chunk, so the overlap floor sends each one to the judge.
+    """
+    answer = " ".join(claims)
+    holding = [replace(CHUNKS[0], text=answer)]
+    return generated(answer, *((claim, "c1") for claim in claims), chunks=holding)
 
 
 class Judge:
@@ -134,13 +139,6 @@ class Recording:
             said = ("malformed response:", error)
         print(self.name, usage(response), *said)
         return response
-
-
-def captured(monkeypatch):
-    """The exporter that verify's spans go to, in memory, whatever OTEL_* says."""
-    exporter = capture(monkeypatch)
-    monkeypatch.setattr(verification, "TRACER", retrieval.TRACER)
-    return exporter
 
 
 CAFE = "Café Müller closed in 1901."
@@ -307,14 +305,25 @@ def test_the_recording_provider_passes_a_malformed_response_on_to_be_judged():
     [RuntimeError("503"), TimeoutError("timed out"), KeyError("choices")],
     ids=["runtime", "timeout", "key"],
 )
-def test_whatever_a_provider_raises_arrives_as_one_error_with_the_usage_the_other_call_spent(
-    raised,
-):
+def test_whatever_a_provider_raises_arrives_as_one_error_and_leaves_the_usage_unknown(raised):
     with pytest.raises(ProviderError) as failed:
         verify(CORRECT, Judge({FORD: YES, MILL: raised}))
     assert (failed.value.__cause__, failed.value.status) == (raised, None)
-    # FORD's verdict was paid for: 100 prompt and 20 completion tokens.
-    assert (failed.value.usage.input_tokens, failed.value.usage.output_tokens) == (100, 20)
+    # FORD's verdict was paid for, but MILL's call got no whole error response, so it may have
+    # been billed too, and what the two cost is unknown.
+    assert failed.value.usage == Usage(None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    "first",
+    [reply({"supported": "true"}, "qwen/qwen3.8-27b"), ProviderError("answered 503", 503)],
+    ids=["an invalid verdict", "a 503"],
+)
+def test_a_judge_call_that_timed_out_leaves_the_cost_unknown_whatever_failed_before_it(first):
+    # The first failure's cost is known, priced or nothing at all, and the timed-out call's is not.
+    with pytest.raises((JudgeFailed, ProviderError)) as failed:
+        verify(CORRECT, Judge({FORD: first, MILL: TimeoutError("timed out")}))
+    assert failed.value.usage.cost_usd is None
 
 
 def test_a_200_whose_body_is_not_json_fails_the_verdict_at_once_as_malformed():
@@ -324,8 +333,7 @@ def test_a_200_whose_body_is_not_json_fails_the_verdict_at_once_as_malformed():
             verify(generated(MILL, (MILL, "c2")), OpenAICompatible(base_url, "test-key", "fake"))
 
 
-def test_verdicts_keep_citation_order_whatever_order_the_judge_answers_in(monkeypatch):
-    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+def test_verdicts_keep_citation_order_whatever_order_the_judge_answers_in():
     answers = {
         "First.": reply({"supported": True}, "judge-1"),
         "Second.": reply({"supported": False}, "judge-2"),
@@ -342,8 +350,7 @@ def test_verdicts_keep_citation_order_whatever_order_the_judge_answers_in(monkey
 
 
 def test_each_judge_call_runs_in_a_thread_of_its_own_under_the_verification_span(monkeypatch):
-    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
-    exporter = captured(monkeypatch)
+    exporter = capture(monkeypatch, verification)
     answers = {"First.": YES, "Second.": YES}
     # Both calls wait until both are in flight, which only concurrent calls can be.
     verify(claimed(*answers), Judge(answers, together=answers))
@@ -375,9 +382,8 @@ def test_each_judge_call_runs_in_a_thread_of_its_own_under_the_verification_span
     ids=["invalid-verdict", "provider-error", "unreported-usage"],
 )
 def test_a_failure_is_raised_once_the_calls_in_flight_return_carrying_all_their_usage(
-    monkeypatch, failing, held, error, counts
+    failing, held, error, counts
 ):
-    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
     answers = {"First.": held, "Second.": failing, "Third.": held}
     # The first and third claims' calls wait for the second's, whose failure comes back first.
     judge = Judge(answers, after={"First.": "Second.", "Third.": "Second."})
@@ -391,8 +397,7 @@ def test_a_failure_is_raised_once_the_calls_in_flight_return_carrying_all_their_
         assert pickle.loads(pickle.dumps(failed.value)).usage == spent
 
 
-def test_six_judge_calls_run_at_once_and_a_seventh_waits_for_a_free_slot(monkeypatch):
-    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+def test_six_judge_calls_run_at_once_and_a_seventh_waits_for_a_free_slot():
     claims = [f"Claim {n}." for n in range(1, 9)]
     # The first six calls wait until all six are in flight. Every call also waits a moment for a
     # seventh to join them, which only more than six threads could let in.
@@ -403,8 +408,7 @@ def test_six_judge_calls_run_at_once_and_a_seventh_waits_for_a_free_slot(monkeyp
     assert result.verdicts == (SUPPORTED,) * 8
 
 
-def test_no_judge_call_starts_once_one_has_failed(monkeypatch):
-    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+def test_no_judge_call_starts_once_one_has_failed():
     claims = [f"Claim {n}." for n in range(1, 17)]
     # The first verdict is invalid and comes back at once. The five beside it wait for the seventh
     # claim to be answered, which only a call started after the failure could do, or for a moment.
@@ -416,8 +420,7 @@ def test_no_judge_call_starts_once_one_has_failed(monkeypatch):
     assert sorted(judge.answered) == sorted(claims[:6])
 
 
-def test_the_first_failure_in_citation_order_is_raised_whichever_came_back_first(monkeypatch):
-    monkeypatch.setattr(verification, "OVERLAP_FLOOR", 0.0)
+def test_the_first_failure_in_citation_order_is_raised_whichever_came_back_first():
     answers = {"First.": reply({"supported": "true"}), "Second.": ProviderError("raised", 500)}
     # The first claim's call waits until the second's has failed.
     judge = Judge(answers, after={"First.": "Second."})
@@ -460,7 +463,7 @@ def test_the_judges_usage_is_priced_at_its_listed_prices():
 def test_verification_records_the_ratio_and_unsupported_markers_on_its_span(
     monkeypatch, generation, responses, attributes
 ):
-    exporter = captured(monkeypatch)
+    exporter = capture(monkeypatch, verification)
     verify(generation, Fake(*responses))
     *judged, span = exporter.get_finished_spans()
     assert [judge.name for judge in judged] == ["judge"] * len(responses)
@@ -471,7 +474,7 @@ def test_verification_records_the_ratio_and_unsupported_markers_on_its_span(
 
 
 def test_a_failure_computing_an_overlap_marks_the_span(monkeypatch):
-    exporter = captured(monkeypatch)
+    exporter = capture(monkeypatch, verification)
     unreadable = labelled([replace(CHUNKS[0], text=None)])
     with pytest.raises(AttributeError):
         verify(Generation(FORD, bind(FORD, [(FORD, "c1")], unreadable), "fake", Usage()), Fake())

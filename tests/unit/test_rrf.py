@@ -74,23 +74,21 @@ class FakeEmbedder:
 
 
 class FakeConnection:
-    """A connection noting in `events`, under its `name`, each step it takes and its statements.
+    """A connection noting in `events` each step it takes and its statements.
 
     It exports the snapshot snap-1, reads each chunk asked for as `hit` builds it, on a page titled
     by its id, counts the search terms `terms` maps a query to and one in any other, raises what
     `refusing` maps a step to, and its other statements return no rows.
     """
 
-    def __init__(
-        self, events=None, autocommit=True, row_factory=tuple_row, name="", refusing=(), terms=()
-    ):
+    def __init__(self, events=None, autocommit=True, row_factory=tuple_row, refusing=(), terms=()):
         self.events, self.steps = [] if events is None else events, []
         self.autocommit, self.row_factory, self.isolation_level = autocommit, row_factory, None
-        self.name, self.refusing, self.terms = name, dict(refusing), dict(terms)
+        self.refusing, self.terms = dict(refusing), dict(terms)
         self._note("connect")
 
     def _note(self, step):
-        self.events.append(f"{self.name} {step}".strip())
+        self.events.append(step)
         self.steps.append(step)
         if step in self.refusing:
             raise self.refusing[step]
@@ -151,13 +149,19 @@ def run(scorer, dense=(), bm25=()):
     return retrieve("q", scorer=scorer, **stages(dense, bm25)).ranking
 
 
-def capture(monkeypatch):
-    """Send the retrieval stages' spans to an in-memory exporter, whatever OTEL_* says."""
+def capture(monkeypatch, *modules):
+    """Send the spans of `modules`, or of retrieval when none is given, to an in-memory exporter.
+
+    Only those modules' tracers are swapped, so a span opened on another module's tracer goes
+    uncaught, and nothing OTEL_* says changes that.
+    """
     monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
     exporter = InMemorySpanExporter()
     provider = TracerProvider(sampler=ALWAYS_ON, span_limits=UNLIMITED)
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(retrieval, "TRACER", provider.get_tracer(__name__))
+    tracer = provider.get_tracer(__name__)
+    for module in modules or (retrieval,):
+        monkeypatch.setattr(module, "TRACER", tracer)
     return exporter
 
 

@@ -9,7 +9,7 @@ x-healthcheck: &healthcheck
 x-langfuse-env: &langfuse-env
   DATABASE_HOST: postgres
   DATABASE_USERNAME: postgres
-  DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?see .env.example} 
+  DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?see .env.example}
   DATABASE_NAME: langfuse
   SALT: ${LANGFUSE_SALT:?see .env.example}
   ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:?see .env.example}

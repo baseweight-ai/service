@@ -1,9 +1,11 @@
 import json
+import resource
+import signal
 from collections import Counter
 
 import pytest
 
-from corpora.kilt.select import OUT, SEED, main, question, select
+from corpora.kilt.select import OUT, SEED, TASKS, main, question, select
 
 
 def cite(page, i):
@@ -68,6 +70,52 @@ def test_every_selected_question_has_a_provenance_page_and_paragraph_id():
             assert page["page_id"].isdigit(), q["kilt_id"]
             assert page["paragraph_ids"], q["kilt_id"]
             assert all(isinstance(i, int) and i >= 0 for i in page["paragraph_ids"]), q["kilt_id"]
+
+
+def fetching(monkeypatch, rows):
+    """Each task file served as `rows[task]`, a JSON line a row, in place of the network."""
+    files = {
+        url: b"".join(json.dumps(r).encode() + b"\n" for r in rows[task])
+        for task, (url, _) in TASKS.items()
+    }
+    monkeypatch.setattr("corpora.kilt.select.fetch", lambda url, sha256: files[url])
+
+
+def test_a_selection_that_cannot_be_encoded_leaves_the_question_set_as_it_was(
+    monkeypatch, tmp_path
+):
+    # Each task's 200 rows are all selected. One question holds a lone surrogate, which JSON can
+    # escape but UTF-8 cannot encode.
+    rows = {task: [row(f"{task}{i}") for i in range(200)] for task in TASKS}
+    rows["nq"][0]["input"] = "\ud800 where?"
+    fetching(monkeypatch, rows)
+    out = tmp_path / OUT.name
+    out.write_bytes(b"as committed\n")
+    with pytest.raises(UnicodeEncodeError):
+        main(out)
+    assert [(path.name, path.read_bytes()) for path in tmp_path.iterdir()] == [
+        (OUT.name, b"as committed\n")
+    ]
+
+
+def test_a_selection_whose_write_fails_partway_leaves_the_question_set_as_it_was(
+    monkeypatch, tmp_path
+):
+    fetching(monkeypatch, {task: [row(f"{task}{i}") for i in range(200)] for task in TASKS})
+    out = tmp_path / OUT.name
+    out.write_bytes(b"as committed\n")
+    # No file may grow past 4 KiB, as on a full disk, however it is written, so a write past that
+    # fails; ignoring the signal it would send makes the write raise rather than end the process.
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    ignored = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, hard))
+    try:
+        with pytest.raises(OSError, match="File too large"):
+            main(out)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, ignored)
+    assert out.read_bytes() == b"as committed\n"
 
 
 @pytest.mark.network

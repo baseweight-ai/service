@@ -109,13 +109,59 @@ def serving(respond):
             pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    # Poll every 10 ms, so that shutting the server down does not wait out the default 0.5 s.
-    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    # Poll every 1 ms, so that shutting the server down does not wait out the default 0.5 s.
+    threading.Thread(target=server.serve_forever, args=(0.001,), daemon=True).start()
     try:
         yield f"http://127.0.0.1:{server.server_port}"
     finally:
         server.shutdown()
         server.server_close()
+
+
+@contextmanager
+def redirecting(status, path, body):
+    """A loopback server answering `status` toward `path` on a second, which answers `body`.
+
+    The second records each Authorization header it is sent and reads no body, since a followed
+    301, 302 or 303 arrives as a GET without one. It yields the first's URL and those headers.
+    """
+    forwarded = []
+
+    def elsewhere(handler):
+        forwarded.append(handler.headers.get("Authorization"))
+        handler.send_response(200)
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    with serving(elsewhere) as target:
+
+        def redirect(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(status)
+            handler.send_header("Location", f"{target}{path}")
+            handler.end_headers()
+
+        with serving(redirect) as url:
+            yield url, forwarded
+
+
+@contextmanager
+def stalled():
+    """A loopback server that reads each request and answers none until the `with` block ends.
+
+    It sends nothing until the client has given up, so no ordering is left to chance.
+    """
+    released = threading.Event()
+
+    def stall(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        released.wait(10)
+
+    with serving(stall) as url:
+        try:
+            yield url
+        finally:
+            released.set()
 
 
 def answering(*answers, seen=None):
@@ -156,6 +202,14 @@ def recording(monkeypatch, module):
     monkeypatch.setattr(urllib.request, "Request", Recorded)
     monkeypatch.setattr(f"{module}.send", refusing)
     return authorized, sent
+
+
+def put(monkeypatch, name, value):
+    """Set the environment variable `name` to `value`, or unset it when `value` is None."""
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
 
 
 def hanging_up(handler):
@@ -469,25 +523,10 @@ def test_whatever_a_provider_raises_on_the_retry_arrives_as_one_error_with_the_u
 
 
 def test_the_provider_does_not_follow_a_redirect_that_would_carry_its_key_elsewhere():
-    forwarded = []
-
-    def elsewhere(handler):
-        forwarded.append(handler.headers.get("Authorization"))
-        handler.send_response(200)
-        handler.end_headers()
-        handler.wfile.write(json.dumps(reply(WELL_FORMED)).encode())
-
-    with serving(elsewhere) as target:
-
-        def redirect(handler):
-            handler.rfile.read(int(handler.headers["Content-Length"]))
-            handler.send_response(302)
-            handler.send_header("Location", f"{target}/chat/completions")
-            handler.end_headers()
-
-        with serving(redirect) as base_url:
-            with pytest.raises(ProviderError, match="302") as failed:
-                OpenAICompatible(base_url, "test-key", "fake")(ASKED)
+    body = json.dumps(reply(WELL_FORMED)).encode()
+    with redirecting(302, "/chat/completions", body) as (base_url, forwarded):
+        with pytest.raises(ProviderError, match="302") as failed:
+            OpenAICompatible(base_url, "test-key", "fake")(ASKED)
     assert (failed.value.status, forwarded) == (302, [])
 
 
@@ -568,14 +607,8 @@ def test_a_failure_before_a_whole_response_arrives_carries_no_status(respond):
 
 def test_a_provider_that_never_answers_times_out_with_no_status(monkeypatch):
     monkeypatch.setattr("app.generation.TIMEOUT_S", 0.2)
-    released = threading.Event()
-    # The server sends nothing until the client has given up, so no ordering is left to chance.
-    with serving(lambda handler: released.wait(10)) as base_url:
-        try:
-            with pytest.raises(ProviderError) as failed:
-                OpenAICompatible(base_url, "test-key", "fake")(ASKED)
-        finally:
-            released.set()
+    with stalled() as base_url, pytest.raises(ProviderError) as failed:
+        OpenAICompatible(base_url, "test-key", "fake")(ASKED)
     assert (failed.value.status, type(failed.value.__cause__)) == (None, TimeoutError)
 
 
@@ -611,8 +644,10 @@ def test_a_request_that_cannot_be_sent_is_the_same_error_with_no_status(base_url
     assert "test-key" not in str(failed.value)
 
 
-def test_a_200_whose_body_is_not_json_is_retried_as_a_malformed_response():
-    answers = (200, b"not json"), (200, json.dumps(reply(WELL_FORMED)).encode())
+@pytest.mark.parametrize("body", [b"not json", b"[" * 20_000], ids=["not-json", "nested"])
+def test_a_200_whose_body_is_not_json_is_retried_as_a_malformed_response(body):
+    # Nested 20,000 deep, the body is past the JSON decoder's depth, so it is read as not JSON.
+    answers = (200, body), (200, json.dumps(reply(WELL_FORMED)).encode())
     with serving(answering(*answers)) as base_url:
         generation = generate(QUESTION, CHUNKS, OpenAICompatible(base_url, "test-key", "fake"))
     assert len(generation.bound.citations) == 2
@@ -636,20 +671,13 @@ def test_from_env_asks_the_named_model_at_the_shared_endpoint_with_the_shared_ke
     monkeypatch, variables, model
 ):
     seen = []
-
-    def record(handler):
-        sent = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
-        seen.append((handler.path, handler.headers["Authorization"], sent["model"]))
-        handler.send_response(200)
-        handler.end_headers()
-        handler.wfile.write(json.dumps(reply(WELL_FORMED)).encode())
-
-    with serving(record) as base_url:
+    with serving(answering((200, json.dumps(reply(WELL_FORMED)).encode()), seen=seen)) as base_url:
         env = {"LLM_BASE_URL": f"{base_url}/v1", "LLM_API_KEY": "test-key", "LLM_MODEL": "gen"}
         for name, value in {**env, "JUDGE_MODEL": "judge"}.items():
             monkeypatch.setenv(name, value)
         OpenAICompatible.from_env(*variables)(ASKED)
-    assert seen == [("/v1/chat/completions", "Bearer test-key", model)]
+    called = [(path, key, sent["model"]) for path, key, sent in seen]
+    assert called == [("/v1/chat/completions", "Bearer test-key", model)]
 
 
 @pytest.mark.parametrize(
@@ -670,10 +698,7 @@ def test_from_env_names_each_variable_it_needs_that_is_not_set(monkeypatch, miss
     for name in ("LLM_API_KEY", "LLM_MODEL", "JUDGE_MODEL"):
         monkeypatch.setenv(name, "set")
     for name in missing:
-        if value is None:
-            monkeypatch.delenv(name)
-        else:
-            monkeypatch.setenv(name, value)
+        put(monkeypatch, name, value)
     with pytest.raises(RuntimeError) as refused:
         OpenAICompatible.from_env("JUDGE_MODEL")
     # The embedder's and the reranker's words, so the three clients refuse alike.
@@ -785,8 +810,21 @@ def test_usage_a_response_does_not_report_is_none_rather_than_zero():
             "completion_tokens": 0,
             "prompt_tokens_details": {"cached_tokens": 1000},
         },
+        # JSON's true and a numeric string are no counts; 2**1024 tokens is past a double, so
+        # pricing it would overflow.
+        {"prompt_tokens": True, "completion_tokens": 100},
+        {"prompt_tokens": "1000", "completion_tokens": 100},
+        {"prompt_tokens": 1000, "completion_tokens": 2**1024},
     ],
-    ids=["negative-input", "negative-output", "negative-cached", "more-cached-than-read"],
+    ids=[
+        "negative-input",
+        "negative-output",
+        "negative-cached",
+        "more-cached-than-read",
+        "boolean",
+        "numeric-string",
+        "too-large-to-price",
+    ],
 )
 def test_counts_no_provider_could_have_billed_are_unknown_and_never_priced(counts):
     assert usage(reply(WELL_FORMED, "openai/gpt-oss-120b", counts)) == Usage(None, None, None, None)

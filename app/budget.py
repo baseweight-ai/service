@@ -10,7 +10,7 @@ restart starts them again.
 import math
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -207,11 +207,11 @@ class DailyCap:
     def hold(self, usd: float | None, held: Hold | None = None) -> Hold:
         """`usd` held against today in place of `held`, refused with Exhausted past the cap.
 
-        A stage whose cost has no bound is refused whatever the cap, and only a rise is refused.
+        A stage whose cost has no finite bound is refused whatever the cap; only a rise is refused.
         """
         with self._lock:
             today = self._today()
-            if usd is None:
+            if usd is None or not math.isfinite(usd):
                 raise Exhausted("a stage whose cost has no bound is not started")
             already = self._held(held)
             if usd > already and today - already + usd > self.usd:
@@ -246,7 +246,9 @@ class Limiter:
     ):
         self.limit, self.window_s, self._clock = limit, window_s, clock
         self._lock = threading.Lock()
-        self._admitted: dict[str, deque[float]] = {}
+        # Clients in the order of their newest admission, so those the window has left come first
+        # and are forgotten without the others being read.
+        self._admitted: OrderedDict[str, deque[float]] = OrderedDict()
 
     def admit(self, client: str) -> None:
         """Count a request from `client`, or refuse it with Limited once its window is full."""
@@ -254,14 +256,17 @@ class Limiter:
             now = self._clock()
             # An admission exactly one window old has left it.
             since = now - self.window_s
-            for times in self._admitted.values():
-                while times and times[0] <= since:
-                    times.popleft()
-            self._admitted = {key: times for key, times in self._admitted.items() if times}
-            times = self._admitted.setdefault(client, deque())
+            while self._admitted and next(iter(self._admitted.values()))[-1] <= since:
+                self._admitted.popitem(last=False)
+            times = self._admitted.get(client, deque())
+            while times and times[0] <= since:
+                times.popleft()
             if len(times) >= self.limit:
-                raise Limited(math.ceil(times[0] - since))
+                # A limit of 0 leaves no admission to wait out, so the wait is the whole window.
+                raise Limited(math.ceil(times[0] - since if times else self.window_s))
             times.append(now)
+            self._admitted[client] = times
+            self._admitted.move_to_end(client)
 
 
 def billed(error: Exception) -> float | None:
@@ -298,21 +303,21 @@ class Bill:
         self.cost = cost
 
     def settled(self, cost: float | None) -> float:
-        """`cost`, or the ceiling held where it is unknown, charged in place of the hold."""
-        charged = self.ceiling if cost is None else cost
+        """`cost`, or the ceiling held where it is unknown, charged in place of the hold.
+
+        A cost not finite or below zero is none a provider bills, so it counts as unknown.
+        """
+        known = cost is not None and math.isfinite(cost) and cost >= 0
+        charged = cost if known else self.ceiling
         self._cap.charge(charged, self._held)
         return charged
 
 
 class Tab:
-    """What one request spent, stage by stage, each stage held against `cap` while it runs."""
+    """What one request has been charged so far, `usd`, each stage held against `cap` as it runs."""
 
     def __init__(self, cap: DailyCap) -> None:
         self.cap, self.usd = cap, 0.0
-
-    def charged(self) -> float | None:
-        """What the request has been charged so far, None where a cost had no bound."""
-        return self.usd if math.isfinite(self.usd) else None
 
     @contextmanager
     def stage(self, ceiling: float | None) -> Iterator[Bill]:

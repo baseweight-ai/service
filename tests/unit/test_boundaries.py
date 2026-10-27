@@ -1,5 +1,7 @@
 import ast
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,3 +49,19 @@ def test_no_ingest_module_imports_corpora_or_app():
 
 def test_no_evals_module_imports_corpora_ingest_or_app():
     assert forbidden_imports("evals", {"corpora", "ingest", "app"}) == []
+
+
+def test_importing_the_served_api_loads_no_tokenizer():
+    # A fresh interpreter, since this one holds whatever the other tests imported. It is isolated
+    # from the environment and given this tree's root first, so no variable decides which tree it
+    # imports, and it says which file it imported.
+    script = (
+        f"import sys; sys.path.insert(0, {str(ROOT)!r}); import corpora.kilt.service as served;"
+        " print(served.__file__); print(*sys.modules)"
+    )
+    run = [sys.executable, "-I", "-c", script]
+    child = subprocess.run(run, cwd=ROOT, capture_output=True, text=True, timeout=30)
+    assert child.returncode == 0, child.stderr
+    served, loaded = child.stdout.split("\n", 1)
+    assert Path(served).is_relative_to(ROOT)
+    assert [name for name in loaded.split() if name.partition(".")[0] == "tokenizers"] == []

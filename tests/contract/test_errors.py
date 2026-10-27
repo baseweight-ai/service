@@ -8,7 +8,6 @@ import re
 import urllib.error
 from dataclasses import replace
 
-import anyio
 import pytest
 from psycopg.rows import dict_row, tuple_row
 
@@ -35,6 +34,7 @@ from tests.contract.fakes import (
     Service,
     client,
     posted,
+    posted_raw,
 )
 from tests.integration.test_generation import FORD, WELL_FORMED, answering, reply, serving
 from tests.unit.test_rrf import capture
@@ -70,7 +70,7 @@ def provider_error(status, body, headers=()):
     url = "https://llm.example/v1"
     sent = io.BytesIO(body.encode())
     cause = urllib.error.HTTPError(f"{url}/chat/completions", status, "", received, sent)
-    error = refused(url, cause)
+    error = refused(url, cause, "test-key")
     error.__cause__ = cause
     return error
 
@@ -121,33 +121,13 @@ def test_a_request_the_api_cannot_take_is_an_invalid_request(method, path, sent,
 
 def test_a_client_that_disconnects_mid_body_is_an_invalid_request(caplog):
     received = [{"type": "http.request", "body": b'{"query": "Wh', "more_body": True}]
-    sent = []
 
     async def receive():
         return received.pop(0) if received else {"type": "http.disconnect"}
 
-    async def send(message):
-        sent.append(message)
-
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": "/v1/chat",
-        "raw_path": b"/v1/chat",
-        "query_string": b"",
-        "root_path": "",
-        "headers": [(b"content-type", b"application/json")],
-        "client": ("127.0.0.1", 50000),
-        "server": ("testserver", 80),
-    }
-    anyio.run(create_app(SETTINGS, Service().stages()), scope, receive, send)
-    [start] = [message for message in sent if message["type"] == "http.response.start"]
-    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-    assert start["status"] == 400
-    assert json.loads(body)["error"]["code"] == "invalid_request"
+    status, _, body = posted_raw(Service(), receive)
+    assert status == 400
+    assert body["error"]["code"] == "invalid_request"
     assert logged(caplog) == []
 
 
@@ -160,6 +140,17 @@ def test_an_invalid_request_echoes_no_field_the_schema_does_not_name():
     # About 19 KB of keys, inside the body's bound, so that validation is what refuses them.
     unknown = {f"{SECRET}-{i}": 1 for i in range(500)}
     response = posted(Service(), {"query": "q", **unknown})
+    message = enveloped(response, 400, "invalid_request")
+    assert message == "unknown field: Extra inputs are not permitted"
+
+
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [("/v1/compare", {"query": "q", "top_k": 8}), ("/v1/chat", {"query": "q", "body": 1})],
+    ids=["a chat's field sent to compare", "a key named body"],
+)
+def test_a_key_the_routes_schema_does_not_take_is_an_unknown_field_on_either_route(route, body):
+    response = client(Service()).post(route, json=body)
     message = enveloped(response, 400, "invalid_request")
     assert message == "unknown field: Extra inputs are not permitted"
 
@@ -328,15 +319,27 @@ def test_the_app_is_not_built_over_a_connection_not_in_autocommit_with_tuple_row
     [
         {"ranking": [HITS[0], replace(HITS[1], index_version="v2")]},
         {"ranking": [replace(HITS[0], index_version=None)]},
-        {"ranking": []},
         {"implied": "v2"},
     ],
-    ids=["two-versions", "no-version", "no-chunks", "not-implied"],
+    ids=["two-versions", "no-version", "not-implied"],
 )
 def test_a_chat_over_an_index_its_embedder_cannot_serve_is_internal_and_unpaid(changes):
     service = Service(**changes)
     enveloped(posted(service), 500, "internal")
     assert service.prompts == []
+
+
+def test_a_chat_whose_search_finds_nothing_is_declined_not_refused_as_another_index():
+    # Nothing found carries no version to differ, and the generator, given no passage, declines.
+    declined = "The passages do not say who he was."
+    response = posted(Service(ranking=[], answer=declined, claims=()))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["answer"], body["citations"], body["citation_supported_ratio"]) == (
+        declined,
+        [],
+        None,
+    )
 
 
 def test_the_app_is_not_built_over_an_index_not_built_under_one_version():
@@ -365,8 +368,7 @@ def test_a_prompt_chunk_whose_page_has_no_title_is_refused_before_anything_is_pa
 
 
 def test_a_version_refusal_names_what_the_ranking_carried_and_the_embedder_implies(monkeypatch):
-    exporter = capture(monkeypatch)
-    monkeypatch.setattr(api, "TRACER", retrieval.TRACER)
+    exporter = capture(monkeypatch, api)
     # Every chunk of the fake ranking carries v1; the embedder implies v2.
     enveloped(posted(Service(implied="v2")), 500, "internal")
     [turn] = exporter.get_finished_spans()

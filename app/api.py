@@ -11,9 +11,7 @@ import logging
 import os
 import re
 import subprocess
-import threading
 import time
-import urllib.error
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +27,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from opentelemetry import context, trace
+from opentelemetry import trace
 from starlette.exceptions import HTTPException
 
 from app import budget, db, schemas, telemetry
@@ -46,13 +44,11 @@ from app.generation import (
     Provider,
     ProviderError,
     Usage,
-    delay,
     generate,
 )
 from app.middleware.guards import CLOSE, BoundedBody, ListedOrigins
 from app.retrieval import (
     MAX_TERMS,
-    Corpus,
     CorpusCache,
     Hit,
     Ranking,
@@ -254,12 +250,7 @@ def live(load: Callable[[], Embeds]) -> Stages:
     generator, judge = OpenAICompatible.from_env(), OpenAICompatible.from_env("JUDGE_MODEL")
     scorer = Reranker.from_env()
     db.url()
-    cache, lock = CorpusCache(), threading.Lock()
-
-    def statistics(conn: psycopg.Connection) -> Corpus:
-        with lock:
-            return cache(conn)
-
+    statistics = CorpusCache()
     hosted = load()
     return Stages(
         connect=db.connect,
@@ -289,20 +280,14 @@ def live(load: Callable[[], Embeds]) -> Stages:
     )
 
 
-def served(carried: Collection[str | None]) -> str:
-    """The one index version in `carried`, refused if they hold none, several or a missing one."""
-    if len(carried) != 1 or None in carried:
-        raise Unservable(f"the index is not built under one version: {sorted(map(str, carried))}")
-    return next(iter(carried))
-
-
 def matched(carried: Collection[str | None], implied: str) -> str:
     """The one index version in `carried`, refused unless it is the one the embedder `implied`.
 
     A query embedded by one implementation and searched against vectors from another fails
     without an error, so only the versions can tell them apart, and a refusal names both sides.
+    A ranking that found nothing carries none to differ, so it passes on, to be declined.
     """
-    if len(carried) != 1 or None in carried or next(iter(carried)) != implied:
+    if carried and set(carried) != {implied}:
         raise Unservable(
             f"the index carries versions {sorted(map(str, carried))}, but the embedder implies"
             f" {implied}"
@@ -310,23 +295,31 @@ def matched(carried: Collection[str | None], implied: str) -> str:
     return implied
 
 
-def waited(error: BaseException) -> dict[str, str]:
-    """The Retry-After for a hosted call's 429: the delay its error response gave in seconds."""
-    cause = error.__cause__
-    wait = delay(cause.headers) if isinstance(cause, urllib.error.HTTPError) else None
-    return {} if wait is None else {"Retry-After": str(wait)}
+def waits(seconds: int | None) -> dict[str, str]:
+    """The Retry-After header asking a client to wait `seconds`, none where no wait is known."""
+    return {} if seconds is None else {"Retry-After": str(seconds)}
+
+
+def provider_failure(
+    provider: str, status: int | None, wait: int | None
+) -> tuple[int, schemas.Code, str, Mapping[str, str]]:
+    """How a failed call to `provider` is answered: its 429 as a rate limit, any other as failed."""
+    if status == 429:
+        return 429, "rate_limited", f"{provider} is rate limiting the service", waits(wait)
+    return 502, "upstream_error", f"{provider} failed", {}
 
 
 def invalid(error: RequestValidationError) -> str:
     """Each problem with the request once, named by the schema's field and never by what was sent.
 
-    A key the schema does not name is "unknown field", so the message is bounded by the schema.
+    A key the route's schema does not take is "unknown field", whichever route it was sent to, and
+    a problem with no field of its own is the body's, so the message is bounded by the schema.
     """
     problems = {}
     for problem in error.errors():
         field = next((part for part in problem["loc"][1:] if isinstance(part, str)), "body")
-        named = field if field == "body" or field in schemas.ChatRequest.model_fields else None
-        problems.setdefault(named or "unknown field", problem["msg"])
+        named = "unknown field" if problem["type"] == "extra_forbidden" else field
+        problems.setdefault(named, problem["msg"])
     return "; ".join(f"{field}: {message}" for field, message in problems.items())
 
 
@@ -346,40 +339,23 @@ def answered(error: Exception) -> tuple[int, schemas.Code, str, Mapping[str, str
         # or wording of its message changes.
         if error.code == SPEND_LIMIT:
             return 503, "budget_exhausted", "the model provider's spend limit is reached", {}
-        if error.status == 429:
-            wait = {} if error.retry_after is None else {"Retry-After": str(error.retry_after)}
-            return 429, "rate_limited", "the model provider is rate limiting the service", wait
-        return 502, "upstream_error", "the model provider failed", {}
+        return provider_failure("the model provider", error.status, error.retry_after)
     if isinstance(error, TooManyTerms):
         return 400, "invalid_request", f"query: holds more than {MAX_TERMS} search terms", {}
     if (call := hosted_call(error)) is not None:
         # The embedding or rerank call failed, by an error status, a refused reply, a timeout or a
         # dropped connection, so its provider failed, as generation's provider can.
-        provider = f"the {call} provider"
-        if getattr(error, "status", None) == 429:
-            return 429, "rate_limited", f"{provider} is rate limiting the service", waited(error)
-        return 502, "upstream_error", f"{provider} failed", {}
+        status, wait = getattr(error, "status", None), getattr(error, "retry_after", None)
+        return provider_failure(f"the {call} provider", status, wait)
     if isinstance(error, budget.Exhausted):
         return 503, "budget_exhausted", "the service's daily spend cap is reached", {}
     if isinstance(error, budget.Limited):
-        wait = {"Retry-After": str(error.retry_after)}
+        wait = waits(error.retry_after)
         return 429, "rate_limited", "this client's hourly limit is reached", wait
     for kind, message in UPSTREAM.items():
         if isinstance(error, kind):
             return 502, "upstream_error", message, {}
     return 500, "internal", "the service failed", {}
-
-
-def enveloped(
-    status: int,
-    code: schemas.Code,
-    message: str,
-    headers: Mapping[str, str] | None,
-    request_id: str,
-) -> JSONResponse:
-    """The envelope for a failed request."""
-    error = schemas.Error(code=code, message=message, request_id=request_id)
-    return JSONResponse(schemas.Envelope(error=error).model_dump(), status, headers)
 
 
 def logged(error: Exception, request_id: str, status: int, code: schemas.Code) -> None:
@@ -400,12 +376,22 @@ def logged(error: Exception, request_id: str, status: int, code: schemas.Code) -
         )
 
 
-def failed(error: Exception) -> JSONResponse:
-    """The envelope for `error`, logged under the request id the envelope names."""
+def recorded(error: Exception) -> tuple[int, schemas.Error, Mapping[str, str] | None]:
+    """The status, error and headers that answer `error`, under a request id of its own.
+
+    A failure the client did not cause is logged under that id; invalid input and the client's own
+    hourly limit are not logged.
+    """
     status, code, message, headers = answered(error)
     request_id = uuid.uuid4().hex
     logged(error, request_id, status, code)
-    return enveloped(status, code, message, headers, request_id)
+    return status, schemas.Error(code=code, message=message, request_id=request_id), headers
+
+
+def failed(error: Exception) -> JSONResponse:
+    """The envelope answering `error`, as `recorded` makes it."""
+    status, body, headers = recorded(error)
+    return JSONResponse(schemas.Envelope(error=body).model_dump(), status, headers)
 
 
 class Enveloped(APIRoute):
@@ -423,7 +409,7 @@ class Enveloped(APIRoute):
         return answer
 
 
-def unrouted(request: Request, error: HTTPException) -> JSONResponse:
+async def unrouted(request: Request, error: HTTPException) -> JSONResponse:
     """The envelope for a path or method that no route serves."""
     return failed(error)
 
@@ -478,23 +464,34 @@ def cited(
     )
 
 
+def invoked(name: str) -> dict[str, str]:
+    """The attributes of a span that invokes the workflow `name`, under the GenAI conventions."""
+    return {"gen_ai.operation.name": "invoke_workflow", "gen_ai.workflow.name": name}
+
+
 def workflow(
-    request: schemas.ChatRequest | schemas.CompareRequest,
+    request: schemas.Question,
     captured: bool,
     name: str = PIPELINE,
     route: str = ROUTE,
 ) -> dict[str, str]:
     """A request's attributes as it opens: workflow, route, any session, and any captured query."""
-    attributes = {
-        "gen_ai.operation.name": "invoke_workflow",
-        "gen_ai.workflow.name": name,
-        "app.route": route,
-    }
+    attributes = {**invoked(name), "app.route": route}
     if request.session_id is not None:
         attributes |= dict.fromkeys(("session.id", "gen_ai.conversation.id"), request.session_id)
     if captured:
         attributes["input.value"] = request.query
     return attributes
+
+
+def traced(span: trace.Span) -> str | None:
+    """The id of `span`'s trace, None unless the span is recording."""
+    return trace.format_trace_id(span.get_span_context().trace_id) if span.is_recording() else None
+
+
+def elapsed(stages: Stages, started: float) -> int:
+    """The whole milliseconds since `started`, by the stages' clock."""
+    return round((stages.clock() - started) * 1000)
 
 
 def client(request: Request) -> str:
@@ -519,8 +516,13 @@ def client(request: Request) -> str:
 
 def ceilings(stages: Stages) -> budget.Ceilings:
     """The most each stage of a chat can bill, on the models `stages` run."""
-    models = (stages.generator, stages.judge, stages.embedder, stages.scorer)
-    return budget.Ceilings(*(runs.model for runs in models), stages.embedder.query_prompt)
+    return budget.Ceilings(
+        generator=stages.generator.model,
+        judge=stages.judge.model,
+        embedding=stages.embedder.model,
+        reranker=stages.scorer.model,
+        query_prompt=stages.embedder.query_prompt,
+    )
 
 
 @dataclass(frozen=True)
@@ -654,7 +656,7 @@ def turn(
         done = cited_answer(request.query, ranking, top_k, settings, stages, tab, most, span)
         if captured:
             span.set_attribute("output.value", done.answer)
-        trace_id = format(span.get_span_context().trace_id, "032x") if span.is_recording() else None
+        trace_id = traced(span)
     return schemas.ChatResponse(
         answer=done.answer,
         citations=done.citations,
@@ -663,8 +665,8 @@ def turn(
         model=done.model,
         index_version=done.index_version,
         usage=schemas.Usage.model_validate(searching + done.usage, from_attributes=True),
-        latency_ms=round((stages.clock() - started) * 1000),
-        charged_usd=tab.charged(),
+        latency_ms=elapsed(stages, started),
+        charged_usd=tab.usd,
     )
 
 
@@ -673,7 +675,15 @@ def recalled(question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilin
     with tab.stage(most.generation(question, [], CLOSED_BOOK)) as paid:
         generation = stages.closed_book(question, stages.generator)
         paid(generation.usage.cost_usd)
-    return Answered(generation.answer, [], None, generation.model, None, [], generation.usage)
+    return Answered(
+        answer=generation.answer,
+        citations=[],
+        ratio=None,
+        model=generation.model,
+        index_version=None,
+        titles=[],
+        usage=generation.usage,
+    )
 
 
 # Each rung served, in ladder order: the plain words it is labelled with, and how it searches;
@@ -713,11 +723,9 @@ def rung(
     """One rung's answer to `question`, or its failure named and logged as a failed request's is."""
     label, search = RUNGS[name]
     started = stages.clock()
-    attributes = {"gen_ai.operation.name": "invoke_workflow", "gen_ai.workflow.name": name}
+    attributes = {**invoked(name), "app.rung": name}
     try:
-        with telemetry.span(
-            TRACER, "compare.rung", "CHAIN", {**attributes, "app.rung": name}
-        ) as span:
+        with telemetry.span(TRACER, "compare.rung", "CHAIN", attributes) as span:
             if search is None:
                 done = recalled(question, stages, tab, most)
                 spent = done.usage
@@ -732,19 +740,17 @@ def rung(
             if captured:
                 span.set_attribute("output.value", done.answer)
     except Exception as error:
-        status, code, message, _ = answered(error)
-        request_id = uuid.uuid4().hex
-        logged(error, request_id, status, code)
+        _, failure, _ = recorded(error)
         return schemas.Rung(
             name=name,
             label=label,
             answer=None,
             citations=[],
             passage_titles=[],
-            latency_ms=round((stages.clock() - started) * 1000),
+            latency_ms=elapsed(stages, started),
             usage=UNKNOWN,
-            error=schemas.Error(code=code, message=message, request_id=request_id),
-            charged_usd=tab.charged(),
+            error=failure,
+            charged_usd=tab.usd,
         )
     return schemas.Rung(
         name=name,
@@ -752,10 +758,10 @@ def rung(
         answer=done.answer,
         citations=done.citations,
         passage_titles=done.titles,
-        latency_ms=round((stages.clock() - started) * 1000),
+        latency_ms=elapsed(stages, started),
         usage=schemas.Usage.model_validate(spent, from_attributes=True),
         error=None,
-        charged_usd=tab.charged(),
+        charged_usd=tab.usd,
     )
 
 
@@ -764,9 +770,9 @@ def comparison(
     settings: Settings,
     stages: Stages,
     most: budget.Ceilings,
-    tabs: list[budget.Tab],
+    cap: budget.DailyCap,
 ) -> schemas.CompareResponse:
-    """Each rung's answer to `request`, the rungs run at once, each charged to its own of `tabs`.
+    """Each rung's answer to `request`, the rungs run at once, each on a tab of its own.
 
     Each rung runs in a thread handed this comparison's span, which a thread does not inherit, so
     every rung's spans fall in the comparison's one trace.
@@ -775,20 +781,16 @@ def comparison(
     captured = telemetry.capturing()
     opening = workflow(request, captured, "compare", COMPARE)
     with telemetry.span(TRACER, "compare.turn", "CHAIN", opening) as span:
-        current = context.get_current()
 
-        def run(name: str, tab: budget.Tab) -> schemas.Rung:
-            token = context.attach(current)
-            try:
-                return rung(name, request.query, settings, stages, tab, most, captured)
-            finally:
-                context.detach(token)
+        @telemetry.handed
+        def run(name: str) -> schemas.Rung:
+            return rung(name, request.query, settings, stages, budget.Tab(cap), most, captured)
 
         with ThreadPoolExecutor(len(RUNGS)) as pool:
-            answers = list(pool.map(run, RUNGS, tabs))
-        trace_id = format(span.get_span_context().trace_id, "032x") if span.is_recording() else None
+            answers = list(pool.map(run, RUNGS))
+        trace_id = traced(span)
     return schemas.CompareResponse(
-        rungs=answers, trace_id=trace_id, latency_ms=round((stages.clock() - started) * 1000)
+        rungs=answers, trace_id=trace_id, latency_ms=elapsed(stages, started)
     )
 
 
@@ -804,9 +806,9 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         telemetry=NO_TELEMETRY,
     )
     app.router.route_class = Enveloped
-    # Each middleware added wraps those before it: an unlisted origin is refused before CORS sees
-    # it, and CORS headers reach every answer to a listed one, a body's refusal included.
-    app.add_middleware(BoundedBody, limit=BODY_BYTES)
+    # Each middleware added wraps those before it: an unlisted origin is refused before anything
+    # runs, the body's bound sees every answer, CORS's preflights included, and CORS headers reach
+    # every answer to a listed origin, a body's refusal included.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.origins),
@@ -814,6 +816,7 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         allow_headers=["Content-Type"],
         expose_headers=["Retry-After"],
     )
+    app.add_middleware(BoundedBody, limit=BODY_BYTES)
     app.add_middleware(
         ListedOrigins,
         origins=settings.origins,
@@ -825,10 +828,12 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
     # whoever sends one cannot drive the database, keep it from suspending or delay another probe.
     with opened(stages.connect) as conn:
         index = stages.index(conn)
+    if index.version is None:
+        raise Unservable("the index is not built under one version")
     reported = schemas.Health(
         status="ok",
         git_sha=settings.git_sha,
-        index_version=served({index.version}),
+        index_version=index.version,
         generator_model=stages.generator.model,
         embedding_model=stages.embedder.model,
         reranker_model=stages.scorer.model,
@@ -876,8 +881,7 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         # A rung's failure is its own answer, so the request fails only at the cap or the limit.
         limits.cap.admit()
         limits.comparisons.admit(client(http))
-        tabs = [budget.Tab(limits.cap) for _ in RUNGS]
-        return comparison(request, settings, stages, limits.ceilings, tabs)
+        return comparison(request, settings, stages, limits.ceilings, limits.cap)
 
     app.openapi = partial(contract, app)
     return app

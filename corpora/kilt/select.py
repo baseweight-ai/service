@@ -70,8 +70,12 @@ def main(out: Path = OUT) -> None:
         if (q := question(task, json.loads(line)))
     ]
     selected = select(candidates)
-    with out.open("w", encoding="utf-8", newline="\n") as f:
-        f.writelines(json.dumps(q, ensure_ascii=False) + "\n" for q in selected)
+    # Encoded whole first, then written beside the set and renamed over it, so a question that
+    # cannot be encoded, or a write that fails, leaves the committed set as it was.
+    data = "".join(json.dumps(q, ensure_ascii=False) + "\n" for q in selected).encode()
+    part = out.with_name(f"{out.name}.part")
+    part.write_bytes(data)
+    part.replace(out)
     pages = {p["page_id"] for q in selected for p in q["provenance"]}
     print(f"{len(candidates)} candidates; wrote {len(selected)} questions, {len(pages)} pages")
 

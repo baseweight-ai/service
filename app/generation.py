@@ -5,11 +5,9 @@ a prefix; the untrusted question and chunks come last. A reply that fails to val
 retried once and then fails, so an answer never sheds its citations in order to pass.
 """
 
-import email.message
 import hashlib
 import http.client
 import json
-import math
 import os
 import re
 import unicodedata
@@ -21,12 +19,20 @@ from pathlib import Path
 from typing import Any
 
 from opentelemetry import trace
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from app import telemetry
 from app.citations import WORD, Bound, bind, labelled
-from app.retrieval import Hit
-from ingest.embed import Unredirected, secured, send
+from app.retrieval import MOST_COUNTED, Hit
+from ingest.embed import OPENER, delay, error_body, parsed, read_within, secured, send
 
 PROMPTS = Path(__file__).parent / "prompts"
 ATTEMPTS = 2
@@ -47,7 +53,6 @@ SPEND_LIMIT = "blocked_api_access"
 # before its code. An error's text keeps the first DETAIL_BYTES.
 ERROR_BYTES = 65_536
 DETAIL_BYTES = 2_000
-SECONDS = re.compile(r"[0-9]{1,9}(\.[0-9]+)?")
 # The most bytes one output token can put in a reply: 128 at the longest in either model's
 # vocabulary, and 192 once escaped into JSON, as Qwen3.8-27B's dearest token is.
 TOKEN_BYTES = 192
@@ -87,6 +92,15 @@ class Claim(BaseModel):
     source_id: str
 
 
+class TooManyClaims(ValueError):
+    """A reply listing more than MAX_CLAIMS claims, refused as the schema refuses it."""
+
+
+def capped(error: ValidationError) -> bool:
+    """Whether `error` refused a reply for listing more than MAX_CLAIMS claims."""
+    return any(isinstance(e.get("ctx", {}).get("error"), TooManyClaims) for e in error.errors())
+
+
 class Answer(BaseModel):
     """The reply the model must give: its schema is sent to the provider and checks what returns."""
 
@@ -116,7 +130,7 @@ class Answer(BaseModel):
     def _within_the_cap(cls, claims: list[Claim]) -> list[Claim]:
         """At most MAX_CLAIMS claims, counted as the reply lists them."""
         if len(claims) > MAX_CLAIMS:
-            raise ValueError(f"{len(claims)} claims, more than {MAX_CLAIMS}")
+            raise TooManyClaims(f"{len(claims)} claims, more than {MAX_CLAIMS}")
         return claims
 
 
@@ -139,9 +153,9 @@ class Prompt:
         return hashlib.sha256(self.system.encode()).hexdigest()
 
 
-def prompted(name: str) -> Prompt:
-    """The prompt file `name` followed by the answer's schema, the same for every question."""
-    return Prompt(name, (PROMPTS / f"{name}.txt").read_text(encoding="utf-8") + json.dumps(SCHEMA))
+def prompted(name: str, schema: Mapping[str, Any] = SCHEMA) -> Prompt:
+    """The prompt file `name` followed by `schema`, the answer's unless another is given."""
+    return Prompt(name, (PROMPTS / f"{name}.txt").read_text(encoding="utf-8") + json.dumps(schema))
 
 
 # Answering from the passages retrieved, as the served pipeline and every rung that searches do.
@@ -174,18 +188,18 @@ class Completion(BaseModel):
 class Cached(BaseModel):
     """The details of a prompt's tokens, of which only the cached count is read."""
 
-    cached_tokens: int | None = Field(default=None, ge=0)
+    cached_tokens: StrictInt | None = Field(default=None, ge=0, lt=MOST_COUNTED)
 
 
 class Counts(BaseModel):
     """A chat completion's token counts as the provider reports them, refused if none could be.
 
     A count below zero, or more tokens cached than read, would price below zero, which a cap
-    would take as money returned.
+    would take as money returned; a count is a JSON integer below MOST_COUNTED, so it is priced.
     """
 
-    prompt_tokens: int | None = Field(default=None, ge=0)
-    completion_tokens: int | None = Field(default=None, ge=0)
+    prompt_tokens: StrictInt | None = Field(default=None, ge=0, lt=MOST_COUNTED)
+    completion_tokens: StrictInt | None = Field(default=None, ge=0, lt=MOST_COUNTED)
     prompt_tokens_details: Cached | None = None
 
     @model_validator(mode="after")
@@ -223,6 +237,10 @@ class Usage:
                 for mine, theirs in zip(astuple(self), astuple(other), strict=True)
             )
         )
+
+
+# The usage of a call that reported nothing readable, which leaves any sum it enters unknown.
+UNKNOWN = Usage(None, None, None, None)
 
 
 @dataclass(frozen=True)
@@ -277,24 +295,16 @@ class ProviderError(RuntimeError):
         self.status, self.code, self.retry_after, self.usage = status, code, retry_after, None
 
 
-def delay(headers: email.message.Message) -> int | None:
-    """The whole seconds an error response's Retry-After asks to wait, None if not in seconds."""
-    value = (headers.get("Retry-After") or "").strip()
-    return math.ceil(float(value)) if SECONDS.fullmatch(value) else None
-
-
-def refused(base_url: str, error: urllib.error.HTTPError) -> ProviderError:
+def refused(base_url: str, error: urllib.error.HTTPError, key: str) -> ProviderError:
     """The ProviderError for a whole error response: its status, code, delay and opening text.
 
     Up to ERROR_BYTES of the body are read, so a long message cannot push the code out of reach;
     a body that breaks off sooner raises instead, since only a whole response lends its status.
+    The request's `key` is blanked wherever the body holds it before any of it is kept.
     """
-    body = error.read(ERROR_BYTES)
-    wanted = min(ERROR_BYTES, int(error.headers.get("Content-Length", len(body))))
-    if len(body) < wanted:
-        raise http.client.IncompleteRead(body, wanted - len(body)) from error
+    body = error_body(error, ERROR_BYTES, key)
     try:
-        code = json.loads(body)["error"]["code"]
+        code = parsed(body)["error"]["code"]
     except (ValueError, LookupError, TypeError):
         code = None
     return ProviderError(
@@ -317,18 +327,9 @@ def longest(body: Mapping[str, Any]) -> int:
 
 
 def within(base_url: str, response: http.client.HTTPResponse, most: int) -> bytes:
-    """`response`'s whole body, refused as soon as it shows itself longer than `most` bytes.
-
-    A longer length declared is refused unread, and a body with none is read only one byte past
-    the bound; a body that breaks off before its declared length raises IncompleteRead.
-    """
-    if response.length is not None and response.length > most:
+    """`response`'s body as `read_within` reads it, raising ProviderError for one past `most`."""
+    if (raw := read_within(response, most)) is None:
         raise ProviderError(f"{base_url} answered more than {most:,} bytes")
-    raw = response.read(most + 1)
-    if len(raw) > most:
-        raise ProviderError(f"{base_url} answered more than {most:,} bytes")
-    if response.length:
-        raise http.client.IncompleteRead(raw, response.length)
     return raw
 
 
@@ -367,7 +368,7 @@ def usage(response: Any) -> Usage:
     try:
         billed = Billed.model_validate(response)
     except ValidationError:
-        return Usage(None, None, None, None)
+        return UNKNOWN
     counts = billed.usage or Counts()
     tokens_in, tokens_out = counts.prompt_tokens, counts.completion_tokens
     cached = (counts.prompt_tokens_details or Cached()).cached_tokens or 0
@@ -439,6 +440,8 @@ def generate(
                 try:
                     reply = Answer.model_validate_json(content)
                 except ValidationError as error:
+                    if capped(error):
+                        telemetry.flag(span)
                     reasons.append(f"invalid reply: {error}")
                     continue
                 claims = [(c.text, c.source_id) for c in reply.claims]
@@ -455,9 +458,6 @@ def generate(
         finally:
             if response is not None:
                 span.set_attributes(telemetry.responded(*replied(response), total))
-
-
-OPENER = urllib.request.build_opener(Unredirected)
 
 
 class OpenAICompatible:
@@ -499,7 +499,7 @@ class OpenAICompatible:
             failure = f"{self.base_url} failed: {type(error).__name__}: {error}"
             raise ProviderError(failure) from error
         try:
-            return json.loads(raw)
+            return parsed(raw)
         except ValueError:
             # No chat completion, which the stage reading it handles as a malformed response.
             return raw.decode(errors="replace")
@@ -525,4 +525,4 @@ class OpenAICompatible:
             with send(OPENER, sent, timeout_s) as response:
                 return within(self.base_url, response, most)
         except urllib.error.HTTPError as error:
-            raise refused(self.base_url, error) from error
+            raise refused(self.base_url, error, self._api_key) from error

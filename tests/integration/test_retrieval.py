@@ -1,3 +1,4 @@
+import contextlib
 import json
 import math
 import threading
@@ -8,9 +9,10 @@ from types import SimpleNamespace
 import psycopg
 import pytest
 from opentelemetry.trace import SpanKind
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
-from app import db
+from app import db, retrieval
 from app.retrieval import (
     BM25,
     DENSE,
@@ -32,9 +34,9 @@ from app.retrieval import (
 from corpora.kilt import page_id
 from corpora.kilt.parse import parse
 from corpora.kilt.pipeline import embedder
-from ingest.build_index import RERANK_CANDIDATES, RESTAMP, build_index
+from ingest.build_index import HNSW, RERANK_CANDIDATES, RESTAMP, build_index
 from ingest.run_ingest import INSERT_CHUNK, INSERT_DOCUMENT, connect, run_ingest
-from tests.integration.test_index import INDEX_VERSION, MODEL, PROVIDER, Fake, plan, unit
+from tests.integration.test_index import INDEX_VERSION, MODEL, PROVIDER, Fake, plan, temporary, unit
 from tests.integration.test_ingest import SOURCE
 from tests.unit.test_chunk import tokenize
 from tests.unit.test_rrf import capture
@@ -69,14 +71,6 @@ class ByLength:
 
     def __call__(self, query, texts):
         return [float(len(text)) for text in texts], sum(map(len, texts))
-
-
-def temporary(conn, *tables):
-    """Shadow each of `tables` with an empty temporary copy until the transaction ends."""
-    for table in tables:
-        conn.execute(
-            f"CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL EXCLUDING INDEXES)"
-        )
 
 
 def write(conn, texts):
@@ -155,18 +149,18 @@ def bounded():
     return conn
 
 
-def queued(writer, monitor, statement):
-    """`statement` running on `writer` in a thread, once `monitor` sees it wait for a lock.
+def queued(writer, monitor, reingest):
+    """`reingest` running on `writer` in a thread, once `monitor` sees it wait for a lock.
 
-    It gives up watching after 10 s or once the statement has finished, and says whether and when
-    it saw the wait; the caller joins the thread, and any error the statement raises is kept.
+    It gives up watching after 10 s or once the reingest has finished, and says whether and when
+    it saw the wait; the caller joins the thread, and any error the reingest raises is kept.
     """
     started = SimpleNamespace(failures=[], waited=False, at=None)
 
     def run():
         try:
             with writer.transaction():
-                writer.execute(statement)
+                reingest()
         except Exception as error:
             started.failures.append(error)
 
@@ -193,7 +187,10 @@ def search(monkeypatch, query):
 
 
 @pytest.mark.db
-def test_bm25_ranks_chunks_by_their_hand_computed_okapi_scores(otters):
+@pytest.mark.parametrize("rows", [tuple_row, dict_row], ids=["tuple-rows", "dict-rows"])
+def test_bm25_ranks_chunks_by_their_hand_computed_okapi_scores(otters, rows):
+    # Each arm reads through tuple rows of its own, so a dict_row connection gets the same results.
+    otters.row_factory = rows
     # Lexeme counts: c1 otter 2, river 1, length 3; c2 river 1, bank 1, length 2; c3 river, delta
     # and mud 1 each, length 3; c4 heron 1, length 1; c5 as c3. N = 5 chunks of mean length
     # (3 + 2 + 3 + 1 + 3) / 5 = 12/5 = 2.4.
@@ -211,23 +208,6 @@ def test_bm25_ranks_chunks_by_their_hand_computed_okapi_scores(otters):
     hits = bm25(otters, "the otter and the river", corpus(otters))
     # An arm returns each chunk's id and score alone; the rest is read once fusion has kept it.
     assert {type(h) for h in hits} == {Scored}
-    assert named(otters, hits) == ["c1", "c2", "c3", "c5"]
-    assert [h.score for h in hits] == pytest.approx(
-        [
-            math.log(4) * 176 / 137 + math.log(4 / 3) * 88 / 97,
-            math.log(4 / 3) * 44 / 41,
-            math.log(4 / 3) * 88 / 97,
-            math.log(4 / 3) * 88 / 97,
-        ]
-    )
-
-
-@pytest.mark.db
-def test_bm25_and_corpus_read_their_rows_correctly_on_a_dict_row_connection(otters):
-    # The data and query of the hand-computed test above, read through a dict_row connection.
-    otters.row_factory = dict_row
-    assert corpus(otters) == Corpus(5, 2.4)
-    hits = bm25(otters, "the otter and the river", corpus(otters))
     assert named(otters, hits) == ["c1", "c2", "c3", "c5"]
     assert [h.score for h in hits] == pytest.approx(
         [
@@ -273,6 +253,104 @@ def test_bm25_puts_the_smaller_chunk_id_first_between_equal_scores(owner):
     twins = [(page, h.score) for page, h in zip(named(owner, hits), hits) if page in {"c1", "c12"}]
     assert [page for page, _ in twins] == ["c1", "c12"]
     assert twins[0][1] == twins[1][1]
+
+
+class Keyed:
+    """A caller's connection, as the cache sees it: the key it reads and the statistics it would."""
+
+    def __init__(self, name, key, row=(5, 2.0)):
+        self.name, self.key, self.row = name, key, row
+
+
+def computed_by(monkeypatch, computing):
+    """The cache's statements answered from each caller's Keyed, `computing` run on each compute."""
+
+    def rows(conn, query, params=None):
+        if query == retrieval.CORPUS_KEY:
+            return [conn.key]
+        computing(conn)
+        return [conn.row]
+
+    monkeypatch.setattr(retrieval, "_rows", rows)
+
+
+class Blocked:
+    """A connection in the transaction state `status`, counting the transaction blocks opened."""
+
+    def __init__(self, status):
+        self.info, self.blocks = SimpleNamespace(transaction_status=status), 0
+
+    @contextlib.contextmanager
+    def transaction(self):
+        self.blocks += 1
+        yield
+
+    def execute(self, query, params=None):
+        return self
+
+    def cursor(self, row_factory=None):
+        return contextlib.nullcontext(self)
+
+    def fetchall(self):
+        return []
+
+
+@pytest.mark.parametrize(
+    ("status", "blocks"),
+    [(TransactionStatus.IDLE, 1), (TransactionStatus.INTRANS, 0)],
+    ids=["alone", "inside a transaction"],
+)
+def test_dense_opens_a_transaction_for_its_setting_only_where_none_is_open(status, blocks):
+    # Inside one, psycopg would make the block a savepoint, two statements more, while the setting
+    # lasts to the transaction's end either way; alone, the block is what keeps it for the search.
+    conn = Blocked(status)
+    assert dense(conn, [0.0]) == []
+    assert conn.blocks == blocks
+
+
+def test_callers_that_find_the_same_new_key_at_once_compute_the_statistics_once(monkeypatch):
+    computed, inside, released = [], threading.Event(), threading.Event()
+
+    def computing(conn):
+        computed.append(conn.name)
+        inside.set()
+        released.wait(5)
+
+    computed_by(monkeypatch, computing)
+    cache = CorpusCache()
+    first = threading.Thread(target=cache, args=(Keyed("first", (11, 20)),))
+    first.start()
+    inside.wait(5)
+    second = threading.Thread(target=cache, args=(Keyed("second", (11, 20)),))
+    second.start()
+    # The key the second read is not stored yet, so it waits on the first's computation.
+    second.join(0.5)
+    released.set()
+    for caller in (first, second):
+        caller.join(5)
+    assert computed == ["first"]
+
+
+def test_a_caller_whose_key_is_stored_is_answered_while_another_computes_a_new_one(monkeypatch):
+    inside, released = threading.Event(), threading.Event()
+
+    def computing(conn):
+        if conn.name == "new":
+            inside.set()
+            released.wait(5)
+
+    computed_by(monkeypatch, computing)
+    cache = CorpusCache()
+    assert cache(Keyed("stored", (1, 10))) == Corpus(5, 2.0)
+    new = threading.Thread(target=cache, args=(Keyed("new", (11, 20), (6, 3.0)),))
+    new.start()
+    inside.wait(5)
+    try:
+        # The key is read and compared with no lock held, so this caller never waits on the other.
+        assert cache(Keyed("again", (1, 10), (9, 9.0))) == Corpus(5, 2.0)
+    finally:
+        released.set()
+        new.join(5)
 
 
 @pytest.mark.db
@@ -437,12 +515,11 @@ def test_a_reingest_queued_while_a_turn_retrieves_fails_the_turn_rather_than_han
     # first lock, and a second lock waiting behind the reingest would wait for the first
     # connection, which waits for the second: a deadlock Postgres cannot see. NOWAIT refuses the
     # second lock at once; a lock that waited would end only at the test's lock timeout.
-    with connect() as writer, connect() as monitor:
-        writer.execute(f"SET search_path TO {SNAPSHOT}, public")
+    with sharing() as writer, connect() as monitor:
         reingests = []
 
         def statistics(conn):
-            reingests.append(queued(writer, monitor, "TRUNCATE chunks"))
+            reingests.append(queued(writer, monitor, lambda: writer.execute("TRUNCATE chunks")))
             return corpus(conn)
 
         with pytest.raises(psycopg.errors.LockNotAvailable):
@@ -465,11 +542,63 @@ def test_a_reingest_queued_while_a_turn_retrieves_fails_the_turn_rather_than_han
     assert (reingest.thread.is_alive(), reingest.failures) == (False, [])
 
 
+class Held:
+    """`conn`, which, once it has locked `chunks`, calls `then` before it goes on."""
+
+    def __init__(self, conn, then):
+        self.conn, self.then = conn, then
+
+    def execute(self, query, *args, **kwargs):
+        executed = self.conn.execute(query, *args, **kwargs)
+        if isinstance(query, str) and query.startswith("LOCK TABLE chunks"):
+            self.then()
+        return executed
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+
+@pytest.mark.db
+def test_two_builds_at_once_take_turns_rather_than_deadlock(shared, monkeypatch):
+    # A new graph parameter has both builds restamp and rebuild. The first, holding its lock on
+    # `chunks`, waits for the second to ask for its own, any lock above the ACCESS SHARE of its
+    # reads. Were that lock granted, each would then wait for the other to drop its indexes.
+    monkeypatch.setitem(HNSW, "hnsw_ef_search", 99)
+    asked = (
+        "SELECT count(*) FROM pg_locks WHERE pid = %s AND relation = 'chunks'::regclass"
+        " AND mode <> 'AccessShareLock'"
+    )
+    built, failures = {}, []
+    with bounded() as first, bounded() as second, sharing() as monitor:
+
+        def build(name, conn):
+            try:
+                built[name] = build_index(conn, Fake())
+            except Exception as error:
+                failures.append(error)
+
+        later = threading.Thread(target=build, args=("second", second))
+
+        def waiting():
+            # The second build starts only once the first holds its lock, so it cannot lock first.
+            later.start()
+            deadline = time.monotonic() + 10
+            while not monitor.execute(asked, (second.info.backend_pid,)).fetchone()[0]:
+                assert time.monotonic() < deadline, "the second build never asked for its lock"
+                time.sleep(0.01)
+
+        build("first", Held(first, waiting))
+        if later.ident is not None:
+            later.join(timeout=30)
+    assert failures == []
+    # The first restamped all 16 of the fixture's chunks; the second, after it, found none to.
+    assert (built["first"].restamped, built["second"].restamped) == (16, 0)
+
+
 @pytest.mark.db
 def test_every_query_reads_the_snapshot_the_first_connection_exported(shared, monkeypatch):
     exporter = capture(monkeypatch)
-    with connect() as writer:
-        writer.execute(f"SET search_path TO {SNAPSHOT}, public")
+    with sharing() as writer:
         added = []
 
         def statistics(conn):
@@ -510,42 +639,25 @@ def test_a_reingest_cannot_land_between_the_two_arms(shared, caller):
     # The BM25 arm runs after the dense arm. It starts a reingest in another session and searches
     # once that session is blocked or done, so without a lock held across both arms the reingest
     # commits between them and BM25 reads the new rows.
-    with connect() as reader, connect() as writer, connect() as monitor:
-        for conn in (reader, writer):
-            conn.execute(f"SET search_path TO {SNAPSHOT}, public")
+    with sharing() as reader, sharing() as writer, connect() as monitor:
         before = {chunk_id for (chunk_id,) in reader.execute("SELECT id FROM chunks")}
-        failures, waited = [], []
+        reingests = []
 
-        def reingest():
-            try:
-                with writer.transaction():
-                    writer.execute("TRUNCATE chunks")
-                    write(writer, ["Larkmoor mills, rebuilt."])
-            except Exception as error:
-                failures.append(error)
-
-        thread = threading.Thread(target=reingest)
+        def rebuild():
+            writer.execute("TRUNCATE chunks")
+            write(writer, ["Larkmoor mills, rebuilt."])
 
         def lexical(conn, query, statistics, query_index):
-            thread.start()
-            deadline = time.monotonic() + 10
-            while thread.is_alive() and not waited and time.monotonic() < deadline:
-                state = monitor.execute(
-                    "SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s",
-                    (writer.info.backend_pid,),
-                ).fetchone()
-                if state and state[0] == "Lock":
-                    waited.append(state)
-                else:
-                    time.sleep(0.05)
+            reingests.append(queued(writer, monitor, rebuild))
             return bm25(conn, query, statistics, query_index=query_index)
 
         ranking = caller(
             "Larkmoor mills", connect=sharing, embedder=Fake(), statistics=corpus, bm25=lexical
         ).ranking
-        thread.join(timeout=30)
-    assert not failures
-    assert waited, "the reingest did not wait for retrieval to finish"
+        [reingest] = reingests
+        reingest.thread.join(timeout=30)
+    assert not reingest.failures
+    assert reingest.waited, "the reingest did not wait for retrieval to finish"
     assert {h.chunk_id for h in ranking} <= before
 
 

@@ -2,7 +2,6 @@
 
 import json
 import math
-import threading
 import traceback
 
 import pytest
@@ -11,7 +10,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 from app import retrieval
 from app.retrieval import RERANKER_MODEL, Reranker, RerankFailed, rerank
 from tests.contract.test_limits import flooding
-from tests.integration.test_generation import answering, serving
+from tests.integration.test_generation import answering, put, redirecting, serving, stalled
 from tests.unit.test_embed import Undeclared, unproxied
 from tests.unit.test_kilt_pipeline import example
 from tests.unit.test_rrf import capture, hit
@@ -28,8 +27,8 @@ def scored(*scores, tokens=42):
     return reply(scores=list(scores), input_tokens=tokens, request_id=None)
 
 
-def hosted(url, model=RERANKER_MODEL):
-    return Reranker(f"{url}/v1/inference", "test-key", model)
+def hosted(url):
+    return Reranker(f"{url}/v1/inference", "test-key", RERANKER_MODEL)
 
 
 def test_one_request_scores_every_text_against_the_query_under_the_pinned_model():
@@ -54,24 +53,30 @@ def test_one_request_scores_every_text_against_the_query_under_the_pinned_model(
         (scored(0.5, 0.5, 0.5), "unmatched_inputs"),
         (reply(scores={"0": 0.5, "1": 0.5}, input_tokens=1), "unmatched_inputs"),
         (scored("high", "low"), "wrong_shape"),
+        (scored("0.5", 0.5), "wrong_shape"),
+        (scored(True, 0.5), "wrong_shape"),
         (scored([0.5], [0.5]), "wrong_shape"),
         (scored(0.5, None), "not_finite"),
         (scored(0.5, math.nan), "not_finite"),
         (scored(0.5, math.inf), "not_finite"),
         (scored(0.5, 1.5), "out_of_range"),
         (scored(-0.25, 0.5), "out_of_range"),
+        (scored(0.5, 10**400), "wrong_shape"),
     ],
     ids=[
         "one-missing",
         "one-extra",
         "not-a-list",
         "not-numbers",
+        "a-numeric-string",
+        "a-boolean",
         "nested",
         "null",
         "nan",
         "inf",
         "above-1",
         "below-0",
+        "too-large-for-a-double",
     ],
 )
 def test_a_reply_that_does_not_give_each_text_one_probability_is_refused(answer, check):
@@ -84,8 +89,8 @@ def test_a_reply_that_does_not_give_each_text_one_probability_is_refused(answer,
 @pytest.mark.parametrize(
     "count",
     [{}, {"input_tokens": None}, {"input_tokens": "42"}, {"input_tokens": -1}]
-    + [{"input_tokens": 4.5}, {"input_tokens": True}],
-    ids=["missing", "null", "string", "negative", "fraction", "boolean"],
+    + [{"input_tokens": 4.5}, {"input_tokens": True}, {"input_tokens": 2**1024}],
+    ids=["missing", "null", "string", "negative", "fraction", "boolean", "too-large-to-price"],
 )
 def test_a_token_count_that_is_not_a_whole_number_is_reported_as_unknown(count):
     with serving(answering(reply(scores=[0.5], **count))) as url:
@@ -116,24 +121,12 @@ def test_an_error_status_is_raised_with_the_start_of_its_body():
 # urllib follows a POST only on 301, 302 and 303; a 307 or 308 it refuses itself, proving nothing.
 @pytest.mark.parametrize("status", [301, 302, 303])
 def test_a_redirect_is_not_followed_so_the_key_reaches_no_other_host(status):
-    forwarded = []
-
-    def elsewhere(handler):
-        forwarded.append(handler.headers.get("Authorization"))
-        handler.send_response(200)
-        handler.end_headers()
-        handler.wfile.write(scored(0.5, 0.5)[1])
-
-    with serving(elsewhere) as target:
-
-        def redirect(handler):
-            handler.rfile.read(int(handler.headers["Content-Length"]))
-            handler.send_response(status)
-            handler.send_header("Location", f"{target}/v1/inference/{RERANKER_MODEL}")
-            handler.end_headers()
-
-        with serving(redirect) as url, pytest.raises(RerankFailed, match=f"answered {status}"):
-            hosted(url)("where is it?", TEXTS)
+    body = scored(0.5, 0.5)[1]
+    with (
+        redirecting(status, f"/v1/inference/{RERANKER_MODEL}", body) as (url, forwarded),
+        pytest.raises(RerankFailed, match=f"answered {status}"),
+    ):
+        hosted(url)("where is it?", TEXTS)
     assert forwarded == []
 
 
@@ -199,10 +192,7 @@ def test_both_variables_are_read_without_the_whitespace_around_them(monkeypatch)
 def test_an_unset_empty_or_blank_variable_is_refused_by_name(monkeypatch, variable, value):
     monkeypatch.setenv("RERANKER_BASE_URL", "https://api.deepinfra.com/v1/inference")
     monkeypatch.setenv("RERANKER_API_KEY", "test-key")
-    if value is None:
-        monkeypatch.delenv(variable)
-    else:
-        monkeypatch.setenv(variable, value)
+    put(monkeypatch, variable, value)
     with pytest.raises(RuntimeError, match=f"^{variable} is empty or not set; see .env.example$"):
         Reranker.from_env()
 
@@ -210,10 +200,7 @@ def test_an_unset_empty_or_blank_variable_is_refused_by_name(monkeypatch, variab
 @pytest.mark.parametrize("value", [None, "", " \n"], ids=["unset", "empty", "blank"])
 def test_both_variables_unset_empty_or_blank_are_named_in_one_refusal(monkeypatch, value):
     for variable in ("RERANKER_BASE_URL", "RERANKER_API_KEY"):
-        if value is None:
-            monkeypatch.delenv(variable, raising=False)
-        else:
-            monkeypatch.setenv(variable, value)
+        put(monkeypatch, variable, value)
     with pytest.raises(RuntimeError) as refused:
         Reranker.from_env()
     # Both at once, so setting the first does not only uncover the second.
@@ -316,18 +303,8 @@ def test_a_failed_rerank_records_its_cause_on_its_client_span(monkeypatch, answe
 def test_a_rerank_that_times_out_records_its_type_and_how_long_it_waited(monkeypatch):
     monkeypatch.setattr(retrieval, "RERANK_TIMEOUT_S", 0.1)
     exporter = capture(monkeypatch)
-    answer = threading.Event()
-
-    def stall(handler):
-        handler.rfile.read(int(handler.headers["Content-Length"]))
-        answer.wait(10)
-
-    with serving(stall) as url:
-        try:
-            with pytest.raises(TimeoutError):
-                rerank("where is it?", [hit(1)], hosted(url))
-        finally:
-            answer.set()
+    with stalled() as url, pytest.raises(TimeoutError):
+        rerank("where is it?", [hit(1)], hosted(url))
     (span,) = exporter.get_finished_spans()
     # No status line came within the 0.1 s timeout, so the span lasted at least 100,000,000 ns.
     assert span.attributes["error.type"] == "TimeoutError"

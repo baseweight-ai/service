@@ -22,10 +22,11 @@ from app.db import Index
 from app.retrieval import RERANKER_MODEL
 from ingest.embed import EmbeddingFailed
 from ingest.run_ingest import INSERT_DOCUMENT
-from tests.contract.fakes import QUESTION, SETTINGS, Connection, Service
+from tests.contract.fakes import QUESTION, SETTINGS, Connection, Service, client
 from tests.contract.test_errors import logged
-from tests.integration.test_index import Fake, embedding_recipe, index_recipe, sha, unit
-from tests.integration.test_retrieval import restamp, temporary, write
+from tests.integration.test_index import Fake, embedding_recipe, index_recipe, sha, temporary, unit
+from tests.integration.test_ingest import UNPARSEABLE
+from tests.integration.test_retrieval import restamp, write
 
 SHA = "89abcdef0123456789abcdef0123456789abcdef"
 ENVIRONMENT = {
@@ -200,7 +201,9 @@ def test_the_live_stages_carry_the_index_version_their_embedder_implies(environm
     assert stages.index_version == sha(index_recipe(vectors))
 
 
-def test_one_request_at_a_time_reads_and_stores_the_corpus_statistics(environment, monkeypatch):
+def test_the_live_stages_read_the_corpus_statistics_with_no_lock_of_their_own(
+    environment, monkeypatch
+):
     gate = Gate()
     monkeypatch.setattr(api, "CorpusCache", lambda: gate)
     monkeypatch.setattr(api, "retrieve", lambda query, statistics, **stages: statistics(query))
@@ -208,7 +211,8 @@ def test_one_request_at_a_time_reads_and_stores_the_corpus_statistics(environmen
     order = gate.race(
         lambda name: stages.retrieve(name, (), stages.embedder, stages.scorer, lambda hits: None)
     )
-    assert order == ["first in", "first out", "second in", "second out"]
+    # The cache locks only to compute, so the second read goes in and out while the first is held.
+    assert order == ["first in", "second in", "second out", "first out"]
 
 
 def test_health_reads_the_index_again_only_once_the_snapshot_has_moved(environment):
@@ -233,11 +237,10 @@ def test_health_answers_while_the_one_thread_turns_share_is_held_by_a_turn():
         released.wait(HELD_S)
         return Service.rewritten
 
-    app = create_app(SETTINGS, Service(rewrite=rewrite).stages())
-    with TestClient(app) as client:
-        client.portal.call(one_default_thread)
-        chat = threading.Thread(target=client.post, args=("/v1/chat",), kwargs={"json": QUESTION})
-        probe = threading.Thread(target=lambda: probed.append(client.get("/v1/health").status_code))
+    with client(Service(rewrite=rewrite)) as app:
+        app.portal.call(one_default_thread)
+        chat = threading.Thread(target=app.post, args=("/v1/chat",), kwargs={"json": QUESTION})
+        probe = threading.Thread(target=lambda: probed.append(app.get("/v1/health").status_code))
         chat.start()
         try:
             held.wait(HELD_S)
@@ -254,10 +257,10 @@ def test_health_answers_while_the_one_thread_turns_share_is_held_by_a_turn():
 
 def test_health_answers_from_the_index_the_app_read_as_it_was_built_and_opens_no_connection():
     service = Service()
-    client = TestClient(create_app(SETTINGS, service.stages()))
+    app = client(service)
     # The index changes beneath the running app, and no probe reads it again.
     service.index = Index("v2", 3, 11)
-    probes = [client.get("/v1/health").json() for _ in range(20)]
+    probes = [app.get("/v1/health").json() for _ in range(20)]
     read = {(probe["index_version"], probe["doc_count"], probe["chunk_count"]) for probe in probes}
     assert read == {("v1", 2, 10)}
     # The one connection is the build's, closed before any request.
@@ -340,7 +343,7 @@ class Probes:
 
     provider, model, dimensions = "api.example.com", "served/embedder", 2
 
-    def __init__(self, vector, failing=(), closed=lambda: None, tokens=7):
+    def __init__(self, vector, failing, closed, tokens):
         self.vector, self.failing, self.closed, self.tokens = vector, list(failing), closed, tokens
         self.embedded, self.closed_at = [], []
 
@@ -366,7 +369,16 @@ class Stored(Connection):
 TEXT = "Larkmoor > History.\nThe hamlet grew up around a ford."
 
 
-def checks(tmp_path, built="v1", stored="[6, 8]", floor="0.97", fresh=(4, 3), **probes):
+def checks(
+    tmp_path,
+    built="v1",
+    stored="[6, 8]",
+    floor="0.97",
+    fresh=(4, 3),
+    failing=(),
+    tokens=7,
+    waited=None,
+):
     """`ready` over a fake index built under `built`, its lowest-id chunk storing `stored`.
 
     The embedder implies v1, raises each of `failing` before giving every document `fresh` billed
@@ -375,11 +387,11 @@ def checks(tmp_path, built="v1", stored="[6, 8]", floor="0.97", fresh=(4, 3), **
     floors = tmp_path / "probe.toml"
     floors.write_text(f'["api.example.com"]\n"served/embedder" = {floor}\n')
     conn = Stored((TEXT, stored))
-    failing, tokens = probes.get("failing", ()), probes.get("tokens", 7)
     embedder = Probes(list(fresh), failing, lambda: conn.closed, tokens)
     service = Service(index=Index(built, 1, 1), embedder=embedder)
     stages = replace(service.stages(), connect=lambda: conn)
-    return partial(api.ready, stages, floors, probes.get("waited", []).append), embedder, conn
+    waits = [] if waited is None else waited
+    return partial(api.ready, stages, floors, waits.append), embedder, conn
 
 
 @pytest.mark.parametrize(
@@ -512,13 +524,18 @@ def test_a_floor_that_is_not_a_float_in_0_to_1_is_refused(tmp_path, written):
         api.floor("api.example.com", "served/embedder", floors)
 
 
-def test_the_service_starts_only_once_its_checks_pass(environment, monkeypatch):
-    stages, checked = Service().stages(), []
+def launching(monkeypatch, stages, ready):
+    """The service's launch over `stages`, checked by `ready`, with no telemetry installed."""
     monkeypatch.setattr(api, "revision", lambda: SHA)
     monkeypatch.setattr(api.telemetry, "install", lambda git_sha: None)
     monkeypatch.setattr(api, "live", lambda load: stages)
-    monkeypatch.setattr(api, "ready", checked.append)
-    launch = partial(api.launched, "fixture-corpus", "Fixture text.", lambda *_: "", Fake)
+    monkeypatch.setattr(api, "ready", ready)
+    return partial(api.launched, "fixture-corpus", "Fixture text.", lambda *_: "", Fake)
+
+
+def test_the_service_starts_only_once_its_checks_pass(environment, monkeypatch):
+    stages, checked = Service().stages(), []
+    launch = launching(monkeypatch, stages, checked.append)
     assert isinstance(launch(), FastAPI) and checked == [stages]
 
     def refusing(stages):
@@ -548,3 +565,15 @@ def test_the_probe_compares_the_lowest_id_chunk_with_its_own_stored_vector():
 def test_the_database_url_is_read_without_the_whitespace_around_it(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", " postgresql://app@db/service\n")
     assert db.url() == "postgresql://app@db/service"
+
+
+@pytest.mark.parametrize("url", UNPARSEABLE)
+def test_a_database_url_libpq_cannot_parse_is_refused_without_showing_it(monkeypatch, url):
+    monkeypatch.setenv("DATABASE_URL", url)
+    with pytest.raises(RuntimeError) as refused:
+        db.connect()
+    assert str(refused.value) == (
+        "DATABASE_URL is not a connection string libpq can parse; its value is not shown, since"
+        " it can hold a password; see .env.example"
+    )
+    assert refused.value.__cause__ is refused.value.__context__ is None

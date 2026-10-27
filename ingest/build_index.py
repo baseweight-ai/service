@@ -12,7 +12,7 @@ from psycopg import sql
 
 from .chunk import CHUNKER_VERSION
 from .embed import DOCUMENTS_TIMEOUT_S, Embedder
-from .run_ingest import MIB
+from .run_ingest import against_budget
 
 RRF_K = 60
 RERANK_CANDIDATES = 50
@@ -113,23 +113,33 @@ def build_index(conn: psycopg.Connection, embedder: Embedder) -> Built:
     pending = conn.execute(PENDING, stamp).fetchall()
     start = shown = time.monotonic()
     done, counted = 0, embedder.tokens
-    for batch, embeddings in embedder.documents([text for _, text in pending]):
-        rows = [
-            {**stamp, "id": pending[i][0], "embedding": vector.tolist()}
-            for i, vector in zip(batch, embeddings, strict=True)
-        ]
-        with conn.transaction(), conn.cursor() as cursor:
-            cursor.executemany(EMBED, rows)
-        done += len(rows)
-        if time.monotonic() - shown >= PROGRESS_SECONDS:
-            shown = time.monotonic()
-            print(
-                f"embedded {done:,} of {len(pending):,} chunks in {shown - start:,.0f} s",
-                flush=True,
-            )
+    try:
+        for batch, embeddings in embedder.documents([text for _, text in pending]):
+            rows = [
+                {**stamp, "id": pending[i][0], "embedding": vector.tolist()}
+                for i, vector in zip(batch, embeddings, strict=True)
+            ]
+            with conn.transaction(), conn.cursor() as cursor:
+                cursor.executemany(EMBED, rows)
+            done += len(rows)
+            if time.monotonic() - shown >= PROGRESS_SECONDS:
+                shown = time.monotonic()
+                print(
+                    f"embedded {done:,} of {len(pending):,} chunks in {shown - start:,.0f} s",
+                    flush=True,
+                )
+    finally:
+        # What was paid for prints before any step that can fail, a batch or the rebuild.
+        print(
+            f"embedded {done:,} of {len(pending):,} chunks, {embedder.tokens - counted:,} tokens"
+            f" as the provider counted them, in {time.monotonic() - start:,.0f} s",
+            flush=True,
+        )
     embedded = time.monotonic()
     with conn.transaction():
-        conn.execute("LOCK TABLE chunks IN SHARE MODE")
+        # Self-conflicting, so a second build waits here for the first rather than deadlocking
+        # with it when both go on to drop the indexes; reads of the corpus still pass.
+        conn.execute("LOCK TABLE chunks IN SHARE ROW EXCLUSIVE MODE")
         unembedded, restamped, total = conn.execute(STALE, stamp).fetchone()
         if unembedded:
             raise RuntimeError(
@@ -180,9 +190,8 @@ def report(built: Built, size: int, *, budget: int, limit: int) -> str:
             f" them, in {built.embed_seconds:,.0f} s; every chunk is embedded at the embedding"
             " version",
             graph,
-            f"documents + chunks on disk, indexes included: {size / MIB:,.1f} MiB,"
-            f" {size / budget:.1%} of the {budget / MIB:,.1f} MiB budget for the index, which is"
-            f" {budget / limit:.0%} of the {limit / MIB:,.0f} MiB storage limit",
+            "documents + chunks on disk, indexes included:"
+            f" {against_budget(size, budget=budget, limit=limit)}",
         ]
     )
 

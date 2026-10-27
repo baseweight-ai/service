@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import psycopg
 from psycopg.rows import tuple_row
 
+from ingest.run_ingest import connected
+
 # One statement, so the version and both counts come from one snapshot.
 INDEX = """
 SELECT CASE WHEN count(index_version) = count(*) AND min(index_version) = max(index_version)
@@ -39,7 +41,7 @@ def connect() -> psycopg.Connection:
 
     The API opens one per request rather than pooling them, so none it hands out can be stale.
     """
-    return psycopg.connect(url(), autocommit=True, row_factory=tuple_row)
+    return connected("DATABASE_URL", url(), autocommit=True, row_factory=tuple_row)
 
 
 def index(conn: psycopg.Connection) -> Index:

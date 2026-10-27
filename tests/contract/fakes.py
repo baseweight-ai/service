@@ -1,9 +1,11 @@
 """The API over fake stages that record what reached them: no database, model or provider."""
 
-import itertools
+import json
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import anyio
 from psycopg.rows import tuple_row
 from starlette.testclient import TestClient
 
@@ -15,11 +17,11 @@ from app.retrieval import RERANKER_MODEL, Hit, Retrieval
 from app.rewrite import Rewrite
 from app.verification import Verdict, Verification
 from tests.integration.test_generation import FORD, MILL
+from tests.unit.test_budget import EMBEDDER, GENERATOR, JUDGE
 
 GOLDEN = Path(__file__).parents[2] / "openapi.json"
 ORIGIN = "https://site.example"
 QUESTION = {"query": "Where is Larkmoor, and what closed there?"}
-GENERATOR, JUDGE, EMBEDDER = "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "Qwen/Qwen3-Embedding-0.6B"
 SETTINGS = Settings(
     git_sha="0123456789abcdef0123456789abcdef01234567",
     corpus="fixture-corpus",
@@ -79,6 +81,17 @@ class Service:
     connection = {"autocommit": True, "row_factory": tuple_row}
     embedder, generator, judge = Runs(EMBEDDER), Runs(GENERATOR), Runs(JUDGE)
     scorer = Runs(RERANKER_MODEL)
+    # The seconds each stage takes by the fake clock, which moves only as stages run. Each is exact
+    # in binary, so a turn's latency is their sum to the millisecond.
+    took = {
+        "rewrite": 0.125,
+        "retrieve": 0.5,
+        "lexical": 0.25,
+        "fused": 0.375,
+        "generate": 1.0,
+        "closed_book": 0.75,
+        "verify": 0.25,
+    }
 
     def __init__(self, fails=None, **changes):
         self.__dict__.update(changes)
@@ -86,10 +99,18 @@ class Service:
         self.connections, self.questions, self.prompts, self.judged = [], [], [], []
         self.handed, self.rewrites, self.sub_queries, self.searched = [], [], [], []
         self.recalled = []
+        # A comparison's rungs run their stages at once, so the clock moves under a lock.
+        self.now, self._ticking = 1.0, threading.Lock()
 
     def _fail(self, stage):
         if stage in self.fails:
             raise self.fails[stage]
+
+    def _ran(self, stage):
+        """Move the clock on by the time `stage` takes, then fail it if it is set to fail."""
+        with self._ticking:
+            self.now += self.took[stage]
+        self._fail(stage)
 
     def connect(self):
         self.connections.append(Connection(**self.connection))
@@ -98,12 +119,12 @@ class Service:
     def rewrite(self, query, generator):
         self.handed.append(generator)
         self.rewrites.append(query)
-        self._fail("rewrite")
+        self._ran("rewrite")
         return self.rewritten
 
     def retrieve(self, query, sub_queries, embedder, scorer, reranking):
         self.handed.extend((embedder, scorer))
-        self._fail("retrieve")
+        self._ran("retrieve")
         self.questions.append(query)
         self.sub_queries.append(tuple(sub_queries))
         # As the real stage does, the candidates are handed out before they are reranked.
@@ -112,34 +133,34 @@ class Service:
         return Retrieval(list(self.ranking), self.retrieved_cost)
 
     def lexical(self, query):
-        self._fail("lexical")
+        self._ran("lexical")
         self.searched.append(("lexical", query))
         return Retrieval(list(self.ranking), 0.0)
 
     def fused(self, query, embedder):
         self.handed.append(embedder)
-        self._fail("fused")
+        self._ran("fused")
         self.searched.append(("fused", query))
         return Retrieval(list(self.ranking), self.retrieved_cost)
 
     def generate(self, question, chunks, generator):
         self.handed.append(generator)
         self.prompts.append((question, list(chunks)))
-        self._fail("generate")
+        self._ran("generate")
         bound = bind(self.answer, self.claims, labelled(chunks))
         return Generation(self.answer, bound, self.model, self.generated_usage)
 
     def closed_book(self, question, generator):
         self.handed.append(generator)
         self.recalled.append(question)
-        self._fail("closed_book")
+        self._ran("closed_book")
         bound = bind(self.recalled_answer, (), {})
         return Generation(self.recalled_answer, bound, self.model, self.recalled_usage)
 
     def verify(self, generation, judge):
         self.handed.append(judge)
         self.judged.append(generation)
-        self._fail("verify")
+        self._ran("verify")
         citations = generation.bound.citations
         supported = tuple(self.verdicts or [True] * len(citations))
         unsupported = tuple(c.marker for c, ok in zip(citations, supported) if not ok)
@@ -164,15 +185,44 @@ class Service:
             generator=self.generator,
             judge=self.judge,
             index_version=self.implied,
-            clock=itertools.cycle((1.0, 1.25)).__next__,
+            # The clock reads where the stages have moved it, so a latency is the time they took.
+            clock=lambda: self.now,
         )
 
 
-def client(service, settings=SETTINGS, limits=None):
+def client(service, limits=None):
     """A test client of the API over `service`'s stages; an exception escaping it fails the test."""
-    return TestClient(create_app(settings, service.stages(), limits))
+    return TestClient(create_app(SETTINGS, service.stages(), limits))
 
 
-def posted(service, body=QUESTION, settings=SETTINGS, **headers):
+def posted(service, body=QUESTION, **headers):
     """The response to `body` posted to /v1/chat over `service`'s stages."""
-    return client(service, settings).post("/v1/chat", json=body, headers=headers)
+    return client(service).post("/v1/chat", json=body, headers=headers)
+
+
+def posted_raw(service, receive, headers=()):
+    """The status, headers and JSON body answering a raw ASGI chat whose body `receive` gives."""
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat",
+        "raw_path": b"/v1/chat",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"content-type", b"application/json"), *headers],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+    anyio.run(create_app(SETTINGS, service.stages()), scope, receive, send)
+    [start] = [message for message in sent if message["type"] == "http.response.start"]
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    answered = {name.decode(): value.decode() for name, value in start["headers"]}
+    return start["status"], answered, json.loads(body)

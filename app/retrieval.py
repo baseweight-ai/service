@@ -7,6 +7,7 @@ chunks afterwards. Each stage takes its collaborators as arguments and records i
 
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 from collections import defaultdict
@@ -20,7 +21,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 import psycopg
-from opentelemetry import context, trace
+from opentelemetry import trace
 from psycopg import sql
 from psycopg.rows import tuple_row
 
@@ -28,11 +29,13 @@ from app import telemetry
 from ingest.build_index import HNSW_EF_SEARCH, PROMPT_CHUNKS, RERANK_CANDIDATES, RRF_K
 from ingest.embed import (
     NUMBER_BYTES,
+    OPENER,
     REPLY_ALLOWANCE,
     Embedder,
     EmbeddingFailed,
-    Unredirected,
+    delay,
     error_detail,
+    parsed,
     read_within,
     secured,
     send,
@@ -52,7 +55,15 @@ EMBEDDING_PRICES = {"Qwen/Qwen3-Embedding-0.6B": 0.010e-6}
 RERANK_TIMEOUT_S = 5.5
 
 TRACER = trace.get_tracer(__name__)
-OPENER = urllib.request.build_opener(Unredirected)
+# A count past what a double holds exactly is none a provider bills, and one past 2**1024 could not
+# be priced at all.
+MOST_COUNTED = 2**53
+
+
+def lexemes(text: str) -> str:
+    """The SQL for the distinct lexemes of `text`: the terms BM25 scores, which the cap counts."""
+    return f"tsvector_to_array(to_tsvector('{TEXT_SEARCH_CONFIG}', {text}))"
+
 
 LENGTH = "(SELECT sum(cardinality(u.positions)) FROM unnest(tsv) AS u)"
 DENSE = (
@@ -71,7 +82,7 @@ WITH query AS MATERIALIZED (
         SELECT string_agg('''' || replace(replace(term, '\', '\\'), '''', '''''') || '''', ' | ')
         FROM unnest(terms) AS term
     )::tsquery AS any_term
-    FROM (SELECT tsvector_to_array(to_tsvector('{TEXT_SEARCH_CONFIG}', %(query)s)) AS terms) AS q
+    FROM (SELECT {lexemes("%(query)s")} AS terms) AS q
 ),
 matched AS MATERIALIZED (
     SELECT c.id, {LENGTH} AS length,
@@ -108,7 +119,7 @@ READ = (
 # 20.
 MAX_TERMS = 32
 TERMS = (
-    f"SELECT cardinality(tsvector_to_array(to_tsvector('{TEXT_SEARCH_CONFIG}', given.query)))"
+    f"SELECT cardinality({lexemes('given.query')})"
     " FROM unnest(%(queries)s::text[]) WITH ORDINALITY AS given(query, place) ORDER BY place"
 )
 LOCK = "LOCK TABLE chunks IN ACCESS SHARE MODE"
@@ -189,6 +200,14 @@ def _found(hits: Sequence[Hit | Scored]) -> dict[str, list]:
     }
 
 
+def _retrieved(hits: Sequence[Hit]) -> dict[str, Any]:
+    """`_found` for a ranking read whole, with its index version when every hit carries the same."""
+    retrieved: dict[str, Any] = _found(hits)
+    if len(versions := {hit.index_version for hit in hits}) == 1 and None not in versions:
+        retrieved["rag.index.version"] = versions.pop()
+    return retrieved
+
+
 def _rows(
     conn: psycopg.Connection, query: str, params: Mapping[str, Any] | None = None
 ) -> list[tuple[Any, ...]]:
@@ -214,13 +233,16 @@ def bounded(conn: psycopg.Connection, queries: Sequence[str]) -> list[int]:
     """The places in `queries` of those within MAX_TERMS search terms, all counted at once.
 
     The first query is the question, refused with TooManyTerms past the cap; a sub-query past it is
-    dropped instead, as a repeat is, and the turn goes on with the rest. Only the database's parser
+    dropped, as a repeat is, and either refusal flags the current span. Only the database's parser
     and stemmer give BM25's terms, so they are counted on the connection the search will use.
     """
     counts = terms(conn, queries)
+    within = [place for place, held in enumerate(counts) if held <= MAX_TERMS]
+    if len(within) < len(counts):
+        telemetry.flag()
     if counts[0] > MAX_TERMS:
         raise TooManyTerms(f"the query holds {counts[0]} search terms, more than {MAX_TERMS}")
-    return [place for place, held in enumerate(counts) if held <= MAX_TERMS]
+    return within
 
 
 def marked(error: BaseException, call: str) -> BaseException:
@@ -305,24 +327,29 @@ def corpus(conn: psycopg.Connection) -> Corpus:
 class CorpusCache:
     """`corpus` for a connection, computed again whenever the chunks may have changed.
 
-    Chunk ids are never reused, so the key's id range moves with every ingest and catches a
-    reingest that leaves the configuration, and with it the index version, unchanged.
+    Chunk ids are never reused, so the key's id range moves with every ingest, the index version
+    changed or not. Key and corpus are stored as one pair and the key read with no lock held, so a
+    caller waits only while another computes.
     """
 
     def __init__(self) -> None:
-        self._key: tuple[Any, ...] | None = None
-        self._corpus: Corpus | None = None
+        self._cached: tuple[tuple[Any, ...], Corpus] | None = None
+        self._computing = threading.Lock()
 
     def __call__(self, conn: psycopg.Connection) -> Corpus:
-        key = _rows(conn, CORPUS_KEY)[0]
-        if key != self._key:
-            self._corpus, self._key = corpus(conn), key
-        return self._corpus
+        key, cached = _rows(conn, CORPUS_KEY)[0], self._cached
+        if cached is None or cached[0] != key:
+            with self._computing:
+                # A caller that waited here may find its key computed by the one before it.
+                cached = self._cached
+                if cached is None or cached[0] != key:
+                    cached = self._cached = (key, corpus(conn))
+        return cached[1]
 
 
 def _whole(count: object) -> int | None:
-    """`count` if it is a whole number from 0, the only count a provider can bill, else None."""
-    whole = isinstance(count, int) and not isinstance(count, bool) and count >= 0
+    """`count` if it is a whole number from 0 below MOST_COUNTED, a count billed, else None."""
+    whole = isinstance(count, int) and not isinstance(count, bool) and 0 <= count < MOST_COUNTED
     return count if whole else None
 
 
@@ -352,13 +379,9 @@ def _vectors(queries: Sequence[str], embedder: Embedder) -> tuple[list[list[floa
                 span.set_attribute("app.embedding.refusal", error.refusal)
             marked(error, "embedding")
             raise
-        tokens, price = _whole(tokens), EMBEDDING_PRICES.get(embedder.model)
-        cost = None if tokens is None or price is None else tokens * price
-        if tokens is not None:
-            span.set_attribute("gen_ai.usage.input_tokens", tokens)
-        if cost is not None:
-            span.set_attribute("app.cost_usd", cost)
-    return vectors.tolist(), cost
+        billed = _billed(tokens, EMBEDDING_PRICES.get(embedder.model), "gen_ai.usage.input_tokens")
+        span.set_attributes(billed)
+    return vectors.tolist(), billed.get("app.cost_usd")
 
 
 def dense(
@@ -378,7 +401,10 @@ def dense(
     with telemetry.span(
         TRACER, "retrieve.dense", "RETRIEVER", searched, trace.SpanKind.CLIENT
     ) as span:
-        with conn.transaction():
+        # Inside a transaction the setting lasts to its end and a block would only add a savepoint;
+        # alone, the block is what keeps the setting for the search.
+        idle = conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        with conn.transaction() if idle else nullcontext():
             conn.execute("SELECT set_config('hnsw.ef_search', %s, true)", (str(HNSW_EF_SEARCH),))
             hits = [Scored(*row) for row in _rows(conn, DENSE, {"embedding": embedding, "k": k})]
         span.set_attributes(_found(hits))
@@ -449,11 +475,20 @@ def read(conn: psycopg.Connection, fused: Sequence[Scored]) -> Ranking:
 
 
 class RerankFailed(RuntimeError):
-    """The endpoint answered an error `status`, or a reply that failed the check `refusal` names."""
+    """The endpoint answered an error `status`, or a reply that failed the check `refusal` names.
 
-    def __init__(self, message: str, status: int | None = None, refusal: str | None = None):
+    An error response that asked for a wait in seconds lends it `retry_after`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status: int | None = None,
+        refusal: str | None = None,
+        retry_after: int | None = None,
+    ):
         super().__init__(message)
-        self.status, self.refusal = status, refusal
+        self.status, self.refusal, self.retry_after = status, refusal, retry_after
 
 
 class Reranker:
@@ -494,8 +529,9 @@ class Reranker:
         try:
             response = send(OPENER, sent, RERANK_TIMEOUT_S)
         except urllib.error.HTTPError as error:
-            failure = f"{self.endpoint} answered {error.code}: {error_detail(error)}"
-            raise RerankFailed(failure, status=error.code) from error
+            failure = f"{self.endpoint} answered {error.code}: {error_detail(error, self._key)}"
+            wait = delay(error.headers)
+            raise RerankFailed(failure, status=error.code, retry_after=wait) from error
         # Read no further than a score for each text can take, so none is read without end.
         most = len(texts) * NUMBER_BYTES + REPLY_ALLOWANCE
         with response:
@@ -504,16 +540,22 @@ class Reranker:
             raise RerankFailed(
                 f"{self.endpoint} answered more than {most:,} bytes", refusal="oversized"
             )
-        reply = json.loads(raw)
+        reply = parsed(raw)
         scores = reply["scores"]
         if not isinstance(scores, list) or len(scores) != len(texts):
             raise RerankFailed(
                 f"{self.endpoint} did not score each of its {len(texts)} texts once",
                 refusal="unmatched_inputs",
             )
+        # numpy would read a numeric string or a boolean as a number, which no probability is.
+        if any(isinstance(score, str | bool) for score in scores):
+            raise RerankFailed(
+                f"{self.endpoint} answered scores that are not numbers", refusal="wrong_shape"
+            )
+        # A JSON integer too large for a double raises OverflowError, not ValueError.
         try:
             values = np.array(scores, dtype=np.float64)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             raise RerankFailed(
                 f"{self.endpoint} answered scores that are not numbers", refusal="wrong_shape"
             ) from error
@@ -535,12 +577,12 @@ class Reranker:
         return values.tolist(), _whole(reply.get("input_tokens"))
 
 
-def _billed(model: str, tokens: int | None) -> dict[str, int | float]:
-    """A rerank's input tokens and their cost, each left out when it is not known, never zeroed."""
+def _billed(tokens: int | None, price: float | None, counted: str) -> dict[str, int | float]:
+    """The input tokens, as `counted`, and their cost at `price`: each left out unless known."""
     billed: dict[str, int | float] = {}
     if (tokens := _whole(tokens)) is not None:
-        billed["rag.rerank.input_tokens"] = tokens
-        if (price := RERANKER_PRICES.get(model)) is not None:
+        billed[counted] = tokens
+        if price is not None:
             billed["app.cost_usd"] = tokens * price
     return billed
 
@@ -569,7 +611,7 @@ def rerank(query: str, candidates: Sequence[Hit], scorer: Scorer) -> Retrieval:
         scores = [float(score) for score in answered]
         scored = [replace(hit, score=s) for hit, s in zip(candidates, scores, strict=True)]
         ranked = sorted(scored, key=lambda hit: -hit.score)
-        billed = _billed(scorer.model, tokens)
+        billed = _billed(tokens, RERANKER_PRICES.get(scorer.model), "rag.rerank.input_tokens")
         span.set_attributes(
             {
                 "rag.rerank.scores": scores,
@@ -607,30 +649,24 @@ def hybrid(
     setup = {**_searched("hybrid", RERANK_CANDIDATES), **_embedding(embedder)}
     with telemetry.span(TRACER, "retrieve", "RETRIEVER", setup) as span:
         vectors, cost = _vectors(queries, embedder)
-        # A thread does not inherit the current span, so each query's thread is handed this one.
-        current = context.get_current()
         with ExitStack() as held, ThreadPoolExecutor(len(queries)) as pool:
             conns = _connected(held, pool, connect, len(queries))
             searched = bounded(conns[0], queries)
             snapshot = _leading(held, conns[0], export=len(searched) > 1)
             corpus_stats = statistics(conns[0])
 
+            # A thread does not inherit the current span, so each query's thread is handed this one.
+            @telemetry.handed
             def search(i: int) -> list[list[Scored]]:
-                token = context.attach(current)
-                try:
-                    with _joined(conns[i], snapshot) if i else nullcontext():
-                        return [
-                            dense(conns[i], vectors[i], query_index=i),
-                            bm25(conns[i], queries[i], corpus_stats, query_index=i),
-                        ]
-                finally:
-                    context.detach(token)
+                with _joined(conns[i], snapshot) if i else nullcontext():
+                    return [
+                        dense(conns[i], vectors[i], query_index=i),
+                        bm25(conns[i], queries[i], corpus_stats, query_index=i),
+                    ]
 
             searches = [pool.submit(search, i) for i in searched]
             fused = read(conns[0], fuse([ranked for s in searches for ranked in s.result()]))
-        span.set_attributes(_found(fused))
-        if len(versions := {hit.index_version for hit in fused}) == 1 and None not in versions:
-            span.set_attribute("rag.index.version", versions.pop())
+        span.set_attributes(_retrieved(fused))
     return Retrieval(fused, cost)
 
 
@@ -655,9 +691,7 @@ def lexical(
             bounded(conn, [query])
             _leading(held, conn, export=False)
             ranked = read(conn, bm25(conn, query, statistics(conn), query_index=0))
-        span.set_attributes(_found(ranked))
-        if len(versions := {hit.index_version for hit in ranked}) == 1 and None not in versions:
-            span.set_attribute("rag.index.version", versions.pop())
+        span.set_attributes(_retrieved(ranked))
     return Retrieval(ranked, 0.0)
 
 

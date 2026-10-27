@@ -5,13 +5,10 @@ queries, none for a question of one fact; it decomposes and never expands. A rep
 against both caps as it arrives, and a reply that passes loses the sub-queries that repeat.
 """
 
-import hashlib
-import json
 import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 from opentelemetry import trace
@@ -20,18 +17,21 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from app import telemetry
 from app.generation import (
+    PROMPTS,
     SPEND_LIMIT,
+    UNKNOWN,
     ProviderError,
     Usage,
     _undescribed,
     asked,
+    prompted,
     replied,
     said,
     wrapped,
 )
 
 TRACER = trace.get_tracer(__name__)
-PROMPT = Path(__file__).parent / "prompts" / "rewrite.txt"
+PROMPT = PROMPTS / "rewrite.txt"
 MAX_SUB_QUERIES = 3
 SUB_QUERY_CHARACTERS = 200
 MAX_OUTPUT_TOKENS = 1024
@@ -76,12 +76,13 @@ class Decomposed(BaseModel):
 
 
 SCHEMA = Decomposed.model_json_schema()
-SYSTEM = PROMPT.read_text(encoding="utf-8") + json.dumps(SCHEMA)
+REWRITE = prompted(PROMPT.stem, SCHEMA)
+SYSTEM = REWRITE.system
 RESPONSE_FORMAT = {
     "type": "json_schema",
     "json_schema": {"name": "sub_queries", "strict": True, "schema": SCHEMA},
 }
-PROMPT_ID = ("rewrite", hashlib.sha256(SYSTEM.encode()).hexdigest())
+PROMPT_ID = (REWRITE.name, REWRITE.version)
 
 
 def request_body(query: str) -> dict[str, Any]:
@@ -100,11 +101,14 @@ def request_body(query: str) -> dict[str, Any]:
 def kept(query: str, reply: Decomposed) -> tuple[str, ...]:
     """`reply`'s sub-queries less each that repeats `query` or an earlier one, which is kept.
 
-    One holding a NUL is dropped too: Postgres text cannot store it, so its search would fail.
+    One holding a NUL is dropped too, flagging the current span: Postgres text cannot store it, so
+    its search would fail.
     """
     seen, chosen = {_folded(query)}, []
     for sub_query in reply.sub_queries:
-        if "\x00" not in sub_query and (folded := _folded(sub_query)) not in seen:
+        if "\x00" in sub_query:
+            telemetry.flag()
+        elif (folded := _folded(sub_query)) not in seen:
             seen.add(folded)
             chosen.append(sub_query)
     return tuple(chosen)
@@ -150,7 +154,7 @@ def _called(query: str, provider: Callable[..., Any], body: dict[str, Any], span
             telemetry.failed(span, error, client=True)
         # A whole error response bills nothing; a call that never answered may have been billed.
         unbilled = error.status is not None
-        return Rewrite((), True, Usage() if unbilled else Usage(None, None, None, None))
+        return Rewrite((), True, Usage() if unbilled else UNKNOWN)
     span.set_attributes(telemetry.responded(*replied(response), spent))
     try:
         content, _ = said(response, truncated=RewriteTruncated())

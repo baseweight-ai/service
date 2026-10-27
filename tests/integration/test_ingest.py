@@ -1,8 +1,8 @@
 import hashlib
 import io
 import json
-import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import psycopg
 import pytest
@@ -12,11 +12,9 @@ from corpora.kilt.parse import parse
 from ingest.chunk import CHUNKER_VERSION, chunk_page
 from ingest.fetch import SUBSET, fetch
 from ingest.run_ingest import connect, run_ingest
-from tests.unit.test_boundaries import DATASET_NAMES
 from tests.unit.test_chunk import tokenize
 from tests.unit.test_select_questions import committed
 
-ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).parent / "fixtures" / "source.jsonl"
 PAGE_CAP = 5_787
 STAMP = {"Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT", "ETag": '"fixture-1"'}
@@ -156,12 +154,6 @@ def test_every_provenance_page_of_every_selected_question_is_kept(tmp_path):
         "distractor_pages": 5_054,
         "sha256": hashlib.sha256(subset).hexdigest(),
     }
-
-
-def test_fetch_names_no_dataset_or_corpus():
-    corpora = [p.parent.name for p in (ROOT / "corpora").glob("*/__init__.py")]
-    names = re.compile("|".join(DATASET_NAMES + corpora), re.IGNORECASE)
-    assert names.findall((ROOT / "ingest" / "fetch.py").read_text(encoding="utf-8")) == []
 
 
 @pytest.mark.parametrize("header", ["Content-Length", "Last-Modified", "ETag"])
@@ -330,6 +322,20 @@ def test_a_reingest_replaces_every_page_with_the_subset(ingested, tmp_path):
 
 
 @pytest.mark.db
+def test_a_subset_is_split_at_line_feeds_alone_as_fetch_split_its_source(ingested, tmp_path):
+    first, second, *_ = SOURCE.read_bytes().splitlines()
+    # fetch splits the source at line feeds alone, so a CR before one stays on its line, and a CR
+    # that JSON allows between tokens stays inside its record.
+    lines = [first + b"\r", second.replace(b"{", b"{\r", 1)]
+    subset = tmp_path / SUBSET
+    subset.write_bytes(b"".join(line + b"\n" for line in lines))
+    run_ingest(subset, parse, tokenize, gold={}, conn=ingested, replace=True)
+    stored = "SELECT DISTINCT source_doc_id, source_sha256 FROM chunks ORDER BY 1"
+    read = [(page_id(line), hashlib.sha256(line).hexdigest()) for line in lines]
+    assert ingested.execute(stored).fetchall() == read
+
+
+@pytest.mark.db
 def test_a_reingest_whose_write_fails_leaves_the_row_counts_unchanged(ingested, tmp_path):
     lines = SOURCE.read_bytes().splitlines()
     subset = tmp_path / SUBSET
@@ -344,5 +350,30 @@ def test_a_reingest_whose_write_fails_leaves_the_row_counts_unchanged(ingested, 
 
 def test_the_owner_url_is_connected_without_the_whitespace_around_it(monkeypatch):
     monkeypatch.setenv("OWNER_DATABASE_URL", "postgresql://owner@db/service\r\n")
-    monkeypatch.setattr(psycopg, "connect", lambda url, autocommit: url)
-    assert connect() == "postgresql://owner@db/service"
+    # A connection holding the URL it was given, which names where it reached as a real one does.
+    reached = SimpleNamespace(user="owner", host="db", port=5432, dbname="service")
+    monkeypatch.setattr(
+        psycopg, "connect", lambda url, autocommit: SimpleNamespace(url=url, info=reached)
+    )
+    assert connect().url == "postgresql://owner@db/service"
+
+
+# libpq's refusal of the first two quotes the password; the third, a byte the environment could not
+# decode, fails to encode before libpq sees it, with the whole URL among the error's arguments.
+UNPARSEABLE = [
+    "postgresql://owner:hunter2@[::1:5432/service",
+    "postgresql://owner:hunter2%zz@127.0.0.1:5432/service",
+    "postgresql://owner:hunter2\udce9@127.0.0.1:5432/service",
+]
+
+
+@pytest.mark.parametrize("url", UNPARSEABLE)
+def test_an_owner_url_libpq_cannot_parse_is_refused_without_showing_it(monkeypatch, url):
+    monkeypatch.setenv("OWNER_DATABASE_URL", url)
+    with pytest.raises(RuntimeError) as refused:
+        connect()
+    assert str(refused.value) == (
+        "OWNER_DATABASE_URL is not a connection string libpq can parse; its value is not shown,"
+        " since it can hold a password; see .env.example"
+    )
+    assert refused.value.__cause__ is refused.value.__context__ is None

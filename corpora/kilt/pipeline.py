@@ -8,6 +8,7 @@ as a share of STORAGE_LIMIT.
 import json
 import os
 import sys
+from collections.abc import Iterable
 from functools import partial
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from ingest.build_index import build_index, sample_query, sampled
 from ingest.build_index import report as index_report
 from ingest.embed import Embedder, floor, secured
 from ingest.fetch import SUBSET, fetch
-from ingest.run_ingest import MIB, connect, on_disk, pretrained, report, run_ingest
+from ingest.run_ingest import MIB, connect, on_disk, pretrained, report, run_ingest, search_indexes
 
 from .parse import parse
 from .select import OUT as QUESTIONS
@@ -50,26 +51,27 @@ def embedder() -> Embedder:
     return Embedder(secured("EMBEDDING_ENDPOINT", endpoint), EMBEDDING_MODEL, QUERY_PROMPT, key)
 
 
-def main(out: Path = OUT) -> None:
-    manifest = fetch(URL, PINNED_HEADERS, page_id, gold=set(_cited()), cap=CAP, out=out, seed=SEED)
+def main() -> None:
+    gold = set(_cited(_questions()))
+    manifest = fetch(URL, PINNED_HEADERS, page_id, gold=gold, cap=CAP, out=OUT, seed=SEED)
     print(
         f"wrote {manifest['gold_pages']} gold and {manifest['distractor_pages']} distractor pages"
-        f" to {out}, sha256 {manifest['sha256']}"
+        f" to {OUT}, sha256 {manifest['sha256']}"
     )
 
 
 def ingest(replace: bool = False) -> None:
-    gold = _cited()
+    gold = _cited(_questions())
     with connect() as conn:
         tokenize = pretrained(EMBEDDING_MODEL, EMBEDDING_REVISION)
         ingested = run_ingest(OUT / SUBSET, parse, tokenize, gold=gold, conn=conn, replace=replace)
-        size = on_disk(conn)
-    print(report(ingested, size, budget=BUDGET, limit=STORAGE_LIMIT))
+        size, indexed = on_disk(conn), search_indexes(conn)
+    print(report(ingested, size, indexed=indexed, budget=BUDGET, limit=STORAGE_LIMIT))
 
 
 def index() -> None:
-    question = json.loads(QUESTIONS.read_text(encoding="utf-8").splitlines()[0])
-    gold = {page["page_id"]: set(page["paragraph_ids"]) for page in question["provenance"]}
+    question = _questions()[0]
+    gold = _cited([question])
     hosted = embedder()
     floor(hosted.provider, hosted.model, FLOORS)
     with connect() as conn:
@@ -81,13 +83,22 @@ def index() -> None:
     print(sampled(sample, gold))
 
 
-def _cited() -> dict[str, set[int]]:
-    """Each page the committed question set cites as provenance, with the paragraph ids it cites."""
+def _questions() -> list[dict]:
+    """Every question in the committed question set, in the file's order.
+
+    The file is read line by line, which ends a line at a line feed alone: select.py writes U+0085,
+    U+2028 and U+2029 raw inside a question, and str.splitlines would end a line at each of them.
+    """
+    with QUESTIONS.open(encoding="utf-8") as lines:
+        return [json.loads(line) for line in lines]
+
+
+def _cited(questions: Iterable[dict]) -> dict[str, set[int]]:
+    """Each page `questions` cite as provenance, with the paragraph ids they cite."""
     cited: dict[str, set[int]] = {}
-    with QUESTIONS.open(encoding="utf-8") as f:
-        for line in f:
-            for page in json.loads(line)["provenance"]:
-                cited.setdefault(page["page_id"], set()).update(page["paragraph_ids"])
+    for question in questions:
+        for page in question["provenance"]:
+            cited.setdefault(page["page_id"], set()).update(page["paragraph_ids"])
     return cited
 
 

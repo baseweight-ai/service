@@ -38,9 +38,9 @@ class ListedOrigins:
 class BoundedBody:
     """Passes on at most `limit` bytes of a request's body, and refuses a longer one with 413.
 
-    A body declaring a longer length is refused before any of it is read, and one sent without a
-    length as soon as what has arrived passes the bound, so no request is held past it. The refusal
-    is raised where the route reads the body, and the route answers it with the envelope.
+    A longer declared length is refused before any of the body is read, and a body sent without a
+    length once what has arrived passes the bound, raised where the route reads it. Any answer that
+    starts before the body has been read to its end closes the connection, as the refusal does.
     """
 
     def __init__(self, app: ASGIApp, limit: int):
@@ -50,20 +50,32 @@ class BoundedBody:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        declared = Headers(scope=scope).get("content-length", "")
+        headers = Headers(scope=scope)
+        declared = headers.get("content-length", "")
         received = 0
+        # A body is unread until a message ends it, unless the request declares none.
+        unread = bool(LENGTH.fullmatch(declared)) and int(declared) > 0
+        unread = unread or "transfer-encoding" in headers
 
         async def bounded() -> Message:
-            nonlocal received
+            nonlocal received, unread
             if LENGTH.fullmatch(declared) and int(declared) > self.limit:
                 raise self._refusal()
             message = await receive()
             received += len(message.get("body", b""))
             if received > self.limit:
                 raise self._refusal()
+            unread = unread and message.get("more_body", False)
             return message
 
-        await self.app(scope, bounded, send)
+        async def closing(message: Message) -> None:
+            if message["type"] == "http.response.start" and unread:
+                answered = message.get("headers", [])
+                if not any(name.lower() == b"connection" for name, _ in answered):
+                    message = {**message, "headers": [*answered, (b"connection", b"close")]}
+            await send(message)
+
+        await self.app(scope, bounded, closing)
 
     def _refusal(self) -> HTTPException:
         """The 413 a body past the bound is answered with, closing the connection.

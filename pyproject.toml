@@ -35,8 +35,9 @@ select = ["E", "F", "I"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+strict_markers = true
 markers = [
-    "db: needs the migrated local Postgres at DATABASE_URL; make test deselects it",
+    "db: needs the migrated local Postgres through DATABASE_URL and OWNER_DATABASE_URL, and APP_DB_PASSWORD to migrate it; make test deselects it",
     "network: fetches from the network; make test deselects it",
     "paid: calls DeepInfra or Groq with the keys in the environment; needs Postgres",
 ]

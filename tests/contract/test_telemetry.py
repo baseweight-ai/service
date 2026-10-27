@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import psycopg
@@ -30,6 +31,8 @@ from tests.integration.test_generation import FORD, MILL, answering, reply, serv
 from tests.integration.test_index import INDEX_VERSION, Fake
 
 QUESTION = "Where did Larkmoor grow up?"
+# The modules a turn's spans come from, each opening them through a TRACER of its own.
+TRACED = (api, retrieval, rewrite, generation, verification)
 # Every chunk carries the index version the live wiring's fake embedder implies.
 FORDED = (11, "7", 0, 2, f"Larkmoor > History.\n{FORD}", INDEX_VERSION)
 MILLED = (12, "7", 2, 4, f"Larkmoor > Industry.\n{MILL}", INDEX_VERSION)
@@ -51,6 +54,8 @@ ROWS = {
 REWRITTEN = reply({"sub_queries": []}, GENERATOR, {"prompt_tokens": 450, "completion_tokens": 83})
 RERANKED = {"scores": [0.9, 0.4], "input_tokens": 300}
 LEAD = ((200, json.dumps(REWRITTEN).encode()), (200, json.dumps(RERANKED).encode()))
+# A rewrite that adds one sub-query, so that the turn searches twice.
+SPLIT = reply({"sub_queries": ["age of the ford"]}, GENERATOR, REWRITTEN["usage"])
 GENERATED = reply(
     {"answer": FORD, "claims": [{"text": FORD, "source_id": "c1"}]},
     GENERATOR,
@@ -124,6 +129,8 @@ class Database:
 
     def __init__(self):
         self.autocommit, self.row_factory = True, tuple_row
+        # A turn's searches read inside the transaction retrieval opens.
+        self.info = SimpleNamespace(transaction_status=psycopg.pq.TransactionStatus.INTRANS)
 
     def transaction(self):
         return contextlib.nullcontext()
@@ -155,7 +162,7 @@ def unset(monkeypatch):
     cleared(monkeypatch)
     monkeypatch.setattr(trace, "_TRACER_PROVIDER", None)
     monkeypatch.setattr(trace, "_TRACER_PROVIDER_SET_ONCE", Once())
-    for module in (api, retrieval, rewrite, generation, verification):
+    for module in TRACED:
         monkeypatch.setattr(module.TRACER, "_real_tracer", None)
 
 
@@ -181,7 +188,7 @@ def served(monkeypatch, **chat):
     cleared(monkeypatch)
     exporter = InMemorySpanExporter()
     tracing = telemetry.provider(SETTINGS.git_sha, SimpleSpanProcessor(exporter))
-    for module in (api, retrieval, rewrite, generation, verification):
+    for module in TRACED:
         monkeypatch.setattr(module, "TRACER", tracing.get_tracer(module.__name__))
     return chatted(monkeypatch, **chat), exporter.get_finished_spans()
 
@@ -370,7 +377,6 @@ def test_no_database_connection_is_open_while_a_turn_calls_another_service(monke
 def test_a_rewritten_turn_embeds_once_searches_each_query_fuses_once_and_reranks_the_question(
     monkeypatch,
 ):
-    split = reply({"sub_queries": ["age of the ford"]}, GENERATOR, REWRITTEN["usage"])
     embedded, seen, queries = [], [], Fake.queries
 
     def embedding(self, texts):
@@ -378,7 +384,7 @@ def test_a_rewritten_turn_embeds_once_searches_each_query_fuses_once_and_reranks
         return queries(self, texts)
 
     monkeypatch.setattr(Fake, "queries", embedding)
-    answers = ((200, json.dumps(split).encode()), *ANSWERS[1:])
+    answers = ((200, json.dumps(SPLIT).encode()), *ANSWERS[1:])
     response, spans = served(monkeypatch, respond=answering(*answers, seen=seen))
     assert response.status_code == 200, response.text
     # One embedding request for both queries, both arms for each under its index, one fusion, and
@@ -435,9 +441,8 @@ def test_a_lock_refused_to_a_sub_querys_connection_fails_the_served_turn_as_inte
                 raise psycopg.errors.LockNotAvailable('could not obtain lock on relation "chunks"')
             return super().execute(statement, params)
 
-    split = reply({"sub_queries": ["age of the ford"]}, GENERATOR, REWRITTEN["usage"])
     seen = []
-    respond = answering((200, json.dumps(split).encode()), seen=seen)
+    respond = answering((200, json.dumps(SPLIT).encode()), seen=seen)
     response, spans = served(monkeypatch, respond=respond, database=Queued)
     # Neither the request nor a provider failed: the service's own index is changing beneath it.
     enveloped(response, 500, "internal")
@@ -683,6 +688,61 @@ def test_a_client_span_records_the_status_of_the_error_response_that_failed_it(
     assert "http.response.status_code" not in by_name["chat.turn"].attributes
 
 
+# The attribute the Collector keeps every trace by that holds a span with it true.
+FLAG = "app.guard.flagged"
+COLLECTOR = Path(__file__).resolve().parents[2] / "ops" / "otel-collector.yaml"
+NUL = reply({"sub_queries": ["age of the\x00 ford"]}, GENERATOR, REWRITTEN["usage"])
+REPEAT = reply({"sub_queries": [QUESTION]}, GENERATOR, REWRITTEN["usage"])
+# 17 claims, one past the cap; then a reply whose answer fails another check of the same schema.
+CLAIMS = [{"text": FORD, "source_id": "c1"}]
+CAPPED = reply({"answer": FORD, "claims": CLAIMS * 17}, GENERATOR, GENERATED["usage"])
+WORDLESS = reply({"answer": "...", "claims": CLAIMS}, GENERATOR, GENERATED["usage"])
+LIMITED = (429, json.dumps({"error": {"message": SECRET}}).encode())
+
+
+def ok(completion):
+    """The provider's 200 carrying `completion`."""
+    return 200, json.dumps(completion).encode()
+
+
+# Each turn: the search terms counted, if not the usual, the provider's answers, the turn's status
+# and the spans flagged.
+GUARDED = {
+    "nothing refused": (None, ANSWERS, 200, ()),
+    "the question past the term cap": ([(33,)], ANSWERS, 400, ("retrieve",)),
+    "a sub-query past the term cap": ([(2,), (33,)], (ok(SPLIT), *ANSWERS[1:]), 200, ("retrieve",)),
+    "a sub-query holding a nul": (None, (ok(NUL), *ANSWERS[1:]), 200, ("query.rewrite",)),
+    "a sub-query repeating the question": (None, (ok(REPEAT), *ANSWERS[1:]), 200, ()),
+    "a reply past the claim cap": (None, (*LEAD, ok(CAPPED), *ANSWERS[2:]), 200, ("generate",)),
+    "a reply with no word": (None, (*LEAD, ok(WORDLESS), *ANSWERS[2:]), 200, ()),
+    "the rewrite's rate limit": (None, (LIMITED,), 429, ("query.rewrite",)),
+    "the reranker's rate limit": (None, (LEAD[0], LIMITED), 429, ("rerank",)),
+    "the generator's rate limit": (None, (*LEAD, LIMITED), 429, ("generate",)),
+    "the judge's rate limit": (None, (*ANSWERS[:3], LIMITED), 429, ("judge",)),
+    "the generator's server error": (None, (*LEAD, *FAILING), 502, ()),
+}
+
+
+@pytest.mark.parametrize(("terms", "answers", "status", "flagged"), GUARDED.values(), ids=GUARDED)
+def test_a_guard_that_refuses_flags_the_span_it_refused_in_and_nothing_else_flags_one(
+    monkeypatch, terms, answers, status, flagged
+):
+    if terms is not None:
+        monkeypatch.setitem(ROWS, retrieval.TERMS, terms)
+    response, spans = served(monkeypatch, answers=answers)
+    assert response.status_code == status
+    flags = [(span.name, span.attributes[FLAG]) for span in spans if FLAG in span.attributes]
+    # True as a boolean, the one value the Collector's policy matches.
+    assert sorted(flags) == [(name, True) for name in flagged]
+    assert all(value is True for _, value in flags)
+
+
+def test_the_flag_is_the_attribute_the_collectors_guard_policy_keeps_a_trace_by():
+    policies = COLLECTOR.read_text().split("      - name: ")
+    [guarded] = [policy for policy in policies if policy.startswith("guard-flagged\n")]
+    assert f"key: {FLAG}\n" in guarded and "value: true\n" in guarded
+
+
 def test_no_question_or_answer_is_recorded_unless_capture_is_opted_into(monkeypatch):
     _, spans = served(monkeypatch)
     for span in spans:
@@ -770,6 +830,46 @@ def test_install_refuses_a_process_whose_tracer_provider_was_set_before_it(monke
     trace.set_tracer_provider(trace.NoOpTracerProvider())
     with pytest.raises(RuntimeError, match="set before"):
         telemetry.install(SETTINGS.git_sha)
+
+
+@pytest.mark.parametrize(
+    "variable", ["OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS"]
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        # The SDK's parse logs the first two, refused for the colon and the quote; it decodes the
+        # third's %0A into the header, which its transport refuses and logs at every export.
+        "Authorization: Basic fake-secret",
+        'Authorization=Basic "fake-secret"',
+        "Authorization=Basic%20fake-secret%0Aagain",
+    ],
+)
+def test_install_refuses_exporter_headers_the_sdk_would_log_before_it_reads_them(
+    monkeypatch, caplog, variable, value
+):
+    unset(monkeypatch)
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(RuntimeError) as refused:
+        telemetry.install(SETTINGS.git_sha)
+    assert str(refused.value) == (
+        f"{variable} holds a header the OpenTelemetry exporter would log, secret and all, rather"
+        " than send; its value is not shown; see .env.example"
+    )
+    assert refused.value.__cause__ is refused.value.__context__ is None
+    assert "fake-secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["Authorization=Basic%20ZmFrZQ%3D%3D", "Authorization=Basic ZmFrZQ==, x-langfuse-ingestion=4"],
+)
+def test_install_accepts_exporter_headers_the_sdk_sends_as_written(monkeypatch, caplog, value):
+    unset(monkeypatch)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", value)
+    telemetry.install(SETTINGS.git_sha)
+    trace.get_tracer_provider().shutdown()
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
 
 
 def test_install_exports_a_turn_over_otlp_through_each_module_s_own_tracer(monkeypatch):

@@ -1,4 +1,5 @@
 import contextlib
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from corpora.kilt import PINNED_HEADERS, URL, page_id, pipeline
 from ingest.build_index import Built, Sample
 from ingest.fetch import fetch
 from ingest.run_ingest import Ingested
-from tests.integration.test_generation import answering, recording, serving
+from tests.integration.test_generation import answering, put, recording, serving
 from tests.unit.test_embed import embedded
 from tests.unit.test_select_questions import committed
 
@@ -38,6 +39,18 @@ def example(path=ROOT / ".env.example"):
         if name:
             values[name] = plain["value"]
     return values
+
+
+@pytest.mark.parametrize("separator", ["\x85", " ", " "])
+def test_a_question_holding_a_line_separator_is_read_whole(monkeypatch, tmp_path, separator):
+    # select.py writes each question as JSON with ensure_ascii=False, which leaves these three raw
+    # inside a question, and str.splitlines ends a line at each of them.
+    questions = [{"kilt_id": "1", "question": f"Where{separator}is it?"}, {"kilt_id": "2"}]
+    written = tmp_path / "questions.jsonl"
+    lines = "".join(json.dumps(q, ensure_ascii=False) + "\n" for q in questions)
+    written.write_text(lines, encoding="utf-8")
+    monkeypatch.setattr(pipeline, "QUESTIONS", written)
+    assert pipeline._questions() == questions
 
 
 def test_the_committed_caller_passes_the_recorded_cap_seed_and_page_set(monkeypatch):
@@ -135,10 +148,7 @@ def test_an_endpoint_that_is_not_https_is_refused_before_a_request_holds_the_key
 @pytest.mark.parametrize("written", [None, "", "  ", "\n"])
 def test_the_embedder_is_refused_when_its_endpoint_is_empty_or_unset(monkeypatch, written):
     monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
-    if written is None:
-        monkeypatch.delenv("EMBEDDING_ENDPOINT", raising=False)
-    else:
-        monkeypatch.setenv("EMBEDDING_ENDPOINT", written)
+    put(monkeypatch, "EMBEDDING_ENDPOINT", written)
     with pytest.raises(RuntimeError) as refused:
         pipeline.embedder()
     assert str(refused.value) == "EMBEDDING_ENDPOINT is empty or not set; see .env.example"
@@ -149,10 +159,7 @@ def test_the_embedder_is_refused_when_its_key_is_empty_or_unset(monkeypatch, wri
     monkeypatch.setenv("EMBEDDING_ENDPOINT", "https://embeddings.invalid/v1/openai/embeddings")
     # The key's former variable is not read in its place, so a stale environment is refused.
     monkeypatch.setenv("DEEPINFRA_API_KEY", "stale-key")
-    if written is None:
-        monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
-    else:
-        monkeypatch.setenv("EMBEDDING_API_KEY", written)
+    put(monkeypatch, "EMBEDDING_API_KEY", written)
     with pytest.raises(RuntimeError) as refused:
         pipeline.embedder()
     assert str(refused.value) == "EMBEDDING_API_KEY is empty or not set; see .env.example"
@@ -163,10 +170,7 @@ def test_the_embedder_names_its_endpoint_and_key_in_one_refusal_when_both_are_mi
     monkeypatch, written
 ):
     for name in ("EMBEDDING_ENDPOINT", "EMBEDDING_API_KEY"):
-        if written is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, written)
+        put(monkeypatch, name, written)
     with pytest.raises(RuntimeError) as refused:
         pipeline.embedder()
     # Both at once, so setting the first does not only uncover the second.
@@ -230,8 +234,17 @@ def test_the_build_report_prints_before_the_sample_query_can_fail(monkeypatch, c
     assert "embedded 3 chunks, 30 tokens as the provider counted them" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("searched", "said"),
+    [
+        (0, "That size excludes embeddings and search indexes, which are not built yet"),
+        # 3 MiB is 3,145,728 bytes, 3.0 MiB to one place.
+        (3 << 20, "That size includes 3.0 MiB of search indexes an earlier build left in place"),
+    ],
+    ids=["none-built", "left-by-a-build"],
+)
 def test_make_ingest_reports_the_tables_against_sixty_percent_of_the_512_mib_limit(
-    monkeypatch, capsys
+    monkeypatch, capsys, searched, said
 ):
     ingested = Ingested(gold_pages=1, distractor_pages=2, gold_paragraphs=1, tokens=[5, 7])
     monkeypatch.setattr(pipeline, "connect", lambda: contextlib.nullcontext(None))
@@ -239,13 +252,16 @@ def test_make_ingest_reports_the_tables_against_sixty_percent_of_the_512_mib_lim
     recorder = create_autospec(pipeline.run_ingest, return_value=ingested)
     monkeypatch.setattr(pipeline, "run_ingest", recorder)
     monkeypatch.setattr(pipeline, "on_disk", lambda conn: 256 << 20)
+    monkeypatch.setattr(pipeline, "search_indexes", lambda conn: searched)
     pipeline.ingest()
+    printed = capsys.readouterr().out
     # 512 MiB is 536,870,912 bytes, and 60% of it 536,870,912 × 3 // 5 = 322,122,547 bytes,
     # 307.2 MiB. 256 MiB is 268,435,456 bytes: 268,435,456 / 322,122,547 = 0.8333, so 83.3%.
     assert (
         "documents + chunks on disk: 256.0 MiB, 83.3% of the 307.2 MiB budget for the index,"
         " which is 60% of the 512 MiB storage limit"
-    ) in capsys.readouterr().out
+    ) in printed
+    assert said in printed
 
 
 def test_make_index_reports_the_index_against_sixty_percent_of_the_512_mib_limit(

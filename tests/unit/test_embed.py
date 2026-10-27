@@ -1,21 +1,24 @@
 """The hosted embedder: what it sends and accepts back, where its key may go, and how it fails."""
 
+import contextlib
 import http.client
 import io
 import json
 import math
-import threading
 import traceback
+import urllib.request
 
 import numpy as np
 import pytest
 from opentelemetry.trace import SpanKind, StatusCode
 
+from app import generation, retrieval
 from app.retrieval import hybrid
+from corpora.kilt.pipeline import embedder
 from ingest import embed
 from ingest.embed import Embedder, EmbeddingFailed, secured
 from tests.contract.test_limits import flooding
-from tests.integration.test_generation import answering, cut_off, serving
+from tests.integration.test_generation import answering, cut_off, redirecting, serving, stalled
 from tests.unit.test_rrf import capture
 
 PROMPT = "Instruct: find it\nQuery:"
@@ -73,6 +76,26 @@ def test_queries_go_in_one_request_behind_the_prompt_and_come_back_in_their_orde
     assert vectors.tolist() == [pytest.approx([0.6, 0.8]), pytest.approx([0.0, 1.0])]
     # The tokens are the 7 the one request's reply counted.
     assert tokens == 7
+
+
+@pytest.mark.parametrize("scale", [1e200, 1e-200], ids=["squares-overflow", "squares-underflow"])
+def test_a_vector_too_large_or_too_small_to_square_is_still_scaled_to_unit_length(scale):
+    # [3, 4] is 5 long, so [0.6, 0.8] at any scale. At 1e200 its squares, 9e400 and 1.6e401, pass a
+    # double's largest, about 1.8e308; at 1e-200 they fall below its smallest, about 4.9e-324.
+    with serving(answering(embedded([3 * scale, 4 * scale]))) as url:
+        vectors, _ = hosted(url).queries(["where is it?"])
+    assert vectors.tolist() == [pytest.approx([0.6, 0.8])]
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[" * 20_000], ids=["not-json", "nested"])
+def test_a_reply_the_json_decoder_cannot_read_fails_as_a_value_error_whatever_stops_it(body):
+    # Nested 20,000 deep, the decoder raises RecursionError, which a fault of the service's own
+    # would raise too; a reply it cannot read is the provider's, and fails as one that is not JSON.
+    with serving(answering((200, body), (200, body))) as url:
+        with pytest.raises(ValueError):
+            hosted(url).queries(["where is it?"])
+        with pytest.raises(ValueError):
+            retrieval.Reranker(url, "test-key")("where is it?", ["Larkmoor."])
 
 
 def test_the_provider_is_the_endpoints_host():
@@ -182,6 +205,9 @@ def test_one_document_waits_as_long_as_a_batch_of_documents(monkeypatch):
         (embedded([1, 0], [math.inf, 1]), "finite", "not_finite"),
         (embedded([1, 0], [1]), "shape", "wrong_shape"),
         (embedded([1, 0], ["a", "b"]), "shape", "wrong_shape"),
+        (embedded([1, 0], ["0.6", 0.8]), "shape", "wrong_shape"),
+        (embedded([1, 0], [True, 0]), "shape", "wrong_shape"),
+        (embedded([1, 0], [10**400, 1]), "shape", "wrong_shape"),
     ],
     ids=[
         "one-missing",
@@ -193,6 +219,9 @@ def test_one_document_waits_as_long_as_a_batch_of_documents(monkeypatch):
         "inf",
         "ragged",
         "not-numbers",
+        "a-numeric-string",
+        "a-boolean",
+        "too-large-for-a-double",
     ],
 )
 def test_a_reply_that_does_not_answer_each_input_with_a_direction_is_refused(reply, message, check):
@@ -238,24 +267,11 @@ def test_an_error_status_is_raised_with_the_start_of_its_body():
 # urllib follows a POST only on 301, 302 and 303; a 307 or 308 it refuses itself, proving nothing.
 @pytest.mark.parametrize("status", [301, 302, 303])
 def test_a_redirect_is_not_followed_so_the_key_reaches_no_other_host(status):
-    forwarded = []
-
-    def elsewhere(handler):
-        forwarded.append(handler.headers.get("Authorization"))
-        handler.send_response(200)
-        handler.end_headers()
-        handler.wfile.write(embedded([1, 0])[1])
-
-    with serving(elsewhere) as target:
-
-        def redirect(handler):
-            handler.rfile.read(int(handler.headers["Content-Length"]))
-            handler.send_response(status)
-            handler.send_header("Location", f"{target}/v1/openai/embeddings")
-            handler.end_headers()
-
-        with serving(redirect) as url, pytest.raises(EmbeddingFailed, match=f"answered {status}"):
-            hosted(url).query("where is it?")
+    with (
+        redirecting(status, "/v1/openai/embeddings", embedded([1, 0])[1]) as (url, forwarded),
+        pytest.raises(EmbeddingFailed, match=f"answered {status}"),
+    ):
+        hosted(url).query("where is it?")
     assert forwarded == []
 
 
@@ -327,18 +343,8 @@ def test_a_failed_query_embedding_records_its_cause_on_a_span_of_its_own(monkeyp
 def test_a_query_embedding_that_times_out_records_its_type_and_how_long_it_waited(monkeypatch):
     monkeypatch.setattr(embed, "QUERY_TIMEOUT_S", 0.1)
     exporter = capture(monkeypatch)
-    answer = threading.Event()
-
-    def stall(handler):
-        handler.rfile.read(int(handler.headers["Content-Length"]))
-        answer.wait(10)
-
-    with serving(stall) as url:
-        try:
-            with pytest.raises(TimeoutError):
-                retrieving(url)
-        finally:
-            answer.set()
+    with stalled() as url, pytest.raises(TimeoutError):
+        retrieving(url)
     span = {span.name: span for span in exporter.get_finished_spans()}["embed"]
     # No status line came within the 0.1 s timeout, so the span lasted at least 100,000,000 ns.
     assert span.attributes["error.type"] == "TimeoutError"
@@ -416,6 +422,143 @@ def test_plain_http_to_loopback_is_refused_while_an_environment_proxy_would_carr
         secured("LLM_BASE_URL", "http://127.0.0.1:9/v1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     assert secured("LLM_BASE_URL", "http://127.0.0.1:9/v1") == "http://127.0.0.1:9/v1"
+
+
+KEYS = ("embedding-key", "llm-key", "reranker-key")
+
+
+def configured(monkeypatch, url):
+    """Every client's variables, set to reach `url`, each client with a key of its own."""
+    variables = {
+        "EMBEDDING_ENDPOINT": f"{url}/v1/openai/embeddings",
+        "EMBEDDING_API_KEY": KEYS[0],
+        "LLM_BASE_URL": f"{url}/v1",
+        "LLM_API_KEY": KEYS[1],
+        "LLM_MODEL": "served/generator",
+        "RERANKER_BASE_URL": f"{url}/v1/inference",
+        "RERANKER_API_KEY": KEYS[2],
+    }
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+
+def echoing(cut_into=None, missing=0, chunked=None):
+    """A responder answering 401 with a body that echoes the request's Authorization header.
+
+    `cut_into` ends the 2,000 bytes an error quotes that far into the key; `missing` declares that
+    many bytes more than are sent; `chunked` sends one whole chunk and then one that breaks off, or,
+    "unframed", the body bare, so that http.client reads its first line for a chunk's size.
+    """
+
+    def respond(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        padding = 0 if cut_into is None else 2_000 - len("Bearer ") - cut_into
+        body = b"x" * padding + handler.headers["Authorization"].encode()
+        handler.send_response(401)
+        if chunked:
+            handler.send_header("Transfer-Encoding", "chunked")
+            sent = body if chunked == "unframed" else b"%x\r\n%s\r\nff\r\nx" % (len(body), body)
+        else:
+            handler.send_header("Content-Length", str(len(body) + missing))
+            sent = body
+        handler.end_headers()
+        handler.wfile.write(sent)
+
+    return respond
+
+
+def shown(error):
+    """All `error` holds: its traceback and the arguments of every error linked to it.
+
+    Both links are followed, since a cause keeps a context out of the traceback but not off the
+    error, which still holds it.
+    """
+    text, pending, visited = "".join(traceback.format_exception(error)), [error], set()
+    while pending:
+        if id(held := pending.pop()) not in visited:
+            visited.add(id(held))
+            text += repr(held.args)
+            pending += [linked for linked in (held.__cause__, held.__context__) if linked]
+    return text
+
+
+# Each client the environment configures, as the service builds it, and one call of it.
+CLIENTS = [
+    (embedder, lambda client: client.queries(["where is it?"])),
+    (generation.OpenAICompatible.from_env, lambda client: client({"max_completion_tokens": 1})),
+    (retrieval.Reranker.from_env, lambda client: client("where is it?", ["Larkmoor."])),
+]
+
+
+@pytest.mark.parametrize("no_proxy", ["127.0.0.1,::1", "127.0.0.1,[::1]"])
+@pytest.mark.parametrize(
+    "target", ["http://[::1]:9", "http://127.0.0.1:9", "http://user:pw@127.0.0.1:9"]
+)
+def test_a_client_is_refused_a_loopback_url_that_urllib_would_send_through_the_proxy(
+    monkeypatch, target, no_proxy
+):
+    proxied = []
+    with serving(answering(*[(502, b"")] * len(CLIENTS), seen=proxied)) as proxy:
+        unproxied(monkeypatch)
+        monkeypatch.setenv("http_proxy", proxy)
+        monkeypatch.setenv("no_proxy", no_proxy)
+        # The opener a process started with this environment builds as it imports the clients.
+        opener = urllib.request.build_opener(embed.Unredirected)
+        for module in (embed, generation, retrieval):
+            monkeypatch.setattr(module, "OPENER", opener)
+        configured(monkeypatch, target)
+        for build, call in CLIENTS:
+            try:
+                client = build()
+            except RuntimeError:
+                continue
+            # A client let through may fail at its target; what counts is that no proxy saw it.
+            with contextlib.suppress(Exception):
+                call(client)
+    assert proxied == []
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        echoing(),
+        echoing(cut_into=4),
+        echoing(missing=100),
+        echoing(chunked="broken"),
+        echoing(chunked="unframed"),
+    ],
+    ids=["whole", "cut by the quote", "broken off", "chunked, broken off", "chunked, unframed"],
+)
+def test_no_error_shows_any_of_a_key_that_a_providers_error_body_echoes(monkeypatch, echo):
+    unproxied(monkeypatch)
+    with serving(echo) as url:
+        configured(monkeypatch, url)
+        for build, call in CLIENTS:
+            # Each client fails in its own type, a body that broke off as IncompleteRead.
+            with pytest.raises(Exception) as failed:
+                call(build())
+            assert all(f"Bearer {key[0]}" not in shown(failed.value) for key in KEYS)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:hunter2@api.deepinfra.com/v1/openai/embeddings",
+        "https://:hunter2@api.groq.com/openai/v1",
+        "https://hunter2@api.deepinfra.com/v1/inference",
+        "http://user:hunter2@127.0.0.1:9/v1",
+        # A host urlsplit cannot parse, which urllib would still send to.
+        "https://user:hunter2@[::1/v1",
+    ],
+)
+def test_a_url_holding_a_user_name_or_password_is_refused_without_showing_it(monkeypatch, url):
+    unproxied(monkeypatch)
+    with pytest.raises(RuntimeError) as refused:
+        secured("EMBEDDING_ENDPOINT", url)
+    assert str(refused.value) == (
+        "EMBEDDING_ENDPOINT holds a user name or password, which errors that quote the URL would"
+        " show; see .env.example"
+    )
 
 
 def test_a_plain_http_url_whose_host_does_not_parse_is_refused_not_crashed():

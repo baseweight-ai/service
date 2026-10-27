@@ -21,16 +21,22 @@ class Body(BaseModel):
     model_config = ConfigDict(json_schema_extra=_undescribed)
 
 
-class ChatRequest(Body):
-    """A question, and how many retrieved chunks the prompt takes; nothing else, and no coercion.
-
-    The query's length is also what bounds its BM25 terms, so it is checked before any stage runs.
-    """
+class Question(Body):
+    """A query and an optional session id; no other key, and no coercion."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     query: str = Field(min_length=1, max_length=QUERY_CHARACTERS, pattern=NO_NUL)
     session_id: str | None = Field(default=None, max_length=SESSION_ID_CHARACTERS)
+
+
+class ChatRequest(Question):
+    """A question, and how many retrieved chunks the prompt takes.
+
+    The query's length bounds its characters and not its BM25 terms, which retrieval caps once it
+    has counted them, after the rewrite and the query's embedding are paid for.
+    """
+
     top_k: int | None = Field(default=None, ge=1, le=PROMPT_CHUNKS)
 
 
@@ -66,20 +72,17 @@ class ChatResponse(Body):
     index_version: str
     usage: Usage
     latency_ms: int
-    # What the daily cap charged the turn, an unreported cost at its most; null with no bound.
+    # What the daily cap charged the turn, an unreported cost at its most. The service always
+    # sets it, though the published schema leaves it nullable.
     charged_usd: float | None = None
 
 
-class CompareRequest(Body):
-    """A question for each rung of the ladder to answer; nothing else, and no coercion.
+class CompareRequest(Question):
+    """A question for each rung of the ladder to answer.
 
-    Every rung passes its top 8 to the generator, as the eval's rungs do, so no `top_k` is taken.
+    Every rung that searches passes its top 8 to the generator, as the eval's rungs do, and
+    closed_book passes none, so no `top_k` is taken.
     """
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    query: str = Field(min_length=1, max_length=QUERY_CHARACTERS, pattern=NO_NUL)
-    session_id: str | None = Field(default=None, max_length=SESSION_ID_CHARACTERS)
 
 
 class Health(Body):
@@ -159,7 +162,8 @@ class Rung(Body):
     latency_ms: int
     usage: Usage
     error: Error | None
-    # What the daily cap charged the rung, a failed one too; null with no bound.
+    # What the daily cap charged the rung, a failed one too. The service always sets it, though
+    # the published schema leaves it nullable.
     charged_usd: float | None = None
 
 

@@ -104,11 +104,19 @@ def test_usage_counts_the_language_model_tokens_and_every_calls_cost_an_unknown_
 def test_the_response_names_the_model_that_answered_the_index_and_the_latency():
     body = chat(Service(model="openai/gpt-oss-120b-served"))
     assert (body["model"], body["index_version"]) == ("openai/gpt-oss-120b-served", "v1")
-    # The fake clock reads 1.0 s at the start of the turn and 1.25 s at the end.
-    assert body["latency_ms"] == 250
+    # The turn's stages take 1.875 s by the fake clock.
+    assert body["latency_ms"] == 1875
     body = chat(Service(model=None))
     assert "model" in body
     assert body["model"] is None
+
+
+def test_the_latency_runs_from_before_the_first_stage_of_the_turn_to_after_its_last():
+    # By the fake clock the rewrite, retrieval, generation and judging take
+    # 0.125 + 0.5 + 1.0 + 0.25 = 1.875 s.
+    assert chat(Service())["latency_ms"] == 1875
+    # A generation two seconds slower makes the turn two seconds slower: 1.875 + 2 = 3.875 s.
+    assert chat(Service(took={**Service.took, "generate": 3.0}))["latency_ms"] == 3875
 
 
 def test_the_prompt_takes_the_fused_ranking_in_order():
@@ -129,8 +137,7 @@ def test_trace_id_is_null_while_nothing_records_and_the_turns_trace_once_somethi
     monkeypatch,
 ):
     assert chat(Service())["trace_id"] is None
-    exporter = capture(monkeypatch)
-    monkeypatch.setattr(api, "TRACER", retrieval.TRACER)
+    exporter = capture(monkeypatch, api)
     trace_id = chat(Service())["trace_id"]
     [turn] = exporter.get_finished_spans()
     assert turn.name == "chat.turn"

@@ -1,11 +1,12 @@
 """The service's own limits: stage ceilings worked by hand, the daily cap, and a request's tab."""
 
 import math
+from collections import deque
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from app import generation, rewrite, verification
+from app import budget, generation, rewrite, verification
 from app.budget import Ceilings, DailyCap, Exhausted, Limited, Limiter, Tab, completion
 from app.citations import Citation, labelled
 from app.generation import GenerationFailed, ProviderError, Usage
@@ -14,6 +15,7 @@ from app.retrieval import RERANKER_MODEL, Hit
 GENERATOR, JUDGE, EMBEDDER = "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "Qwen/Qwen3-Embedding-0.6B"
 CEILINGS = Ceilings(GENERATOR, JUDGE, EMBEDDER, RERANKER_MODEL, query_prompt="Query: ")
 PACIFIC = timezone(timedelta(hours=-7))
+NOON = datetime(2026, 10, 20, 12, tzinfo=UTC)
 
 
 def hit(text):
@@ -33,7 +35,7 @@ class Clock:
 
 def tabbed(usd=1.0):
     """A request's tab, and the day's cap of `usd` that its stages are held against."""
-    cap = DailyCap(usd, Clock(datetime(2026, 10, 20, 12, tzinfo=UTC)))
+    cap = DailyCap(usd, Clock(NOON))
     return Tab(cap), cap
 
 
@@ -100,7 +102,7 @@ def test_each_role_whose_model_has_no_price_refuses_the_start_by_its_name(role):
 
 
 def test_the_cap_admits_while_the_days_charges_are_under_it_and_refuses_once_they_reach_it():
-    cap = DailyCap(0.25, Clock(datetime(2026, 10, 20, 12, tzinfo=UTC)))
+    cap = DailyCap(0.25, Clock(NOON))
     cap.admit()
     cap.charge(0.125)
     cap.admit()
@@ -285,6 +287,64 @@ def test_a_client_none_of_whose_admissions_is_still_in_the_hour_is_forgotten():
     limiter.admit("another")
     # Each of the hundred left its hour at 3,600 s, so only the client admitted then is kept.
     assert list(limiter._admitted) == ["another"]
+
+
+def test_an_admission_reads_its_own_clients_history_and_the_longest_idle_clients_alone(
+    monkeypatch,
+):
+    read = []
+
+    class Watched(deque):
+        """A client's admissions, noting each read of one of them."""
+
+        def __getitem__(self, at):
+            read.append(id(self))
+            return super().__getitem__(at)
+
+    monkeypatch.setattr(budget, "deque", Watched)
+    clock = Clock(0.0)
+    limiter = Limiter(2, 3600.0, clock)
+    for n in range(100):
+        clock.now = float(n)
+        limiter.admit(f"client {n}")
+    read.clear()
+    clock.now = 100.0
+    limiter.admit("client 50")
+    # Every client is still in its hour, so beside its own history the admission reads only the
+    # newest admission of the client admitted longest ago, which shows that none has left it.
+    held = limiter._admitted
+    assert read == [id(held["client 0"]), id(held["client 50"])]
+
+
+def test_a_limit_of_zero_refuses_every_request_with_the_whole_window_to_wait():
+    limiter = Limiter(0, 3600.0, Clock(0.0))
+    with pytest.raises(Limited) as refused:
+        limiter.admit("a")
+    assert refused.value.retry_after == 3600
+    # A refusal is not an admission, so nothing is kept for the client.
+    assert list(limiter._admitted) == []
+
+
+@pytest.mark.parametrize("usd", [math.nan, math.inf, -math.inf], ids=["nan", "inf", "-inf"])
+def test_a_stage_whose_ceiling_is_not_finite_is_refused_as_one_with_none_is(usd):
+    tab, cap = tabbed(0.15)
+    with pytest.raises(Exhausted):
+        with tab.stage(usd):
+            pass
+    # Nothing is held or charged, and the day still admits.
+    assert (tab.usd, cap.spent()) == (0.0, 0.0)
+    cap.admit()
+
+
+@pytest.mark.parametrize(
+    "cost", [math.nan, math.inf, -math.inf, -0.01], ids=["nan", "inf", "-inf", "negative"]
+)
+def test_a_stage_reporting_a_cost_not_finite_or_below_zero_is_charged_its_ceiling(cost):
+    tab, cap = tabbed()
+    with tab.stage(0.02) as paid:
+        paid(cost)
+    # As a stage that reports no cost is: its ceiling of $0.02.
+    assert (tab.usd, cap.spent()) == (0.02, 0.02)
 
 
 def test_a_refused_request_is_not_counted_so_asking_again_does_not_lengthen_the_wait():

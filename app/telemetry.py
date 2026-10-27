@@ -8,17 +8,20 @@ an error response's status. A question or answer is recorded only on opt-in, on 
 import json
 import os
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from http.client import HTTP_PORT, HTTPS_PORT
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from opentelemetry import trace
+from opentelemetry import context, trace
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer
+
+# The SDK's own patterns, so the check refuses exactly the entries its parse would log.
+from opentelemetry.util.re import _DELIMITER_PATTERN, _LIBERAL_HEADER_PATTERN, parse_env_headers
 
 if TYPE_CHECKING:
     from app.generation import Usage
@@ -29,6 +32,10 @@ CAPTURE = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
 PROVIDERS = {"api.groq.com": "groq"}
 PARAMETERS = ("max_completion_tokens", "temperature", "reasoning_effort")
 EXPORT_TIMEOUT_S = 10.0
+# The exporter reads its headers from the first of these that is set.
+HEADER_VARIABLES = ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS")
+# True on a span where a guard refused; the Collector keeps every trace holding such a span.
+FLAGGED = "app.guard.flagged"
 
 
 def located(error: BaseException) -> str:
@@ -45,17 +52,29 @@ def located(error: BaseException) -> str:
     return "\n".join(lines)
 
 
+def flag(span: Span | None = None) -> None:
+    """Mark `span`, or the current span, as one where a guard refused.
+
+    The Collector keeps every trace holding such a span whatever its base rate, so a refusal the
+    turn survives, such as a sub-query dropped, is kept as surely as a failure.
+    """
+    (trace.get_current_span() if span is None else span).set_attribute(FLAGGED, True)
+
+
 def failed(span: Span, error: BaseException, client: bool = False) -> None:
     """Mark `span` failed by `error`: its status, its type and an event holding its frames.
 
     A `client` span also records the status of the error response that failed it, where the error
-    carries one, so that a retry can be judged by what the provider answered.
+    carries one, so that a retry can be judged by what the provider answered; a rate limit, which
+    the turn is refused for, flags it too.
     """
     kind, module = type(error).__qualname__, type(error).__module__
     qualified = f"{module}.{kind}" if module and module != "builtins" else kind
     span.set_attribute("error.type", kind)
     if client and isinstance(status := getattr(error, "status", None), int):
         span.set_attribute("http.response.status_code", status)
+        if status == 429:
+            flag(span)
     span.set_status(Status(StatusCode.ERROR))
     span.add_event(
         "exception", {"exception.type": qualified, "exception.stacktrace": located(error)}
@@ -113,6 +132,20 @@ def span(
 ) -> _Spanned:
     """A span named `name` of OpenInference kind `kind`, current for the `with` block it opens."""
     return _Spanned(tracer, name, kind, attributes, span_kind)
+
+
+def handed[**P, R](call: Callable[P, R]) -> Callable[P, R]:
+    """`call`, run in the context current now, which a thread does not inherit on its own."""
+    current = context.get_current()
+
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        token = context.attach(current)
+        try:
+            return call(*args, **kwargs)
+        finally:
+            context.detach(token)
+
+    return run
 
 
 def capturing() -> bool:
@@ -209,6 +242,28 @@ def provider(git_sha: str, processor: SpanProcessor) -> TracerProvider:
     return tracing
 
 
+def vet_headers() -> None:
+    """Refuse the exporter's header variable when the SDK would log it, secret and all.
+
+    The SDK's parse logs an entry its pattern refuses, and its transport logs the value of a header
+    it cannot send, such as one a %0A decodes into a line break. So the variable is read first, by
+    the SDK's own pattern and decoding, and passes only if each header decodes to printable ASCII.
+    """
+    variable = next((name for name in HEADER_VARIABLES if os.environ.get(name)), None)
+    if variable is None:
+        return
+    value = os.environ[variable]
+    entries = [entry.strip() for entry in _DELIMITER_PATTERN.split(value) if entry]
+    if all(map(_LIBERAL_HEADER_PATTERN.fullmatch, entries)):
+        decoded = parse_env_headers(value, liberal=True).items()
+        if all(text.isascii() and text.isprintable() for header in decoded for text in header):
+            return
+    raise RuntimeError(
+        f"{variable} holds a header the OpenTelemetry exporter would log, secret and all, rather"
+        " than send; its value is not shown; see .env.example"
+    )
+
+
 def install(git_sha: str) -> None:
     """Make this process's provider one that exports in batches over OTLP/HTTP.
 
@@ -219,6 +274,7 @@ def install(git_sha: str) -> None:
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+    vet_headers()
     tracing = provider(git_sha, BatchSpanProcessor(OTLPSpanExporter(timeout=EXPORT_TIMEOUT_S)))
     trace.set_tracer_provider(tracing)
     if trace.get_tracer_provider() is not tracing:

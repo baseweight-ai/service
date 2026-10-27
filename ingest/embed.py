@@ -4,9 +4,12 @@ A document is sent as written and a query behind the model's query prompt. Every
 to unit length here, so what is stored does not depend on whether the provider normalises.
 """
 
+import email.message
 import http.client
 import ipaddress
 import json
+import math
+import re
 import tomllib
 import traceback
 import urllib.error
@@ -14,6 +17,7 @@ import urllib.request
 from collections.abc import Iterator, Sequence
 from itertools import batched
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -28,14 +32,26 @@ NUMBER_BYTES = 64
 # An allowance for the rest of a reply, its ids, model and usage, which no count of numbers bounds.
 # Both are judgements, not measurements.
 REPLY_ALLOWANCE = 65_536
+# What a request's key becomes wherever a provider's error body echoes it.
+BLANK = b"[key]"
+SECONDS = re.compile(r"[0-9]{1,9}(\.[0-9]+)?")
 
 
 class EmbeddingFailed(RuntimeError):
-    """The endpoint answered an error `status`, or a reply that failed the check `refusal` names."""
+    """The endpoint answered an error `status`, or a reply that failed the check `refusal` names.
 
-    def __init__(self, message: str, status: int | None = None, refusal: str | None = None):
+    An error response that asked for a wait in seconds lends it `retry_after`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status: int | None = None,
+        refusal: str | None = None,
+        retry_after: int | None = None,
+    ):
         super().__init__(message)
-        self.status, self.refusal = status, refusal
+        self.status, self.refusal, self.retry_after = status, refusal, retry_after
 
 
 class Unredirected(urllib.request.HTTPRedirectHandler):
@@ -75,15 +91,22 @@ def secured(variable: str, url: str) -> str:
     """`url`, refused unless it is https or plain http to a loopback address reached directly.
 
     Any other scheme would carry the key beside it in cleartext, so `variable` is refused, naming
-    its scheme, before a client exists to build a request.
+    its scheme, before a client exists to build a request. So is a user name or password in `url`,
+    which the provider's host leaves out and every error quoting the URL would show.
     """
     try:
         parts = urlsplit(url)
-        scheme, host = parts.scheme, parts.hostname
+        scheme, host, authority = parts.scheme, parts.hostname, parts.netloc
     except ValueError:
-        # A host that does not parse leaves the scheme readable but cannot be shown to be loopback.
-        scheme, host = url.partition(":")[0].lower(), None
-    if scheme == "https" or (scheme == "http" and _direct_loopback(host)):
+        # A host that does not parse leaves the scheme readable but cannot be shown to be loopback,
+        # and where a user name would sit is unknown, so the whole URL is searched for one.
+        scheme, host, authority = url.partition(":")[0].lower(), None, url
+    if "@" in authority:
+        raise RuntimeError(
+            f"{variable} holds a user name or password, which errors that quote the URL would"
+            " show; see .env.example"
+        )
+    if scheme == "https" or (scheme == "http" and _direct_loopback(host, url)):
         return url
     shown = f"{scheme}://" if scheme else "no scheme"
     raise RuntimeError(
@@ -93,18 +116,20 @@ def secured(variable: str, url: str) -> str:
     )
 
 
-def _direct_loopback(host: str | None) -> bool:
+def _direct_loopback(host: str | None, url: str) -> bool:
     """Whether `host` is a loopback address, written as one, that urllib reaches without a proxy.
 
     Only then does plain http stay on the machine: a name resolves wherever the resolver sends it,
-    and urllib hands a plain-http request, key and all, to the proxy the environment names.
+    and urllib hands a plain-http request, key and all, to the proxy the environment names, unless
+    `no_proxy` exempts the host as urllib's own request for `url` holds it, brackets and port kept.
     """
     try:
         loopback = ipaddress.ip_address(host or "").is_loopback
     except ValueError:
         return False
     return loopback and (
-        "http" not in urllib.request.getproxies() or bool(urllib.request.proxy_bypass(host))
+        "http" not in urllib.request.getproxies()
+        or bool(urllib.request.proxy_bypass(urllib.request.Request(url).host))
     )
 
 
@@ -126,17 +151,49 @@ def floor(provider: str, model: str, floors: Path) -> float:
     return least
 
 
-def error_detail(error: urllib.error.HTTPError) -> str:
-    """The first 2,000 bytes of an error response's body, refused if the body broke off sooner.
+def blanked(body: bytes, key: str) -> bytes:
+    """`body` with `key` replaced by BLANK wherever it holds it, and where it ends partway into it.
 
-    http.client returns a short read without failing, so a body cut off shows only here, and only
-    a whole error response may lend a failure its status.
+    A provider can echo a request's key in an error's body, which errors here quote. A body read
+    only so far can end inside an echoed key, so an end that begins the key is blanked too.
     """
-    detail = error.read(2000)
-    wanted = min(2000, int(error.headers.get("Content-Length", len(detail))))
-    if len(detail) < wanted:
-        raise http.client.IncompleteRead(detail, wanted - len(detail)) from error
-    return detail.decode(errors="replace")
+    secret = key.encode()
+    if not secret:
+        return body
+    body = body.replace(secret, BLANK)
+    for size in range(len(secret) - 1, 0, -1):
+        if body.endswith(secret[:size]):
+            return body[:-size] + BLANK
+    return body
+
+
+def delay(headers: email.message.Message) -> int | None:
+    """The whole seconds an error response's Retry-After asks to wait, None if not in seconds."""
+    value = (headers.get("Retry-After") or "").strip()
+    return math.ceil(float(value)) if SECONDS.fullmatch(value) else None
+
+
+def error_body(error: urllib.error.HTTPError, most: int, key: str) -> bytes:
+    """Up to `most` bytes of an error response's body, its `key` blanked, refused if it broke off.
+
+    A body cut off shows only in the length http.client still expects, as it parsed the declared
+    one, or, if chunked, as its own IncompleteRead, raised again here blanked with nothing chained;
+    only a whole error response may lend a failure its status.
+    """
+    try:
+        body = error.read(most)
+    except http.client.IncompleteRead as cut:
+        partial = cut.partial
+    else:
+        if len(body) < most and (expected := getattr(error.fp, "length", None)):
+            raise http.client.IncompleteRead(blanked(body, key), expected) from error
+        return blanked(body, key)
+    raise http.client.IncompleteRead(blanked(partial, key)) from error
+
+
+def error_detail(error: urllib.error.HTTPError, key: str) -> str:
+    """The first 2,000 bytes of an error response's body, read by `error_body`, as text."""
+    return error_body(error, 2000, key).decode(errors="replace")
 
 
 def read_within(response: http.client.HTTPResponse, most: int) -> bytes | None:
@@ -153,6 +210,18 @@ def read_within(response: http.client.HTTPResponse, most: int) -> bytes | None:
     if response.length:
         raise http.client.IncompleteRead(raw, response.length)
     return raw
+
+
+def parsed(raw: bytes) -> Any:
+    """`raw` read as JSON; one nested too deep for the decoder raises ValueError, as any not JSON.
+
+    Past its depth the decoder raises RecursionError, which a fault of the service's own would raise
+    too, so a provider's body that deep is refused as one it cannot read.
+    """
+    try:
+        return json.loads(raw)
+    except RecursionError:
+        raise ValueError("the body nests deeper than the JSON decoder reads") from None
 
 
 def _counted(usage: object) -> int | None:
@@ -225,8 +294,9 @@ class Embedder:
         try:
             response = send(OPENER, sent, timeout)
         except urllib.error.HTTPError as error:
-            failure = f"{self.endpoint} answered {error.code}: {error_detail(error)}"
-            raise EmbeddingFailed(failure, status=error.code) from error
+            failure = f"{self.endpoint} answered {error.code}: {error_detail(error, self._key)}"
+            wait = delay(error.headers)
+            raise EmbeddingFailed(failure, status=error.code, retry_after=wait) from error
         most = len(texts) * self.dimensions * NUMBER_BYTES + REPLY_ALLOWANCE
         with response:
             raw = read_within(response, most)
@@ -234,16 +304,25 @@ class Embedder:
             raise EmbeddingFailed(
                 f"{self.endpoint} answered more than {most:,} bytes", refusal="oversized"
             )
-        reply = json.loads(raw)
+        reply = parsed(raw)
         data = sorted(reply["data"], key=lambda item: item["index"])
         if [item["index"] for item in data] != list(range(len(texts))):
             raise EmbeddingFailed(
                 f"{self.endpoint} did not answer each of its {len(texts)} inputs once",
                 refusal="unmatched_inputs",
             )
+        embeddings = [item["embedding"] for item in data]
+        components = (c for vector in embeddings if isinstance(vector, list) for c in vector)
+        # numpy would read a numeric string or a boolean as a number, which no component is.
+        if any(isinstance(component, str | bool) for component in components):
+            raise EmbeddingFailed(
+                f"{self.endpoint} answered vectors that are not numbers of one shape",
+                refusal="wrong_shape",
+            )
+        # A JSON integer too large for a double raises OverflowError, not ValueError.
         try:
-            vectors = np.array([item["embedding"] for item in data], dtype=np.float64)
-        except (TypeError, ValueError) as error:
+            vectors = np.array(embeddings, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as error:
             raise EmbeddingFailed(
                 f"{self.endpoint} answered vectors that are not numbers of one shape",
                 refusal="wrong_shape",
@@ -260,10 +339,15 @@ class Embedder:
                 f"{self.endpoint} answered a vector holding a value that is not a finite number",
                 refusal="not_finite",
             )
-        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        if not norms.all():
+        # Each vector is divided by its largest component before its length is taken, so that no
+        # square overflows to an infinite length, which would scale it to zeros, or underflows to a
+        # zero one, which would refuse a vector that has a direction.
+        largest = np.abs(vectors).max(axis=1, keepdims=True)
+        if not largest.all():
             raise EmbeddingFailed(
                 f"{self.endpoint} answered a zero vector, which has no direction",
                 refusal="zero_vector",
             )
-        return (vectors / norms).astype(np.float32), _counted(reply.get("usage"))
+        scaled = vectors / largest
+        units = scaled / np.linalg.norm(scaled, axis=1, keepdims=True)
+        return units.astype(np.float32), _counted(reply.get("usage"))
