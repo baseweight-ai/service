@@ -78,6 +78,7 @@ LICENSES = {
     "Qwen/Qwen3-Reranker-0.6B": "Apache-2.0",
 }
 ORIGIN = re.compile(r"(?P<scheme>https?)://[a-z0-9-]+(\.[a-z0-9-]+)*(:(?P<port>[0-9]{1,5}))?")
+COMMIT = re.compile(r"[0-9a-f]{40}(-dirty)?")
 DEFAULT_PORTS = {"http": "80", "https": "443"}
 PROBE = "SELECT text, embedding::text FROM chunks ORDER BY id LIMIT 1"
 FLOORS = Path(__file__).parent / "probe.toml"
@@ -195,15 +196,29 @@ UPSTREAM = {
 
 
 def revision(root: Path = Path(__file__).parent) -> str:
-    """Untracked files make it `-dirty` too, since the process may be running one."""
+    """The commit git reads, or where it reads no checkout, as in the image, GIT_SHA.
+
+    Untracked files make it `-dirty` too, since the process may be running one; the image's
+    build reads GIT_SHA from git the same way.
+    """
 
     def git(*args: str) -> str:
-        run = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+        try:
+            run = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+        except OSError as error:
+            raise RuntimeError(f"git could not run: {error}") from None
         if run.returncode:
             raise RuntimeError(f"git {' '.join(args)} failed: {run.stderr.strip()}")
         return run.stdout
 
-    sha = git("rev-parse", "HEAD").strip()
+    try:
+        sha = git("rev-parse", "HEAD").strip()
+    except RuntimeError as unread:
+        if not (baked := os.environ.get("GIT_SHA", "").strip()):
+            raise RuntimeError(f"{unread}, and GIT_SHA is not set") from None
+        if not COMMIT.fullmatch(baked):
+            raise RuntimeError("GIT_SHA is not a commit id, with -dirty if its tree differed")
+        return baked
     return f"{sha}-dirty" if git("status", "--porcelain", "--untracked-files=normal") else sha
 
 

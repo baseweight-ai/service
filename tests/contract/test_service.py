@@ -155,6 +155,8 @@ def test_git_sha_names_the_checked_out_commit_and_whether_the_tree_differs(tmp_p
     # The user's own git configuration plays no part, so nothing hides a file or signs a commit.
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # A commit baked in at build gives way to a checkout git can read.
+    monkeypatch.setenv("GIT_SHA", SHA)
 
     def git(*args):
         run = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t.invalid"]
@@ -176,12 +178,40 @@ def test_git_sha_names_the_checked_out_commit_and_whether_the_tree_differs(tmp_p
 def test_a_repository_git_cannot_read_stops_the_start_with_gits_own_reason(tmp_path, monkeypatch):
     # Git stops looking for a repository at tmp_path, so it finds none above it either.
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    monkeypatch.delenv("GIT_SHA", raising=False)
     run = ["git", "-C", str(tmp_path), "rev-parse", "HEAD"]
     reason = subprocess.run(run, capture_output=True, text=True).stderr.strip()
     assert reason
     with pytest.raises(RuntimeError) as refused:
         revision(tmp_path)
     assert reason in str(refused.value)
+
+
+@pytest.mark.parametrize("baked", [SHA, f"{SHA}-dirty"])
+def test_where_git_reads_no_checkout_the_commit_is_the_one_baked_in(tmp_path, monkeypatch, baked):
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    monkeypatch.setenv("GIT_SHA", baked)
+    assert revision(tmp_path) == baked
+
+
+def test_without_git_the_baked_commit_is_read_and_without_either_the_start_stops(
+    tmp_path, monkeypatch
+):
+    # An image holds neither git nor a checkout.
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("GIT_SHA", SHA)
+    assert revision(tmp_path) == SHA
+    monkeypatch.delenv("GIT_SHA")
+    with pytest.raises(RuntimeError, match="GIT_SHA is not set"):
+        revision(tmp_path)
+
+
+@pytest.mark.parametrize("baked", ["main", SHA[:12], SHA.upper(), f"{SHA}-clean", f"{SHA}x"])
+def test_a_baked_commit_that_is_no_commit_id_stops_the_start(tmp_path, monkeypatch, baked):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("GIT_SHA", baked)
+    with pytest.raises(RuntimeError, match="GIT_SHA"):
+        revision(tmp_path)
 
 
 def test_the_live_stages_carry_the_index_version_their_embedder_implies(environment):

@@ -1,0 +1,52 @@
+# Merged over otel-collector.yaml in the deployed image, where the Collector runs inside the Machine
+# beside the API: it listens on loopback alone, exports to Langfuse Cloud, never sends an eval trace
+# there, and keeps ordinary turns at a base rate. A list replaces the one it merges over, so the
+# policies repeat the local file's but for the eval trace and the base rate.
+extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  basicauth/langfuse:
+    client_auth:
+      username: ${env:LANGFUSE_PUBLIC_KEY}
+      password: ${env:LANGFUSE_SECRET_KEY}
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  tail_sampling:
+    policies:
+      - name: errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: guard-flagged
+        type: boolean_attribute
+        boolean_attribute:
+          key: app.guard.flagged
+          value: true
+      - name: no-eval
+        type: drop
+        drop:
+          drop_sub_policy:
+            - name: eval
+              type: ottl_condition
+              ottl_condition:
+                error_mode: ignore
+                span:
+                  - span.attributes["eval.run_id"] != nil
+      - name: ordinary
+        type: probabilistic
+        probabilistic:
+          # A month at the daily cap, about 2,450 chats of about 14 units each, then takes about
+          # 19,000 of the 50,000 units Langfuse's free tier allows, leaving the rest to the project.
+          sampling_percentage: 50
+
+exporters:
+  otlp_http/langfuse:
+    endpoint: https://us.cloud.langfuse.com/api/public/otel

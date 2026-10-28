@@ -1,0 +1,11 @@
+# Only what the service runs enters the build: never .env, the corpus text in data/ or .git.
+*
+!pyproject.toml
+!uv.lock
+!.python-version
+!app/
+!corpora/
+!ingest/
+!ops/otel-collector.yaml
+!ops/otel-collector.fly.yaml
+**/__pycache__
