@@ -10,11 +10,11 @@ from .pipeline import embedder
 
 CORPUS = "kilt-wikipedia"
 
+# Each citation's link to its article credits the article's authors, so the notice says only that
+# the passages were changed, where they come from, and the licence with its URI.
 ATTRIBUTION = (
-    "Passages are excerpts from English Wikipedia articles by Wikipedia contributors, as of the"
-    " 2019-08-01 dump in the KILT knowledge source, split into chunks with wiki markup removed."
-    " They are licensed under CC BY-SA 3.0: https://creativecommons.org/licenses/by-sa/3.0/."
-    " Each citation links to its article."
+    "Modified passages from Wikipedia articles, under CC BY-SA 3.0:"
+    " https://creativecommons.org/licenses/by-sa/3.0/"
 )
 ARTICLE = "https://en.wikipedia.org/wiki/"
 UNESCAPED = ";@$!*(),/~:"

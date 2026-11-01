@@ -23,6 +23,14 @@ def test_a_citation_links_the_english_wikipedia_article_by_its_title(title, url)
     assert page_url("12345", title) == url
 
 
+def test_the_attribution_marks_the_passages_modified_and_names_their_source_and_licence():
+    # The site shows this string verbatim, so a change to it is one the site must copy.
+    assert service.ATTRIBUTION == (
+        "Modified passages from Wikipedia articles, under CC BY-SA 3.0:"
+        " https://creativecommons.org/licenses/by-sa/3.0/"
+    )
+
+
 def test_the_service_embeds_queries_through_the_pipelines_hosted_embedder(monkeypatch):
     launched = create_autospec(service.launched)
     monkeypatch.setattr(service, "launched", launched)

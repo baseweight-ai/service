@@ -1,6 +1,6 @@
 # Handoff to the site
 
-What the deployed service is and how it answers, read on 2026-10-28 between 23:42 and 23:49 UTC. The allowed origins and the retry window were read again, and the compare limit observed, on 2026-11-01 from release v4 (`flyctl releases`), the service answering between 19:03 and 19:05 UTC and its health reporting `git_sha` `5eedbfd95342d767daf06977a8c8e8cba012cd67-dirty`: it was deployed from `5eedbfd` with uncommitted changes, which in the served code touch only the check of the origin list in `app/api.py`. Each value names the command it came from, or the record it cites. UNKNOWN means a value was not established, and says why. The daily cap and the 503 bodies are taken from the code at the deployed commit, `5eedbfd`, not from a call against the deployed service, and carry that flag in bold wherever they appear; other statements read from that code say so in their text. Where a statement rests on the design rather than on a command, it says so.
+What the deployed service is and how it answers, read on 2026-10-28 between 23:42 and 23:49 UTC. The allowed origins and the retry window were read again, and the compare limit observed, on 2026-11-01 from release v4 (`flyctl releases`), the service answering between 19:03 and 19:05 UTC and its health reporting `git_sha` `5eedbfd95342d767daf06977a8c8e8cba012cd67-dirty`: it was deployed from `5eedbfd` with uncommitted changes, which in the served code touch only the check of the origin list in `app/api.py`. The attribution was read again on 2026-11-01 from release v5, the service answering at 20:15 UTC and its health reporting `git_sha` `3e43fc44d79240dcce6627ccfa16186b1b67aeb0-dirty`: it was deployed from `3e43fc4`, which commits that check, with uncommitted changes, which in the served code touch only the attribution string in `corpora/kilt/service.py`. "The deployed commit" below means `5eedbfd`: between it and what v5 was built from, `git diff` changes only the origin check, the origin list in `fly.toml` and the attribution string, so what this file reads from that code holds for v5. Each value names the command it came from, or the record it cites. UNKNOWN means a value was not established, and says why. The daily cap and the 503 bodies are taken from the code at the deployed commit, `5eedbfd`, not from a call against the deployed service, and carry that flag in bold wherever they appear; other statements read from that code say so in their text. Where a statement rests on the design rather than on a command, it says so.
 
 ## Endpoint
 
@@ -318,7 +318,7 @@ fly-request-id: 01M62EBS0D4NGTZB34QW86APG8-sjc
 
 ### `GET /v1/meta`
 
-Sent at 2026-10-28T23:43:59.807Z, answered in 0.54 s.
+Sent at 2026-11-01T20:15:44.678Z to release v5, answered in 0.46 s.
 
 ```http
 GET /v1/meta HTTP/2
@@ -330,17 +330,17 @@ origin: https://www.baseweight.co
 
 ```http
 HTTP/2 200 
-date: Wed, 28 Oct 2026 23:43:58 GMT
+date: Sun, 01 Nov 2026 20:15:43 GMT
 server: Fly/366e4bf88 (2026-10-27)
-content-length: 735
+content-length: 542
 content-type: application/json
 access-control-expose-headers: Retry-After
 access-control-allow-origin: https://www.baseweight.co
 vary: Origin
 via: 2 fly.io, 2 fly.io
-fly-request-id: 01M62ECAPYXH4MM50YGA8D8MKY-sjc
+fly-request-id: 01M6CC1W18X32JFAG1829WSCJ5-sjc
 
-{"models":{"generator":{"id":"openai/gpt-oss-120b","license":"Apache-2.0"},"judge":{"id":"qwen/qwen3.8-27b","license":"Apache-2.0"},"embedding":{"id":"Qwen/Qwen3-Embedding-0.6B","license":"Apache-2.0"},"reranker":{"id":"Qwen/Qwen3-Reranker-0.6B","license":"Apache-2.0"}},"corpus":"kilt-wikipedia","attribution":"Passages are excerpts from English Wikipedia articles by Wikipedia contributors, as of the 2019-08-01 dump in the KILT knowledge source, split into chunks with wiki markup removed. They are licensed under CC BY-SA 3.0: https://creativecommons.org/licenses/by-sa/3.0/. Each citation links to its article.","pipeline":"full","limits":{"max_turns_per_hour":20,"max_output_tokens":4096,"max_steps":1},"public_mode":"read_only"}
+{"models":{"generator":{"id":"openai/gpt-oss-120b","license":"Apache-2.0"},"judge":{"id":"qwen/qwen3.8-27b","license":"Apache-2.0"},"embedding":{"id":"Qwen/Qwen3-Embedding-0.6B","license":"Apache-2.0"},"reranker":{"id":"Qwen/Qwen3-Reranker-0.6B","license":"Apache-2.0"}},"corpus":"kilt-wikipedia","attribution":"Modified passages from Wikipedia articles, under CC BY-SA 3.0: https://creativecommons.org/licenses/by-sa/3.0/","pipeline":"full","limits":{"max_turns_per_hour":20,"max_output_tokens":4096,"max_steps":1},"public_mode":"read_only"}
 ```
 
 ### `GET /openapi.json`
@@ -436,11 +436,12 @@ fly-request-id: 01M62ECXZKHQKM516H24M6ACFQ-sjc
 The required CC BY-SA attribution string for the site footer, exactly as the deployed service returned it:
 
 ```text
-Passages are excerpts from English Wikipedia articles by Wikipedia contributors, as of the 2019-08-01 dump in the KILT knowledge source, split into chunks with wiki markup removed. They are licensed under CC BY-SA 3.0: https://creativecommons.org/licenses/by-sa/3.0/. Each citation links to its article.
+Modified passages from Wikipedia articles, under CC BY-SA 3.0: https://creativecommons.org/licenses/by-sa/3.0/
 ```
 
-- **Command:** `curl -sS -v --max-time 150 -D meta.headers -o meta.body -w '%{http_code} %{time_total} %{remote_ip} %{http_version}\n' -H 'Origin: https://www.baseweight.co' https://baseweight-service.fly.dev/v1/meta`. It was sent at 2026-10-28T23:43:59.807Z and answered `200` in 0.54 s. The saved files' paths are shortened here.
+- **Command:** `curl -sS -v --max-time 150 -D meta.headers -o meta.body -w '%{http_code} %{time_total} %{remote_ip} %{http_version}\n' -H 'Origin: https://www.baseweight.co' https://baseweight-service.fly.dev/v1/meta`. It was sent at 2026-11-01T20:15:44.678Z to release v5, the first to serve this string, and answered `200` in 0.46 s. The saved files' paths are shortened here.
 - The string is that response's `attribution` field, copied out of the saved body by script rather than retyped. The whole response is pasted under `GET /v1/meta` in Contract.
+- The passages' authors are credited only by each citation's link, the credit Wikipedia's terms of use let them be given, which the string no longer describes. Wherever the site shows a passage, it shows that citation's `page_title` and links its `url`, the article whose history lists them (ADR 0066).
 
 ## Results
 
