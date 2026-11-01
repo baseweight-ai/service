@@ -5,7 +5,7 @@ import pytest
 
 from app import api
 from app.budget import DAILY_CAP_USD, DailyCap, Limiter, Limits
-from tests.contract.fakes import FORD, MILL, QUESTION, Service, client
+from tests.contract.fakes import FORD, MILL, ORIGIN, QUESTION, Service, client
 from tests.contract.test_errors import SECRET, enveloped, logged
 from tests.contract.test_limits import MOST
 from tests.unit.test_budget import NOON, Clock
@@ -157,10 +157,13 @@ def test_a_client_past_its_comparisons_an_hour_is_refused_429_and_its_chats_are_
     limits = Limits(MOST, DailyCap(DAILY_CAP_USD, Clock(NOON)), comparisons=hour)
     api = client(Service(), limits=limits)
     assert api.post("/v1/compare", json=QUESTION).status_code == 200
-    refused = api.post("/v1/compare", json=QUESTION)
+    refused = api.post("/v1/compare", json=QUESTION, headers={"Origin": ORIGIN})
     enveloped(refused, 429, "rate_limited")
     # The comparison, at 0 s, leaves the hour at 3,600 s, and the clock still reads 0 s.
     assert refused.headers["Retry-After"] == "3600"
+    # The page that asked may read the wait, and no header a browser keeps from it otherwise.
+    assert refused.headers["Access-Control-Allow-Origin"] == ORIGIN
+    assert refused.headers["Access-Control-Expose-Headers"] == "Retry-After"
     assert api.post("/v1/chat", json=QUESTION).status_code == 200
 
 

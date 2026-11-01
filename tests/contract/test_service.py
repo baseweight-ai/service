@@ -124,7 +124,7 @@ def test_no_origin_configured_is_refused_as_the_settings_are_built(environment):
         "site.example",
         "https://site.example:port",
         "https://site.example:443",
-        "http://site.example:80",
+        "http://127.0.0.1:80",
         "*",
     ],
 )
@@ -135,12 +135,28 @@ def test_an_origin_no_browser_sends_is_refused_as_the_settings_are_built(origin)
         )
 
 
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://localhost:8080",
+        "http://site.example:8080",
+        "http://127.0.0.1.example:8080",
+        "http://10.0.0.1:8080",
+        "http://0.0.0.0:8080",
+    ],
+)
+def test_plain_http_is_refused_unless_to_a_loopback_address_written_as_an_ip(origin):
+    # Whoever answers a name, or sits on the path to another address, can serve a page there.
+    with pytest.raises(ValueError, match="loopback address written as an IP"):
+        Settings(SHA, "c", "a", lambda *_: "", ("https://a.example", origin))
+
+
 def test_an_origin_as_a_browser_sends_it_is_allowed():
     allowed = (
         "https://site.example",
-        "http://localhost:3000",
+        "https://localhost:3000",
         "http://127.0.0.1:8080",
-        "http://site.example:443",
+        "http://127.0.0.1:443",
         "https://site.example:80",
     )
     assert Settings(SHA, "c", "a", lambda *_: "", allowed).origins == allowed

@@ -4,8 +4,9 @@ app = "baseweight-service"
 primary_region = "iad"
 
 [env]
-  # Comma-separated: a second origin is added here, with no change to the code.
-  CORS_ORIGINS = "https://www.baseweight.co"
+  # Comma-separated, each as a browser sends it: an origin is added here, with no change to the
+  # code. The loopback one is a developer's own copy of the site, which no other machine can serve.
+  CORS_ORIGINS = "https://www.baseweight.co,http://127.0.0.1:8080"
   LLM_MODEL = "openai/gpt-oss-120b"
   JUDGE_MODEL = "qwen/qwen3.8-27b"
 

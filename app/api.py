@@ -77,7 +77,9 @@ LICENSES = {
     "Qwen/Qwen3-Embedding-0.6B": "Apache-2.0",
     "Qwen/Qwen3-Reranker-0.6B": "Apache-2.0",
 }
-ORIGIN = re.compile(r"(?P<scheme>https?)://[a-z0-9-]+(\.[a-z0-9-]+)*(:(?P<port>[0-9]{1,5}))?")
+ORIGIN = re.compile(
+    r"(?P<scheme>https?)://(?P<host>[a-z0-9-]+(\.[a-z0-9-]+)*)(:(?P<port>[0-9]{1,5}))?"
+)
 COMMIT = re.compile(r"[0-9a-f]{40}(-dirty)?")
 DEFAULT_PORTS = {"http": "80", "https": "443"}
 PROBE = "SELECT text, embedding::text FROM chunks ORDER BY id LIMIT 1"
@@ -130,12 +132,33 @@ class Settings:
                 f"each CORS origin must be scheme://host with no default port and no path, in"
                 f" lowercase as a browser sends it: {malformed}"
             )
+        if untrusted := [origin for origin in self.origins if not trustworthy(origin)]:
+            raise ValueError(
+                "a plain http CORS origin must be a loopback address written as an IP, since"
+                f" whoever answers a name, or is on the path to another, can serve it: {untrusted}"
+            )
 
 
 def sent(origin: str) -> bool:
     """Whether `origin` is written as a browser sends one, the only form CORS can match."""
     match = ORIGIN.fullmatch(origin)
     return match is not None and match["port"] != DEFAULT_PORTS[match["scheme"]]
+
+
+def trustworthy(origin: str) -> bool:
+    """Whether only the holder of its certificate, or the browser's own machine, serves `origin`.
+
+    Whoever answers a name, or sits on the path to any other address, can serve plain http there.
+    """
+    match = ORIGIN.fullmatch(origin)
+    if match is None:
+        return False
+    if match["scheme"] == "https":
+        return True
+    try:
+        return ipaddress.ip_address(match["host"]).is_loopback
+    except ValueError:
+        return False
 
 
 class Named(Protocol):
