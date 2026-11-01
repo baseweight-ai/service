@@ -1,6 +1,6 @@
 # Handoff to the site
 
-What the deployed service is and how it answers, read on 2026-10-28 between 23:42 and 23:49 UTC. The allowed origins and the retry window were read again, and the compare limit observed, on 2026-11-01 from release v4 (`flyctl releases`), the service answering between 19:03 and 19:05 UTC and its health reporting `git_sha` `5eedbfd95342d767daf06977a8c8e8cba012cd67-dirty`: it was deployed from `5eedbfd` with uncommitted changes, which in the served code touch only the check of the origin list in `app/api.py`. The attribution was read again on 2026-11-01 from release v5, the service answering at 20:15 UTC and its health reporting `git_sha` `3e43fc44d79240dcce6627ccfa16186b1b67aeb0-dirty`: it was deployed from `3e43fc4`, which commits that check, with uncommitted changes, which in the served code touch only the attribution string in `corpora/kilt/service.py`. "The deployed commit" below means `5eedbfd`: between it and what v5 was built from, `git diff` changes only the origin check, the origin list in `fly.toml` and the attribution string, so what this file reads from that code holds for v5. Each value names the command it came from, or the record it cites. UNKNOWN means a value was not established, and says why. The daily cap and the 503 bodies are taken from the code at the deployed commit, `5eedbfd`, not from a call against the deployed service, and carry that flag in bold wherever they appear; other statements read from that code say so in their text. Where a statement rests on the design rather than on a command, it says so.
+What the deployed service is and how it answers, read on 2026-10-28 between 23:42 and 23:49 UTC. The allowed origins and the retry window were read again, and the compare limit observed, on 2026-11-01 from release v4 (`flyctl releases`), the service answering between 19:03 and 19:05 UTC, and the attribution read again that day from release v6, the service answering at 20:34 UTC. Release v6 is what is deployed: it was built from commit `3acf6d5` with no uncommitted change, and its health reported `git_sha` `3acf6d50902fa82ba7ba70ff392c614c47b81829`. Between `5eedbfd`, which the reads of 2026-10-28 came from, and `3acf6d5`, `git diff` changes in the served code only the check of the origin list in `app/api.py`, the list itself in `fly.toml`, which v6's deployed configuration gives as v4's did, and the attribution string read from v6, so what this file reads from the earlier releases holds for v6. Each value names the command it came from, or the record it cites. UNKNOWN means a value was not established, and says why. The daily cap and the 503 bodies are taken from the code at the deployed commit, `3acf6d5`, not from a call against the deployed service, and carry that flag in bold wherever they appear; other statements read from that code say so in their text. Where a statement rests on the design rather than on a command, it says so.
 
 ## Endpoint
 
@@ -51,7 +51,7 @@ Rate limits: `/v1/chat` 20 per client per hour, from a call to `/v1/meta`; `/v1/
 
 - A client is the address Fly's proxy puts in `Fly-Client-IP`, with an IPv6 address counted by its /64. The hour is any 3,600 s window. These come from `CLIENT_HEADER` and `CLIENT_PREFIX` in `app/api.py` and `HOUR_S` in `app/budget.py`, all at the deployed commit.
 - `/v1/chat`: `GET /v1/meta` reports `limits.max_turns_per_hour: 20`, read from the limiter the route admits by.
-- `/v1/compare`: from calls against the deployed service. No endpoint reports this limit, so it was counted: the first 7 comparisons one client sent release v4, which had started at 19:03:21 UTC on 2026-11-01, were each answered `200`, and its 8th was answered `429` `rate_limited` with `Retry-After: 3588`. The 7 were sent with curl and the 8th by a page's script, as Retry window below describes. The code gives the same figure: `COMPARISONS_PER_HOUR = 7` in `app/budget.py` at `5eedbfd`, from which the service builds the route's limiter at start.
+- `/v1/compare`: from calls against the deployed service. No endpoint reports this limit, so it was counted: the first 7 comparisons one client sent release v4, which had started at 19:03:21 UTC on 2026-11-01, were each answered `200`, and its 8th was answered `429` `rate_limited` with `Retry-After: 3588`. The 7 were sent with curl and the 8th by a page's script, as Retry window below describes. The code gives the same figure: `COMPARISONS_PER_HOUR = 7` in `app/budget.py` at `3acf6d5`, from which the service builds the route's limiter at start.
 - Past either limit the answer is `429` `rate_limited`. The deployed `openapi.json` describes its `Retry-After` header, an integer of seconds, as sent "always for this client's own limit, for the provider's when it gave them". A `429` can therefore come without one.
 - One `429` from `/v1/chat` is on record. ADR 0064 records it on 2026-10-28: `429` `rate_limited` with `Retry-After: 3514`, what was left of the hour since that client's first chat. All the chats in that run were counted against one client although all but one sent a forged `Fly-Client-IP`, so Fly's proxy replaces a value the client sends.
 - That run predates the current release. `5eedbfd`, which holds ADR 0064, was committed at 22:31:27Z and released as v3 at 22:32:37Z (`flyctl releases`). Between its parent, `acd10e4`, and `5eedbfd`, `git diff` changes nothing in `app/budget.py`, and in `app/api.py` only how the service reads its commit.
@@ -75,10 +75,10 @@ Retry window: script on a listed origin can read a `429`'s `Retry-After`, and it
 
 Daily cap: $0.15 a day from midnight UTC, shared by both endpoints. 503 body: not observed. **The cap and both 503 bodies are from the code at the deployed commit, not from a call against the deployed service.**
 
-- The cap, **from the code at the deployed commit, not from a call against the deployed service**: `app/budget.py` at `5eedbfd` sets `DAILY_CAP_USD = 0.15` and counts "Charges since midnight UTC", and both routes admit through that one cap in `app/api.py`. No endpoint reports the cap.
+- The cap, **from the code at the deployed commit, not from a call against the deployed service**: `app/budget.py` at `3acf6d5` sets `DAILY_CAP_USD = 0.15` and counts "Charges since midnight UTC", and both routes admit through that one cap in `app/api.py`. No endpoint reports the cap.
 - No request here reached the cap, so none was answered `503`, and none was drawn on purpose.
 - From a call: the deployed `openapi.json` describes `503` on `/v1/chat` and `/v1/compare` as "budget_exhausted: the service's daily spend cap or the model provider's spend limit is reached, which is not an outage", with the `Envelope` body below.
-- The two bodies below, **from the code at the deployed commit, not from a call against the deployed service**: `failed()` in `app/api.py` at `5eedbfd` writes both in the same envelope as the `400`, `403` and `404` observed in this file, with no `Retry-After`. Its `request_id` is `uuid.uuid4().hex`, 32 lowercase hexadecimal digits new for each request, shown here as `…`. Both carry code `budget_exhausted`, so only `message` tells them apart.
+- The two bodies below, **from the code at the deployed commit, not from a call against the deployed service**: `failed()` in `app/api.py` at `3acf6d5` writes both in the same envelope as the `400`, `403` and `404` observed in this file, with no `Retry-After`. Its `request_id` is `uuid.uuid4().hex`, 32 lowercase hexadecimal digits new for each request, shown here as `…`. Both carry code `budget_exhausted`, so only `message` tells them apart.
 
 The service's own daily cap, **from the code at the deployed commit, not from a call against the deployed service**:
 
@@ -122,7 +122,7 @@ The served copy is OpenAPI 3.1.0, 9,530 bytes, sha256 `773b3810b5facc4d5a0acc9c6
 Rungs that cannot be served at all because they need vectors of their own: **none**. Established three ways, each named by its source:
 
 - **From calls.** The served rungs are the four in the deployed `Rung.name` enum. In the real comparison, `bm25`, `hybrid` and `full` each cited chunk `64579`, the chunk the chat cited from the index whose `index_version` `/v1/health` reports.
-- **From the code at the deployed commit, not from a call** (`git show 5eedbfd:` of `app/api.py`, `app/retrieval.py` and `ops/migrations/`):
+- **From the code at the deployed commit, not from a call** (`git show 3acf6d5:` of `app/api.py`, `app/retrieval.py` and `ops/migrations/`):
   - `closed_book` retrieves nothing.
   - `bm25` searches `chunks.tsv`, through `lexical()`.
   - `hybrid` searches `chunks.embedding` and `chunks.tsv`, through `hybrid()`. `full` does the same, through `retrieve()`, which calls `hybrid()` and then reranks.
@@ -318,7 +318,7 @@ fly-request-id: 01M62EBS0D4NGTZB34QW86APG8-sjc
 
 ### `GET /v1/meta`
 
-Sent at 2026-11-01T20:15:44.678Z to release v5, answered in 0.46 s.
+Sent at 2026-11-01T20:34:16.463Z to release v6, answered in 0.44 s.
 
 ```http
 GET /v1/meta HTTP/2
@@ -330,7 +330,7 @@ origin: https://www.baseweight.co
 
 ```http
 HTTP/2 200 
-date: Sun, 01 Nov 2026 20:15:43 GMT
+date: Sun, 01 Nov 2026 20:34:16 GMT
 server: Fly/366e4bf88 (2026-10-27)
 content-length: 542
 content-type: application/json
@@ -338,7 +338,7 @@ access-control-expose-headers: Retry-After
 access-control-allow-origin: https://www.baseweight.co
 vary: Origin
 via: 2 fly.io, 2 fly.io
-fly-request-id: 01M6CC1W18X32JFAG1829WSCJ5-sjc
+fly-request-id: 01M6CD3TV9NPCX085HQCMPHNYT-sjc
 
 {"models":{"generator":{"id":"openai/gpt-oss-120b","license":"Apache-2.0"},"judge":{"id":"qwen/qwen3.8-27b","license":"Apache-2.0"},"embedding":{"id":"Qwen/Qwen3-Embedding-0.6B","license":"Apache-2.0"},"reranker":{"id":"Qwen/Qwen3-Reranker-0.6B","license":"Apache-2.0"}},"corpus":"kilt-wikipedia","attribution":"Modified passages from Wikipedia articles, under CC BY-SA 3.0: https://creativecommons.org/licenses/by-sa/3.0/","pipeline":"full","limits":{"max_turns_per_hour":20,"max_output_tokens":4096,"max_steps":1},"public_mode":"read_only"}
 ```
@@ -439,7 +439,7 @@ The required CC BY-SA attribution string for the site footer, exactly as the dep
 Modified passages from Wikipedia articles, under CC BY-SA 3.0: https://creativecommons.org/licenses/by-sa/3.0/
 ```
 
-- **Command:** `curl -sS -v --max-time 150 -D meta.headers -o meta.body -w '%{http_code} %{time_total} %{remote_ip} %{http_version}\n' -H 'Origin: https://www.baseweight.co' https://baseweight-service.fly.dev/v1/meta`. It was sent at 2026-11-01T20:15:44.678Z to release v5, the first to serve this string, and answered `200` in 0.46 s. The saved files' paths are shortened here.
+- **Command:** `curl -sS -v --max-time 150 -D meta.headers -o meta.body -w '%{http_code} %{time_total} %{remote_ip} %{http_version}\n' -H 'Origin: https://www.baseweight.co' https://baseweight-service.fly.dev/v1/meta`. It was sent at 2026-11-01T20:34:16.463Z to release v6, deployed from `3acf6d5`, and answered `200` in 0.44 s. The saved files' paths are shortened here.
 - The string is that response's `attribution` field, copied out of the saved body by script rather than retyped. The whole response is pasted under `GET /v1/meta` in Contract.
 - The passages' authors are credited only by each citation's link, the credit Wikipedia's terms of use let them be given, which the string no longer describes. Wherever the site shows a passage, it shows that citation's `page_title` and links its `url`, the article whose history lists them (ADR 0066).
 
