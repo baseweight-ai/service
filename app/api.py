@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, get_args
 
 import numpy as np
 import psycopg
@@ -647,25 +647,31 @@ def recalled(question: str, stages: Stages, tab: budget.Tab, most: budget.Ceilin
     )
 
 
-# In ladder order, the order a comparison answers in.
+STAGES = get_args(schemas.StageName)
+# In ladder order, the order a comparison answers in: each rung's label, search and the stages it
+# runs, which every response states whether the rung answers or fails.
 RUNGS = {
     "closed_book": (
         "No search: the model answers from what it learned in training, and cites nothing.",
         None,
+        frozenset({"generate"}),
     ),
     "bm25": (
         "Keyword search: the passages sharing most of the question's words, ranked by BM25.",
         searched_bm25,
+        frozenset({"bm25", "generate", "verify"}),
     ),
     "hybrid": (
         "Keyword and meaning search: BM25 and embedding similarity fused, with no rewrite or"
         " rerank.",
         searched_hybrid,
+        frozenset({"embed", "dense", "bm25", "fuse", "generate", "verify"}),
     ),
     "full": (
         "The served pipeline: the question split into searches, keyword and meaning search fused,"
         " then reranked.",
         searched_full,
+        frozenset(STAGES),
     ),
 }
 UNKNOWN = schemas.Usage(input_tokens=None, output_tokens=None, cost_usd=None)
@@ -680,7 +686,8 @@ def rung(
     most: budget.Ceilings,
     captured: bool,
 ) -> schemas.Rung:
-    label, search = RUNGS[name]
+    label, search, runs = RUNGS[name]
+    pipeline = [schemas.Stage(name=stage, runs=stage in runs) for stage in STAGES]
     started = stages.clock()
     attributes = {**invoked(name), "app.rung": name}
     try:
@@ -706,6 +713,7 @@ def rung(
             answer=None,
             citations=[],
             passage_titles=[],
+            stages=pipeline,
             latency_ms=elapsed(stages, started),
             usage=UNKNOWN,
             error=failure,
@@ -717,6 +725,7 @@ def rung(
         answer=done.answer,
         citations=done.citations,
         passage_titles=done.titles,
+        stages=pipeline,
         latency_ms=elapsed(stages, started),
         usage=schemas.Usage.model_validate(spent, from_attributes=True),
         error=None,

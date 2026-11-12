@@ -714,6 +714,13 @@
             "type": "array",
             "title": "Passage Titles"
           },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/Stage"
+            },
+            "type": "array",
+            "title": "Stages"
+          },
           "latency_ms": {
             "type": "integer",
             "title": "Latency Ms"
@@ -750,11 +757,40 @@
           "answer",
           "citations",
           "passage_titles",
+          "stages",
           "latency_ms",
           "usage",
           "error"
         ],
         "title": "Rung"
+      },
+      "Stage": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "rewrite",
+              "embed",
+              "dense",
+              "bm25",
+              "fuse",
+              "rerank",
+              "generate",
+              "verify"
+            ],
+            "title": "Name"
+          },
+          "runs": {
+            "type": "boolean",
+            "title": "Runs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "runs"
+        ],
+        "title": "Stage"
       },
       "Usage": {
         "properties": {

@@ -11,6 +11,8 @@ SESSION_ID_CHARACTERS = 128
 NO_NUL = r"^[^\x00]*$"
 
 Code = Literal["rate_limited", "budget_exhausted", "invalid_request", "upstream_error", "internal"]
+# The served pipeline's stages in the order it runs them; the dense and BM25 arms run at once.
+StageName = Literal["rewrite", "embed", "dense", "bm25", "fuse", "rerank", "generate", "verify"]
 
 
 class Body(BaseModel):
@@ -119,14 +121,25 @@ class Envelope(Body):
     error: Error
 
 
+class Stage(Body):
+    """Whether a rung's pipeline runs this stage, whatever became of the rung's run."""
+
+    name: StageName
+    runs: bool
+
+
 class Rung(Body):
-    """A failed rung names its failure in `error`, with no answer, citations, titles or usage."""
+    """A failed rung names its failure in `error`, with no answer, citations, titles or usage.
+
+    Its `stages` are its pipeline's, every stage listed, so a failed rung's are an answered one's.
+    """
 
     name: Literal["closed_book", "bm25", "hybrid", "full"]
     label: str
     answer: str | None
     citations: list[Citation]
     passage_titles: list[str]
+    stages: list[Stage]
     latency_ms: int
     usage: Usage
     error: Error | None

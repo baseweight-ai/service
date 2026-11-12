@@ -8,12 +8,35 @@ from app.budget import DAILY_CAP_USD, DailyCap, Limiter, Limits
 from tests.contract.fakes import FORD, MILL, ORIGIN, QUESTION, Service, client
 from tests.contract.test_errors import SECRET, enveloped, logged
 from tests.contract.test_limits import MOST
+from tests.contract.test_telemetry import by_shape, served
 from tests.unit.test_budget import NOON, Clock
 from tests.unit.test_rrf import capture
 
 QUERY = QUESTION["query"]
 # Each rung generates for $0.00027 and verifies for $0.000528, and no search of the fake costs.
 USAGE = {"input_tokens": 1600, "output_tokens": 212, "cost_usd": pytest.approx(0.000798)}
+# The served pipeline in the order it runs: the rewrite, the query's embedding, the dense and BM25
+# arms, their fusion, the rerank, generation and verification.
+PIPELINE = ["rewrite", "embed", "dense", "bm25", "fuse", "rerank", "generate", "verify"]
+# By the ladder: closed_book searches nothing and cites nothing to verify, bm25 searches BM25
+# alone, hybrid embeds, searches both arms and fuses them, and full is the whole pipeline.
+RUNS = {
+    "closed_book": {"generate"},
+    "bm25": {"bm25", "generate", "verify"},
+    "hybrid": {"embed", "dense", "bm25", "fuse", "generate", "verify"},
+    "full": set(PIPELINE),
+}
+# The span each stage records; `retrieve` only groups the search's stages and `judge` serves verify.
+SPANS = {
+    "rewrite": "query.rewrite",
+    "embed": "embed",
+    "dense": "retrieve.dense",
+    "bm25": "retrieve.bm25",
+    "fuse": "retrieve.fuse",
+    "rerank": "rerank",
+    "generate": "generate",
+    "verify": "verify.citations",
+}
 
 
 def compared(service, limits=None, body=QUESTION):
@@ -23,6 +46,14 @@ def compared(service, limits=None, body=QUESTION):
 def rungs(response):
     assert response.status_code == 200, response.text
     return {rung["name"]: rung for rung in response.json()["rungs"]}
+
+
+def stated(rung):
+    return [(stage["name"], stage["runs"]) for stage in rung["stages"]]
+
+
+def setup(name):
+    return [(stage, stage in RUNS[name]) for stage in PIPELINE]
 
 
 def test_each_rung_answers_in_ladder_order_under_its_name_and_a_plain_label_of_its_own():
@@ -196,3 +227,53 @@ def test_a_comparison_takes_a_question_and_a_session_and_nothing_else():
     enveloped(compared(Service(), body={**QUESTION, "top_k": 4}), 400, "invalid_request")
     enveloped(compared(Service(), body={"query": ""}), 400, "invalid_request")
     rungs(compared(Service(), body={**QUESTION, "session_id": "a-session"}))
+
+
+def test_every_rung_states_every_stage_of_the_served_pipeline_in_the_order_it_runs():
+    for rung in compared(Service()).json()["rungs"]:
+        assert [stage["name"] for stage in rung["stages"]] == PIPELINE, rung["name"]
+
+
+def test_each_rung_states_the_stages_it_skips_as_not_run_beside_those_it_runs():
+    answered = rungs(compared(Service()))
+    assert {name: stated(rung) for name, rung in answered.items()} == {
+        name: setup(name) for name in RUNS
+    }
+
+
+def test_a_rung_that_fails_partway_still_states_each_stage_it_runs_and_each_it_skips():
+    # full's rerank fails after its rewrite and its search, before it generates or verifies.
+    answered = rungs(compared(Service(fails={"rerank": RuntimeError(SECRET)})))
+    assert answered["full"]["error"]["code"] == "internal"
+    assert stated(answered["full"]) == setup("full")
+
+
+def test_rungs_the_spent_day_refuses_in_place_still_state_their_stages():
+    cap = DailyCap(DAILY_CAP_USD, Clock(NOON))
+    # $0.0001 is left: no rung reaches generation, and closed_book, which only generates, runs
+    # nothing at all.
+    cap.charge(DAILY_CAP_USD - 0.0001)
+    answered = rungs(compared(Service(), Limits(MOST, cap)))
+    assert {rung["error"]["code"] for rung in answered.values()} == {"budget_exhausted"}
+    assert {name: stated(rung) for name, rung in answered.items()} == {
+        name: setup(name) for name in RUNS
+    }
+
+
+def test_the_stages_each_rung_states_it_runs_are_the_ones_its_live_run_records(monkeypatch):
+    response, spans = served(monkeypatch, route="/v1/compare", respond=by_shape)
+    by_id = {span.context.span_id: span for span in spans}
+
+    def rung(span):
+        while span.name != "compare.rung":
+            span = by_id[span.parent.span_id]
+        return span.attributes["app.rung"]
+
+    recorded = {name: set() for name in RUNS}
+    for span in (span for span in spans if span.name in SPANS.values()):
+        recorded[rung(span)].add(span.name)
+    claimed = {
+        rung["name"]: {SPANS[stage["name"]] for stage in rung["stages"] if stage["runs"]}
+        for rung in response.json()["rungs"]
+    }
+    assert claimed == recorded

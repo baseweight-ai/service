@@ -13,7 +13,8 @@ CONTRACT = {
     "Limits": "max_turns_per_hour max_output_tokens max_steps",
     "CompareRequest": "query session_id",
     "CompareResponse": "rungs trace_id latency_ms",
-    "Rung": "name label answer citations passage_titles latency_ms usage error charged_usd",
+    "Rung": "name label answer citations passage_titles stages latency_ms usage error charged_usd",
+    "Stage": "name runs",
     "Envelope": "error",
     "Error": "code message request_id",
 }
