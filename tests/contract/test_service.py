@@ -24,7 +24,7 @@ from tests.contract.fakes import QUESTION, SETTINGS, Connection, Service, client
 from tests.contract.test_errors import logged
 from tests.integration.test_index import Fake, embedding_recipe, index_recipe, sha, temporary, unit
 from tests.integration.test_ingest import UNPARSEABLE
-from tests.integration.test_retrieval import restamp, write
+from tests.integration.test_retrieval import computed_by, restamp, write
 
 SHA = "89abcdef0123456789abcdef0123456789abcdef"
 ENVIRONMENT = {
@@ -78,6 +78,9 @@ class Gate:
 
 
 class Answers(Connection):
+    # The corpus statistics' key and row, which `computed_by` answers for the build to read.
+    key, row = ("v1", 11, 12), (2, 9.0)
+
     def __init__(self, snapshot, index):
         super().__init__(True, tuple_row)
         self.snapshot, self.index, self.statements = snapshot, index, []
@@ -89,6 +92,7 @@ class Answers(Connection):
 
 
 def test_meta_names_each_model_by_the_object_the_live_stages_run(environment):
+    computed_by(environment, lambda conn: None)
     environment.setattr(db, "connect", lambda: Answers("1:1:", ("v1", 1, 1)))
     app = create_app(settings(), live(lambda: Fake(model="served/embedder")))
     meta = TestClient(app).get("/v1/meta", headers={"Origin": "https://b.example"})
@@ -251,6 +255,41 @@ def test_the_live_stages_read_the_corpus_statistics_with_no_lock_of_their_own(
     )
     # The cache locks only to compute, so the second read goes in and out while the first is held.
     assert order == ["first in", "second in", "second out", "first out"]
+
+
+def test_the_live_build_computes_the_corpus_statistics_so_the_first_searches_compute_none(
+    environment, monkeypatch
+):
+    computed = []
+    computed_by(monkeypatch, computed.append)
+    conn = Answers("1:1:", ("v1", 1, 1))
+    environment.setattr(db, "connect", lambda: conn)
+    for search in ("retrieve", "lexical", "hybrid"):
+        monkeypatch.setattr(api, search, lambda query, *, statistics, **_: statistics(conn))
+    stages = live(Fake)
+    create_app(settings(), stages)
+    # One pass, made as the app is built, before any request.
+    assert computed == [conn]
+    query = QUESTION["query"]
+    stages.retrieve(query, (), stages.embedder, stages.scorer, lambda hits: None)
+    stages.lexical(query)
+    stages.fused(query, stages.embedder)
+    # The first search of each kind finds them stored under the key it reads.
+    assert computed == [conn]
+
+
+def test_the_build_reads_the_corpus_statistics_once_on_its_one_connection_while_it_is_open():
+    service = Service()
+    client(service)
+    [built] = service.connections
+    assert service.statistics_read == [(built, True)]
+
+
+def test_an_index_under_no_one_version_is_refused_before_its_statistics_are_read():
+    service = Service(index=Index(None, 2, 10))
+    with pytest.raises(api.Unservable, match="not built under one version"):
+        client(service)
+    assert service.statistics_read == []
 
 
 def test_health_reads_the_index_again_only_once_the_snapshot_has_moved(environment):

@@ -91,6 +91,8 @@ class Service:
         self.connections, self.questions, self.prompts, self.judged = [], [], [], []
         self.handed, self.rewrites, self.sub_queries, self.searched = [], [], [], []
         self.recalled = []
+        # Each connection the corpus statistics were read on, and whether it was open then.
+        self.statistics_read = []
         # A comparison's rungs run their stages at once, so the clock moves under a lock.
         self.now, self._ticking = 1.0, threading.Lock()
 
@@ -106,6 +108,9 @@ class Service:
     def connect(self):
         self.connections.append(Connection(**self.connection))
         return self.connections[-1]
+
+    def statistics(self, conn):
+        self.statistics_read.append((conn, not conn.closed))
 
     def rewrite(self, query, generator):
         self.handed.append(generator)
@@ -169,6 +174,7 @@ class Service:
             fused=self.fused,
             closed_book=self.closed_book,
             index=lambda conn: self.index,
+            statistics=self.statistics,
             generate=self.generate,
             verify=self.verify,
             embedder=self.embedder,

@@ -42,6 +42,7 @@ from app.generation import (
 from app.middleware.guards import CLOSE, BoundedBody, ListedOrigins
 from app.retrieval import (
     MAX_TERMS,
+    Corpus,
     CorpusCache,
     Hit,
     Ranking,
@@ -185,6 +186,7 @@ class Stages:
 
     Health and meta name each model by the object a turn runs, so what they report is what runs.
     `retrieve` hands its last argument the candidates before it reranks them.
+    `statistics` is the cache the searches read BM25's corpus statistics from.
     """
 
     connect: Callable[[], psycopg.Connection]
@@ -195,6 +197,7 @@ class Stages:
     lexical: Callable[[str], Retrieval]
     fused: Callable[[str, Embeds], Retrieval]
     index: Callable[[psycopg.Connection], Index]
+    statistics: Callable[[psycopg.Connection], Corpus]
     generate: Callable[[str, Sequence[Hit], Provider], Generation]
     closed_book: Callable[[str, Provider], Generation]
     verify: Callable[[Generation, Provider], Verification]
@@ -277,6 +280,7 @@ def live(load: Callable[[], Embeds]) -> Stages:
             query, connect=db.connect, embedder=embedder, statistics=statistics
         ),
         index=db.IndexCache(),
+        statistics=statistics,
         generate=generate,
         closed_book=lambda question, provider: generate(question, [], provider, CLOSED_BOOK),
         verify=verify,
@@ -790,8 +794,11 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
     # whoever sends one cannot drive the database, keep it from suspending or delay another probe.
     with opened(stages.connect) as conn:
         index = stages.index(conn)
-    if index.version is None:
-        raise Unservable("the index is not built under one version")
+        if index.version is None:
+            raise Unservable("the index is not built under one version")
+        # BM25's corpus statistics take a pass over every chunk: made here, before the service
+        # listens, the first search after a start finds them stored.
+        stages.statistics(conn)
     reported = schemas.Health(
         status="ok",
         git_sha=settings.git_sha,
