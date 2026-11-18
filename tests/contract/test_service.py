@@ -18,7 +18,6 @@ from app import api, db, retrieval
 from app.api import Settings, configured, create_app, live, opened, revision
 from app.db import Index
 from app.retrieval import RERANKER_MODEL
-from ingest.build_index import HNSW_INDEX
 from ingest.embed import EmbeddingFailed
 from ingest.run_ingest import INSERT_DOCUMENT
 from tests.contract.fakes import QUESTION, SETTINGS, Connection, Service, client
@@ -82,15 +81,18 @@ class Answers(Connection):
     # The corpus statistics' key and row, which `read_by` answers for the build to read.
     key, row = ("v1", 11, 12), (2, 9.0)
 
-    def __init__(self, snapshot, index):
+    def __init__(self, snapshot, index, compute="c1"):
         super().__init__(True, tuple_row)
-        self.snapshot, self.index, self.statements, self.prewarmed = snapshot, index, [], []
+        self.snapshot, self.index, self.compute = snapshot, index, compute
+        self.statements, self.prewarmed = [], []
 
     def execute(self, statement, params=None):
         self.statements.append(statement)
-        if "pg_prewarm" in statement:
+        if statement == api.STARTED:
+            return SimpleNamespace(fetchone=lambda: (self.compute,))
+        if "prewarm" in statement:
             # What it was asked to read, and a count of blocks read, which the build ignores.
-            self.prewarmed.append(params)
+            self.prewarmed.append(statement)
             return SimpleNamespace(fetchone=lambda: (1,))
         row = (self.snapshot,) if statement == db.SNAPSHOT else self.index
         return SimpleNamespace(fetchone=lambda: row)
@@ -309,15 +311,13 @@ def test_an_index_under_no_one_version_is_refused_before_its_statistics_are_read
     assert service.statistics_read == []
 
 
-def test_the_live_build_prewarms_the_hnsw_index_on_the_connection_it_reads_the_index_on(
-    environment,
-):
+def test_the_live_build_prewarms_every_relation_a_search_reads_on_its_connection(environment):
     read_by(environment, lambda conn: None)
     conn = Answers("1:1:", ("v1", 1, 1))
     environment.setattr(db, "connect", lambda: conn)
     create_app(settings(), live(Fake))
-    # Once, by the name the index build gives the index every dense search plans.
-    assert conn.prewarmed == [{"index": HNSW_INDEX}]
+    # Once: both tables with their indexes, then the chunks' TOAST table through its owner.
+    assert conn.prewarmed == [retrieval.PREWARM, retrieval.PREWARM_TOAST]
 
 
 def test_the_build_prewarms_the_dense_index_once_on_its_one_connection_while_it_is_open():
@@ -332,6 +332,136 @@ def test_an_index_under_no_one_version_is_refused_before_it_is_prewarmed():
     with pytest.raises(api.Unservable, match="not built under one version"):
         client(service)
     assert service.prewarmed == []
+
+
+class Compute(Connection):
+    """A connection to a database compute that started at `started`."""
+
+    def __init__(self, started):
+        super().__init__(True, tuple_row)
+        self.started = started
+
+    def execute(self, statement, params=None):
+        assert statement == api.STARTED
+        return SimpleNamespace(fetchone=lambda: (self.started,))
+
+
+class Waking:
+    """A warmer on a fake clock and fake connections, whose warm-ups run when `run` is called."""
+
+    def __init__(self):
+        self.now, self.started, self.fails = 1000.0, "c1", None
+        self.prewarmed, self.pending = [], []
+        self.warmer = api.Warmer(
+            lambda: Compute(self.started),
+            self.prewarm,
+            clock=lambda: self.now,
+            start=self.pending.append,
+        )
+        with opened(self.warmer.connect) as conn:
+            self.warmer.warm(conn)
+
+    def prewarm(self, conn):
+        if self.fails:
+            raise self.fails
+        self.prewarmed.append(conn.started)
+        return 1
+
+    def woken(self, after_s=0.0):
+        self.now += after_s
+        self.warmer.woken()
+        while self.pending:
+            self.pending.pop(0)()
+
+
+def test_a_wake_after_five_idle_database_minutes_warms_a_compute_that_has_restarted():
+    waking = Waking()
+    waking.started = "c2"
+    waking.woken(after_s=api.IDLE_S)
+    assert waking.prewarmed == ["c1", "c2"]
+
+
+def test_a_wake_inside_five_idle_database_minutes_starts_no_warm_up():
+    waking = Waking()
+    waking.started = "c2"
+    waking.woken(after_s=api.IDLE_S - 1)
+    assert waking.prewarmed == ["c1"]
+
+
+def test_each_use_of_the_database_starts_the_five_idle_minutes_again():
+    waking = Waking()
+    waking.started, waking.now = "c2", waking.now + 200
+    waking.warmer.connect().close()
+    waking.woken(after_s=api.IDLE_S - 1)
+    assert waking.prewarmed == ["c1"]
+
+
+def test_a_wake_on_a_compute_that_has_not_restarted_reads_nothing_again():
+    waking = Waking()
+    waking.woken(after_s=api.IDLE_S)
+    assert waking.prewarmed == ["c1"]
+
+
+def test_a_wake_while_a_warm_up_runs_starts_no_other():
+    waking = Waking()
+    waking.now += api.IDLE_S
+    waking.warmer.woken()
+    waking.warmer.woken()
+    assert len(waking.pending) == 1
+
+
+def test_a_failed_warm_up_is_logged_by_type_and_frames_and_a_later_wake_tries_again(caplog):
+    waking = Waking()
+    waking.started, waking.fails = "c2", OSError("the compute refused")
+    waking.woken(after_s=api.IDLE_S)
+    [failed] = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert "OSError" in failed and "refused" not in failed
+    waking.fails = None
+    waking.woken(after_s=api.IDLE_S)
+    assert waking.prewarmed == ["c1", "c2"]
+
+
+def test_a_request_through_flys_proxy_is_a_possible_wake_and_flys_own_check_is_not():
+    service = Service()
+    app = client(service)
+    # Fly's health check comes from its own host, and only its proxy names a client.
+    app.get("/v1/health")
+    assert service.wakes == 0
+    for path in ("/v1/health", "/v1/meta"):
+        app.get(path, headers={api.CLIENT_HEADER: "203.0.113.9"})
+    assert service.wakes == 2
+
+
+def test_every_live_search_connects_as_the_build_does_so_the_warmer_notes_each_use(
+    environment, monkeypatch
+):
+    handed = []
+    for search in ("retrieve", "lexical", "hybrid"):
+        monkeypatch.setattr(api, search, lambda query, *, connect, **_: handed.append(connect))
+    stages = live(Fake)
+    stages.retrieve(QUESTION["query"], (), stages.embedder, stages.scorer, lambda hits: None)
+    stages.lexical(QUESTION["query"])
+    stages.fused(QUESTION["query"], stages.embedder)
+    assert handed == [stages.connect] * 3
+
+
+def test_the_live_stages_warm_a_restarted_compute_after_a_wake(environment, monkeypatch):
+    read_by(environment, lambda conn: None)
+    computes = iter(("c1", "c2"))
+    opened_by_stages = []
+
+    def connect():
+        opened_by_stages.append(Answers("1:1:", ("v1", 1, 1), next(computes)))
+        return opened_by_stages[-1]
+
+    environment.setattr(db, "connect", connect)
+    monkeypatch.setattr(api, "IDLE_S", 0.0)
+    monkeypatch.setattr(api, "background", lambda run: run())
+    stages = live(Fake)
+    create_app(settings(), stages)
+    stages.woken()
+    built, woke = opened_by_stages
+    assert built.prewarmed == woke.prewarmed == [retrieval.PREWARM, retrieval.PREWARM_TOAST]
 
 
 def test_health_reads_the_index_again_only_once_the_snapshot_has_moved(environment):

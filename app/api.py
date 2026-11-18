@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from opentelemetry import trace
 from starlette.exceptions import HTTPException
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app import budget, db, schemas, telemetry
 from app.citations import Citation
@@ -88,6 +90,10 @@ PROBE = "SELECT text, embedding::text FROM chunks ORDER BY id LIMIT 1"
 FLOORS = Path(__file__).parent / "probe.toml"
 # Five attempts across 30 s, longer than the one burst of failed calls measured, about 21 s.
 PROBE_WAITS_S = (2.0, 4.0, 8.0, 16.0)
+# Neon scales its compute to zero after five idle minutes, and a compute that wakes holds none of
+# the corpus in its cache; the time it started tells one compute from the next.
+IDLE_S = 300.0
+STARTED = "SELECT pg_postmaster_start_time()"
 
 NO_TELEMETRY = {"tracing": False, "metrics": False, "logs": False}
 WAIT = {
@@ -186,21 +192,23 @@ class Stages:
     """The pipeline's stages and the objects that run its models.
 
     Health and meta name each model by the object a turn runs, so what they report is what runs.
-    `retrieve` hands its last argument the candidates before it reranks them.
-    `statistics` is the cache the searches read BM25's corpus statistics from.
-    `prewarm` reads the dense arm's index into the database's cache.
     """
 
     connect: Callable[[], psycopg.Connection]
     rewrite: Callable[[str, Serves], Rewrite]
+    # Hands its last argument the candidates before it reranks them.
     retrieve: Callable[
         [str, Sequence[str], Embeds, Scorer, Callable[[Sequence[Hit]], None]], Retrieval
     ]
     lexical: Callable[[str], Retrieval]
     fused: Callable[[str, Embeds], Retrieval]
     index: Callable[[psycopg.Connection], Index]
+    # The cache the searches read BM25's corpus statistics from.
     statistics: Callable[[psycopg.Connection], Corpus]
-    prewarm: Callable[[psycopg.Connection], int]
+    # Reads every relation a search reads into the database's cache.
+    prewarm: Callable[[psycopg.Connection], Any]
+    # Hears of each request Fly's proxy forwards, any of which may be the first after a wake.
+    woken: Callable[[], None]
     generate: Callable[[str, Sequence[Hit], Provider], Generation]
     closed_book: Callable[[str, Provider], Generation]
     verify: Callable[[Generation, Provider], Verification]
@@ -259,32 +267,102 @@ def configured(
     return Settings(git_sha, corpus, attribution, page_url, origins)
 
 
+def background(run: Callable[[], None]) -> None:
+    threading.Thread(target=run, daemon=True).start()
+
+
+class Warmer:
+    """Reads the corpus into the database's cache again when a wake may have emptied it.
+
+    A resumed process reruns nothing and a running one hears nothing when Neon scales its compute
+    to zero, so a request through Fly's proxy after IDLE_S without the database starts a warm-up
+    beside it, by the wall clock, which reads the cache again only on a compute that restarted.
+    """
+
+    def __init__(
+        self,
+        connect: Callable[[], psycopg.Connection],
+        prewarm: Callable[[psycopg.Connection], int],
+        clock: Callable[[], float] = time.time,
+        start: Callable[[Callable[[], None]], None] | None = None,
+    ):
+        self._connect, self._prewarm, self._clock = connect, prewarm, clock
+        self._start = start or background
+        self._used, self._compute = clock(), None
+        self._guard, self._warming = threading.Lock(), False
+
+    def connect(self) -> psycopg.Connection:
+        """`connect`, noting when, since every use of the database keeps its compute awake."""
+        self._used = self._clock()
+        return self._connect()
+
+    def warm(self, conn: psycopg.Connection) -> None:
+        """Read the cache on `conn` unless the compute it reaches is the one last read."""
+        compute = conn.execute(STARTED).fetchone()[0]
+        if compute != self._compute:
+            self._prewarm(conn)
+            self._compute = compute
+
+    def woken(self) -> None:
+        with self._guard:
+            if self._warming or self._clock() - self._used < IDLE_S:
+                return
+            self._warming = True
+        self._start(self._rewarm)
+
+    def _rewarm(self) -> None:
+        try:
+            with opened(self.connect) as conn:
+                self.warm(conn)
+        except Exception as error:
+            failure = type(error).__qualname__
+            LOG.error("a warm-up after a wake failed: %s\n%s", failure, telemetry.located(error))
+        finally:
+            with self._guard:
+                self._warming = False
+
+
+class Proxied:
+    """Tells `woken` of each request Fly's proxy forwards, which alone carries Fly-Client-IP."""
+
+    def __init__(self, app: ASGIApp, woken: Callable[[], None]):
+        self.app, self.woken = app, woken
+        self._header = CLIENT_HEADER.lower().encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and any(name == self._header for name, _ in scope["headers"]):
+            self.woken()
+        await self.app(scope, receive, send)
+
+
 def live(load: Callable[[], Embeds]) -> Stages:
     """`load` runs last, so a missing variable fails before the embedder is built."""
     generator, judge = OpenAICompatible.from_env(), OpenAICompatible.from_env("JUDGE_MODEL")
     scorer = Reranker.from_env()
     db.url()
     statistics = CorpusCache()
+    warmer = Warmer(lambda: db.connect(), prewarmed)
     hosted = load()
     return Stages(
-        connect=db.connect,
+        connect=warmer.connect,
         rewrite=rewrite,
         retrieve=lambda query, sub_queries, embedder, scorer, reranking: retrieve(
             query,
             sub_queries=sub_queries,
-            connect=db.connect,
+            connect=warmer.connect,
             embedder=embedder,
             scorer=scorer,
             statistics=statistics,
             reranking=reranking,
         ),
-        lexical=lambda query: lexical(query, connect=db.connect, statistics=statistics),
+        lexical=lambda query: lexical(query, connect=warmer.connect, statistics=statistics),
         fused=lambda query, embedder: hybrid(
-            query, connect=db.connect, embedder=embedder, statistics=statistics
+            query, connect=warmer.connect, embedder=embedder, statistics=statistics
         ),
         index=db.IndexCache(),
         statistics=statistics,
-        prewarm=prewarmed,
+        prewarm=warmer.warm,
+        woken=warmer.woken,
         generate=generate,
         closed_book=lambda question, provider: generate(question, [], provider, CLOSED_BOOK),
         verify=verify,
@@ -777,8 +855,9 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
     )
     app.router.route_class = Enveloped
     # Each middleware added wraps those before it: an unlisted origin is refused before anything
-    # runs, the body's bound sees every answer, CORS's preflights included, and CORS headers reach
-    # every answer to a listed origin, a body's refusal included.
+    # runs, a request the proxy forwards is then heard as a possible wake, the body's bound sees
+    # every answer, CORS's preflights included, and CORS headers reach every answer to a listed
+    # origin, a body's refusal included.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.origins),
@@ -787,6 +866,7 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         expose_headers=["Retry-After"],
     )
     app.add_middleware(BoundedBody, limit=BODY_BYTES)
+    app.add_middleware(Proxied, woken=stages.woken)
     app.add_middleware(
         ListedOrigins,
         origins=settings.origins,

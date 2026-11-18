@@ -37,7 +37,6 @@ from corpora.kilt.parse import parse
 from corpora.kilt.pipeline import embedder
 from ingest.build_index import (
     HNSW,
-    HNSW_INDEX,
     RERANK_CANDIDATES,
     RESTAMP,
     build_index,
@@ -697,16 +696,25 @@ def test_the_dense_arm_returns_its_full_depth_from_the_real_index():
         assert len(dense(conn, Fake().query("any question at all").tolist())) == RERANK_CANDIDATES
 
 
+# Both tables, each of their indexes, and the chunks' TOAST table with its index.
+SEARCHED = """
+SELECT (sum(pg_relation_size(r)) / current_setting('block_size')::int)::bigint FROM (
+    SELECT 'chunks'::regclass AS r UNION ALL SELECT 'documents'::regclass
+    UNION ALL SELECT indexrelid FROM pg_index
+        WHERE indrelid IN ('chunks'::regclass, 'documents'::regclass)
+    UNION ALL SELECT reltoastrelid FROM pg_class WHERE oid = 'chunks'::regclass
+    UNION ALL SELECT i.indexrelid FROM pg_index AS i
+        JOIN pg_class AS c ON i.indrelid = c.reltoastrelid WHERE c.oid = 'chunks'::regclass
+) AS searched
+"""
+
+
 @pytest.mark.db
-def test_the_service_role_prewarms_every_block_of_the_real_hnsw_index():
+def test_the_service_role_prewarms_every_block_a_search_reads():
     # db.connect() connects as the service's own role, which owns no table.
     with db.connect() as conn:
-        size, block = conn.execute(
-            "SELECT pg_relation_size(%s::regclass), current_setting('block_size')::int",
-            (HNSW_INDEX,),
-        ).fetchone()
-        # pg_prewarm counts the blocks it read; the whole main fork is its size over a block's.
-        assert retrieval.prewarmed(conn) == size // block
+        # pg_prewarm counts the blocks it read; a whole main fork is its size over a block's.
+        assert retrieval.prewarmed(conn) == conn.execute(SEARCHED).fetchone()[0]
 
 
 @pytest.mark.network

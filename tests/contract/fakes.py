@@ -93,8 +93,10 @@ class Service:
         self.recalled = []
         # Each connection the corpus statistics were read on, and whether it was open then.
         self.statistics_read = []
-        # Likewise for each connection the dense index was prewarmed on.
+        # Likewise for each connection the corpus was prewarmed on.
         self.prewarmed = []
+        # How many requests through Fly's proxy were reported as a possible wake.
+        self.wakes = 0
         # A comparison's rungs run their stages at once, so the clock moves under a lock.
         self.now, self._ticking = 1.0, threading.Lock()
 
@@ -116,6 +118,9 @@ class Service:
 
     def prewarm(self, conn):
         self.prewarmed.append((conn, not conn.closed))
+
+    def woken(self):
+        self.wakes += 1
 
     def rewrite(self, query, generator):
         self.handed.append(generator)
@@ -181,6 +186,7 @@ class Service:
             index=lambda conn: self.index,
             statistics=self.statistics,
             prewarm=self.prewarm,
+            woken=self.woken,
             generate=self.generate,
             verify=self.verify,
             embedder=self.embedder,

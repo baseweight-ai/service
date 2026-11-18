@@ -79,6 +79,19 @@ def test_app_only_reads_corpus_tables(sessions):
     assert set(rows) == {(t, True, False) for t in CORPUS_TABLES}
 
 
+def test_the_toast_warm_up_runs_as_its_owner_on_a_fixed_path_and_only_named_roles_may_call_it(
+    sessions,
+):
+    query = (
+        "SELECT p.prosecdef, p.proconfig, has_function_privilege(p.oid, 'EXECUTE'),"
+        " EXISTS (SELECT FROM aclexplode(p.proacl) AS a WHERE a.grantee = 0)"
+        " FROM pg_proc AS p WHERE p.oid = 'public.prewarm_chunks_toast()'::regprocedure"
+    )
+    row = sessions[TENANTS[0]].execute(query).fetchone()
+    # PUBLIC, grantee 0, may not call it; the service's role may.
+    assert row == (True, ["search_path=pg_catalog, pg_temp"], True, False)
+
+
 def test_chunks_name_their_document_source_doc_id(sessions):
     cursor = sessions[TENANTS[0]].execute("SELECT * FROM chunks LIMIT 0")
     columns = {column.name for column in cursor.description}

@@ -25,7 +25,6 @@ from ingest.build_index import (
     CORPUS,
     CORPUS_KEY,
     HNSW_EF_SEARCH,
-    HNSW_INDEX,
     LENGTH,
     PROMPT_CHUNKS,
     RERANK_CANDIDATES,
@@ -75,7 +74,15 @@ DENSE = (
     " WHERE embedding IS NOT NULL ORDER BY embedding <=> %(embedding)s::halfvec LIMIT %(k)s)"
     " AS nearest ORDER BY similarity DESC, id"
 )
-PREWARM = "SELECT pg_prewarm(%(index)s::regclass)"
+# Every relation a search reads: both tables and each of their indexes, and through a function its
+# owner defines, the chunks' TOAST table, which holds their text-search vectors and which this role
+# may not read into the cache itself.
+PREWARM = (
+    "SELECT coalesce(sum(pg_prewarm(oid)), 0)::bigint FROM pg_class"
+    " WHERE oid IN ('chunks'::regclass, 'documents'::regclass) OR oid IN (SELECT indexrelid"
+    " FROM pg_index WHERE indrelid IN ('chunks'::regclass, 'documents'::regclass))"
+)
+PREWARM_TOAST = "SELECT prewarm_chunks_toast()"
 STORED = (
     "SELECT chunks, mean_length FROM corpus_statistics"
     " WHERE index_version = %s AND first_chunk = %s AND last_chunk = %s"
@@ -385,12 +392,12 @@ def dense(
 
 
 def prewarmed(conn: psycopg.Connection) -> int:
-    """The count of the HNSW index's blocks read into the database's cache, in order.
+    """The count of blocks of every relation a search reads, read into the database's cache.
 
-    A dense search reads the index a page at a time, and on a database that has just resumed each
-    page is a trip to storage; read here, the pages a search needs are in the cache.
+    A search reads them a page at a time, and on a database that has just resumed each page is a
+    trip to storage; read here in order, the pages a search needs are in the cache.
     """
-    return conn.execute(PREWARM, {"index": HNSW_INDEX}).fetchone()[0]
+    return sum(conn.execute(statement).fetchone()[0] for statement in (PREWARM, PREWARM_TOAST))
 
 
 def bm25(
