@@ -20,7 +20,9 @@ A warm-up could be started by the first request through Fly's proxy after five m
 
 **What was read.** ADRs 0047, 0069 and 0070 in full, with 0064's host, trial and secrets, `docs/DESIGN.md` §6's health and §9's least privilege. The others were searched for "suspend", "resume", "wake", "warm" and "SECURITY DEFINER", for anything that constrains when the database may be reached, and none did beyond ADR 0047.
 
-**Size.** The code came to 121 changed lines, the migration to 21 and the tests to 199, with 4 lines of notes in ADRs 0047 and 0069 and this ADR's 27: 372 in all, under CLAUDE.md's limit of about 400.
+**Size.** The code came to 121 changed lines, the migration to 21 and the tests to 199, with 4 lines of notes in ADRs 0047 and 0069 and this ADR's 27: 372 in all, under CLAUDE.md's limit of about 400. The clean deploy's part came to 15 changed lines in `HANDOFF.md`, beside the paragraph below and this sentence.
+
+**Deployed.** Release v12 was deployed on 2026-11-18 from commit `ffc4c62` with no uncommitted change, v11's code built from its commit, and left the Machine stopped. A health request sent as the deploy ended found it stopped and Neon's compute suspended: by Fly's log the Machine started at 11:55:28 PST and uvicorn listened about 19 s later, as v11's had, and the request was answered in 23.70 s with `git_sha` `ffc4c62ddf6e2b31c22ef00810e972e4839b8067`.
 
 ## Consequences
 
