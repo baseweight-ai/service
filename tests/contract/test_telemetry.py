@@ -38,7 +38,7 @@ ROWS = {
     retrieval.DENSE: [(11, 0.9), (12, 0.8)],
     retrieval.BM25: [(12, 2.0), (11, 1.5)],
     retrieval.CORPUS_KEY: [(INDEX_VERSION, 11, 12)],
-    retrieval.CORPUS: [(2, 9.0)],
+    retrieval.STORED: [(2, 9.0)],
     retrieval.READ: [(*FORDED, "Larkmoor"), (*MILLED, "Larkmoor")],
     retrieval.EXPORT: [("snap-1",)],
     # Two search terms a query: larkmoor and grow in the question, age and ford in the sub-query,

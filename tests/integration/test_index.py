@@ -7,6 +7,8 @@ import pytest
 from app import db
 from corpora.kilt.parse import parse
 from ingest.build_index import (
+    CORPUS,
+    CORPUS_KEY,
     HNSW,
     NEAREST,
     build_index,
@@ -201,9 +203,20 @@ def temporary(conn, *tables):
 def scratch():
     """The fixture in temporary tables, so the real corpus is neither read nor changed."""
     with connect() as conn, conn.transaction(force_rollback=True):
-        temporary(conn, "documents", "chunks")
+        temporary(conn, "documents", "chunks", "corpus_statistics")
         run_ingest(SOURCE, parse, tokenize, gold={}, conn=conn)
         yield conn
+
+
+@pytest.mark.db
+def test_the_build_stores_the_statistics_of_the_corpus_it_stamps_under_its_key_once(scratch):
+    build_index(scratch, Fake())
+    key = scratch.execute(CORPUS_KEY).fetchone()
+    assert key[0] == INDEX_VERSION
+    # A second build finds every chunk stamped and the row stored, and stores no other.
+    build_index(scratch, Fake())
+    stored = scratch.execute("SELECT * FROM corpus_statistics").fetchall()
+    assert stored == [(*key, *scratch.execute(CORPUS).fetchone())]
 
 
 @pytest.mark.db

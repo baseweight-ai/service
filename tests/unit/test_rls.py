@@ -10,7 +10,7 @@ pytestmark = pytest.mark.db
 
 TENANTS = ("rls-test-tenant-a", "rls-test-tenant-b")
 TENANT_TABLES = ("eval_runs", "memories")
-CORPUS_TABLES = ("chunks", "documents")
+CORPUS_TABLES = ("chunks", "documents", "corpus_statistics")
 
 
 def delete_rows(sessions: dict[str, psycopg.Connection]) -> None:

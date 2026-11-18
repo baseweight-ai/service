@@ -21,7 +21,16 @@ from psycopg import sql
 from psycopg.rows import tuple_row
 
 from app import telemetry
-from ingest.build_index import HNSW_EF_SEARCH, HNSW_INDEX, PROMPT_CHUNKS, RERANK_CANDIDATES, RRF_K
+from ingest.build_index import (
+    CORPUS,
+    CORPUS_KEY,
+    HNSW_EF_SEARCH,
+    HNSW_INDEX,
+    LENGTH,
+    PROMPT_CHUNKS,
+    RERANK_CANDIDATES,
+    RRF_K,
+)
 from ingest.embed import (
     NUMBER_BYTES,
     OPENER,
@@ -60,7 +69,6 @@ def lexemes(text: str) -> str:
     return f"tsvector_to_array(to_tsvector('{TEXT_SEARCH_CONFIG}', {text}))"
 
 
-LENGTH = "(SELECT sum(cardinality(u.positions)) FROM unnest(tsv) AS u)"
 DENSE = (
     "SELECT id, similarity FROM (SELECT id,"
     " 1 - (embedding <=> %(embedding)s::halfvec) AS similarity FROM chunks"
@@ -68,9 +76,9 @@ DENSE = (
     " AS nearest ORDER BY similarity DESC, id"
 )
 PREWARM = "SELECT pg_prewarm(%(index)s::regclass)"
-CORPUS = f"SELECT count(*), coalesce(avg(coalesce({LENGTH}, 0)), 0)::float8 FROM chunks"
-CORPUS_KEY = (
-    "SELECT (SELECT index_version FROM chunks ORDER BY id LIMIT 1), min(id), max(id) FROM chunks"
+STORED = (
+    "SELECT chunks, mean_length FROM corpus_statistics"
+    " WHERE index_version = %s AND first_chunk = %s AND last_chunk = %s"
 )
 BM25 = rf"""
 WITH query AS MATERIALIZED (
@@ -194,7 +202,9 @@ def _retrieved(hits: Sequence[Hit]) -> dict[str, Any]:
 
 
 def _rows(
-    conn: psycopg.Connection, query: str, params: Mapping[str, Any] | None = None
+    conn: psycopg.Connection,
+    query: str,
+    params: Mapping[str, Any] | Sequence[Any] | None = None,
 ) -> list[tuple[Any, ...]]:
     with conn.cursor(row_factory=tuple_row) as cursor:
         return cursor.execute(query, params).fetchall()
@@ -286,28 +296,39 @@ def _joined(conn: psycopg.Connection, snapshot: str) -> Iterator[None]:
 
 
 def corpus(conn: psycopg.Connection) -> Corpus:
+    """The pass over every chunk that the index build stores, and the service never makes."""
     return Corpus(*_rows(conn, CORPUS)[0])
 
 
+def stored(conn: psycopg.Connection, key: Sequence[Any]) -> Corpus:
+    """The statistics the index build stored for the corpus under `key`, refused if none."""
+    if not (rows := _rows(conn, STORED, key)):
+        raise Unservable(
+            f"no corpus statistics are stored under the key {tuple(key)}; the index build stores"
+            " them"
+        )
+    return Corpus(*rows[0])
+
+
 class CorpusCache:
-    """`corpus`, computed again once the key moves, as it does with every ingest.
+    """`stored`, read again once the key moves, as it does with every ingest.
 
     Chunk ids are never reused, so the key's id range moves even when the index version does not.
-    The key is read with no lock held, so a caller waits only while another computes.
+    The key is read with no lock held, so a caller waits only while another reads a new key's row.
     """
 
     def __init__(self) -> None:
         self._cached: tuple[tuple[Any, ...], Corpus] | None = None
-        self._computing = threading.Lock()
+        self._reading = threading.Lock()
 
     def __call__(self, conn: psycopg.Connection) -> Corpus:
         key, cached = _rows(conn, CORPUS_KEY)[0], self._cached
         if cached is None or cached[0] != key:
-            with self._computing:
-                # A caller that waited here may find its key computed by the one before it.
+            with self._reading:
+                # A caller that waited here may find its key read by the one before it.
                 cached = self._cached
                 if cached is None or cached[0] != key:
-                    cached = self._cached = (key, corpus(conn))
+                    cached = self._cached = (key, stored(conn, key))
         return cached[1]
 
 
@@ -381,7 +402,8 @@ def bm25(
 ) -> list[Scored]:
     """Okapi BM25 over any of `query`'s lexemes, summed in byte order so ties hold under any plan.
 
-    `corpus` takes a pass over every chunk, so callers take it from a `CorpusCache`.
+    The index build stores `corpus`, a pass over every chunk, so callers read it from a
+    `CorpusCache`.
     """
     searched = _searched("bm25", k, query_index)
     with telemetry.span(

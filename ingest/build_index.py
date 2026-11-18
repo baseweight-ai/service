@@ -43,6 +43,21 @@ NEAREST = (
     "SELECT source_doc_id, paragraph_from, paragraph_to FROM chunks"
     " ORDER BY embedding <=> %(embedding)s::halfvec LIMIT %(k)s"
 )
+# A chunk's length as BM25 scores it: its lexemes, counted with repeats.
+LENGTH = "(SELECT sum(cardinality(u.positions)) FROM unnest(tsv) AS u)"
+MEAN = f"coalesce(avg(coalesce({LENGTH}, 0)), 0)::float8"
+# A corpus's key: its lowest chunk's index version, which hashes the build's configuration rather
+# than the corpus, with its lowest and highest chunk ids, which no reingest reuses.
+KEYED = "(SELECT index_version FROM chunks ORDER BY id LIMIT 1), min(id), max(id)"
+CORPUS_KEY = f"SELECT {KEYED} FROM chunks"
+CORPUS = f"SELECT count(*), {MEAN} FROM chunks"
+STATISTICS = (
+    "INSERT INTO corpus_statistics (index_version, first_chunk, last_chunk, chunks, mean_length)"
+    f" SELECT * FROM (SELECT {KEYED}, count(*), {MEAN} FROM chunks HAVING count(*) > 0)"
+    " AS built (index_version, first_chunk, last_chunk, chunks, mean_length)"
+    " WHERE NOT EXISTS (SELECT FROM corpus_statistics AS s WHERE (s.index_version, s.first_chunk,"
+    " s.last_chunk) = (built.index_version, built.first_chunk, built.last_chunk))"
+)
 
 
 @dataclass(frozen=True)
@@ -142,6 +157,7 @@ def build_index(conn: psycopg.Connection, embedder: Embedder) -> Built:
             )
         if restamped:
             _rebuild(conn, stamp)
+        store_statistics(conn)
     return Built(
         vectors,
         graph,
@@ -151,6 +167,15 @@ def build_index(conn: psycopg.Connection, embedder: Embedder) -> Built:
         embedded - start,
         time.monotonic() - embedded,
     )
+
+
+def store_statistics(conn: psycopg.Connection) -> None:
+    """Store BM25's statistics for the corpus the chunks hold, once for its key.
+
+    The service reads them and never computes them, so it serves a corpus only once a build has
+    stored them.
+    """
+    conn.execute(STATISTICS)
 
 
 def sample_query(conn: psycopg.Connection, embedder: Embedder, query: str) -> Sample:

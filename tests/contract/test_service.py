@@ -14,7 +14,7 @@ from fastapi import FastAPI
 from psycopg.rows import tuple_row
 from starlette.testclient import TestClient
 
-from app import api, db
+from app import api, db, retrieval
 from app.api import Settings, configured, create_app, live, opened, revision
 from app.db import Index
 from app.retrieval import RERANKER_MODEL
@@ -25,7 +25,7 @@ from tests.contract.fakes import QUESTION, SETTINGS, Connection, Service, client
 from tests.contract.test_errors import logged
 from tests.integration.test_index import Fake, embedding_recipe, index_recipe, sha, temporary, unit
 from tests.integration.test_ingest import UNPARSEABLE
-from tests.integration.test_retrieval import computed_by, restamp, write
+from tests.integration.test_retrieval import read_by, restamp, write
 
 SHA = "89abcdef0123456789abcdef0123456789abcdef"
 ENVIRONMENT = {
@@ -79,7 +79,7 @@ class Gate:
 
 
 class Answers(Connection):
-    # The corpus statistics' key and row, which `computed_by` answers for the build to read.
+    # The corpus statistics' key and row, which `read_by` answers for the build to read.
     key, row = ("v1", 11, 12), (2, 9.0)
 
     def __init__(self, snapshot, index):
@@ -97,7 +97,7 @@ class Answers(Connection):
 
 
 def test_meta_names_each_model_by_the_object_the_live_stages_run(environment):
-    computed_by(environment, lambda conn: None)
+    read_by(environment, lambda conn: None)
     environment.setattr(db, "connect", lambda: Answers("1:1:", ("v1", 1, 1)))
     app = create_app(settings(), live(lambda: Fake(model="served/embedder")))
     meta = TestClient(app).get("/v1/meta", headers={"Origin": "https://b.example"})
@@ -258,29 +258,41 @@ def test_the_live_stages_read_the_corpus_statistics_with_no_lock_of_their_own(
     order = gate.race(
         lambda name: stages.retrieve(name, (), stages.embedder, stages.scorer, lambda hits: None)
     )
-    # The cache locks only to compute, so the second read goes in and out while the first is held.
+    # The cache locks only to read a new key's row, so the second goes in and out while the first
+    # is held.
     assert order == ["first in", "second in", "second out", "first out"]
 
 
-def test_the_live_build_computes_the_corpus_statistics_so_the_first_searches_compute_none(
+def test_the_live_build_reads_the_stored_corpus_statistics_so_the_first_searches_read_none(
     environment, monkeypatch
 ):
-    computed = []
-    computed_by(monkeypatch, computed.append)
+    read = []
+    read_by(monkeypatch, read.append)
     conn = Answers("1:1:", ("v1", 1, 1))
     environment.setattr(db, "connect", lambda: conn)
     for search in ("retrieve", "lexical", "hybrid"):
         monkeypatch.setattr(api, search, lambda query, *, statistics, **_: statistics(conn))
     stages = live(Fake)
     create_app(settings(), stages)
-    # One pass, made as the app is built, before any request.
-    assert computed == [conn]
+    # One read, made as the app is built, before any request.
+    assert read == [conn]
     query = QUESTION["query"]
     stages.retrieve(query, (), stages.embedder, stages.scorer, lambda hits: None)
     stages.lexical(query)
     stages.fused(query, stages.embedder)
-    # The first search of each kind finds them stored under the key it reads.
-    assert computed == [conn]
+    # The first search of each kind finds them cached under the key it reads.
+    assert read == [conn]
+
+
+def test_a_live_build_over_a_corpus_with_no_statistics_stored_refuses_to_start(environment):
+    def keyed(conn, query, params=None):
+        # The key is read, and no row is stored under it.
+        return [conn.key] if query == retrieval.CORPUS_KEY else []
+
+    environment.setattr(retrieval, "_rows", keyed)
+    environment.setattr(db, "connect", lambda: Answers("1:1:", ("v1", 1, 1)))
+    with pytest.raises(api.Unservable, match="no corpus statistics are stored"):
+        create_app(settings(), live(Fake))
 
 
 def test_the_build_reads_the_corpus_statistics_once_on_its_one_connection_while_it_is_open():
@@ -300,7 +312,7 @@ def test_an_index_under_no_one_version_is_refused_before_its_statistics_are_read
 def test_the_live_build_prewarms_the_hnsw_index_on_the_connection_it_reads_the_index_on(
     environment,
 ):
-    computed_by(environment, lambda conn: None)
+    read_by(environment, lambda conn: None)
     conn = Answers("1:1:", ("v1", 1, 1))
     environment.setattr(db, "connect", lambda: conn)
     create_app(settings(), live(Fake))

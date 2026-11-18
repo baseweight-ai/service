@@ -22,6 +22,7 @@ from app.retrieval import (
     Reranker,
     Retrieval,
     Scored,
+    Unservable,
     bm25,
     corpus,
     dense,
@@ -34,7 +35,14 @@ from app.retrieval import (
 from corpora.kilt import page_id
 from corpora.kilt.parse import parse
 from corpora.kilt.pipeline import embedder
-from ingest.build_index import HNSW, HNSW_INDEX, RERANK_CANDIDATES, RESTAMP, build_index
+from ingest.build_index import (
+    HNSW,
+    HNSW_INDEX,
+    RERANK_CANDIDATES,
+    RESTAMP,
+    build_index,
+    store_statistics,
+)
 from ingest.run_ingest import INSERT_CHUNK, INSERT_DOCUMENT, connect, run_ingest
 from tests.integration.test_index import INDEX_VERSION, MODEL, PROVIDER, Fake, plan, temporary, unit
 from tests.integration.test_ingest import SOURCE
@@ -100,14 +108,14 @@ def owner():
 @pytest.fixture
 def otters(owner):
     """Five chunks, c1 to c5 in id order, few and short enough to score by hand."""
-    temporary(owner, "chunks")
+    temporary(owner, "chunks", "corpus_statistics")
     write(owner, OTTERS)
     return owner
 
 
 @pytest.fixture
 def indexed(owner):
-    temporary(owner, "documents", "chunks")
+    temporary(owner, "documents", "chunks", "corpus_statistics")
     run_ingest(SOURCE, parse, tokenize, gold={}, conn=owner)
     build_index(owner, Fake())
     return owner
@@ -121,7 +129,7 @@ def shared():
         conn.execute(f"CREATE SCHEMA {SNAPSHOT}")
         try:
             conn.execute(f"SET search_path TO {SNAPSHOT}, public")
-            for table in ("documents", "chunks"):
+            for table in ("documents", "chunks", "corpus_statistics"):
                 conn.execute(
                     f"CREATE TABLE {table} (LIKE public.{table} INCLUDING ALL EXCLUDING INDEXES)"
                 )
@@ -251,12 +259,12 @@ class Keyed:
         self.name, self.key, self.row = name, key, row
 
 
-def computed_by(monkeypatch, computing):
+def read_by(monkeypatch, reading):
 
     def rows(conn, query, params=None):
         if query == retrieval.CORPUS_KEY:
             return [conn.key]
-        computing(conn)
+        reading(conn)
         return [conn.row]
 
     monkeypatch.setattr(retrieval, "_rows", rows)
@@ -294,40 +302,40 @@ def test_dense_opens_a_transaction_for_its_setting_only_where_none_is_open(statu
     assert conn.blocks == blocks
 
 
-def test_callers_that_find_the_same_new_key_at_once_compute_the_statistics_once(monkeypatch):
-    computed, inside, released = [], threading.Event(), threading.Event()
+def test_callers_that_find_the_same_new_key_at_once_read_the_statistics_once(monkeypatch):
+    read, inside, released = [], threading.Event(), threading.Event()
 
-    def computing(conn):
-        computed.append(conn.name)
+    def reading(conn):
+        read.append(conn.name)
         inside.set()
         released.wait(5)
 
-    computed_by(monkeypatch, computing)
+    read_by(monkeypatch, reading)
     cache = CorpusCache()
     first = threading.Thread(target=cache, args=(Keyed("first", (11, 20)),))
     first.start()
     inside.wait(5)
     second = threading.Thread(target=cache, args=(Keyed("second", (11, 20)),))
     second.start()
-    # The key the second read is not stored yet, so it waits on the first's computation.
+    # The key the second read is not cached yet, so it waits on the first's read.
     second.join(0.5)
     released.set()
     for caller in (first, second):
         caller.join(5)
-    assert computed == ["first"]
+    assert read == ["first"]
 
 
-def test_a_caller_whose_key_is_stored_is_answered_while_another_computes_a_new_one(monkeypatch):
+def test_a_caller_whose_key_is_cached_is_answered_while_another_reads_a_new_one(monkeypatch):
     inside, released = threading.Event(), threading.Event()
 
-    def computing(conn):
+    def reading(conn):
         if conn.name == "new":
             inside.set()
             released.wait(5)
 
-    computed_by(monkeypatch, computing)
+    read_by(monkeypatch, reading)
     cache = CorpusCache()
-    assert cache(Keyed("stored", (1, 10))) == Corpus(5, 2.0)
+    assert cache(Keyed("cached", (1, 10))) == Corpus(5, 2.0)
     new = threading.Thread(target=cache, args=(Keyed("new", (11, 20), (6, 3.0)),))
     new.start()
     inside.wait(5)
@@ -340,32 +348,48 @@ def test_a_caller_whose_key_is_stored_is_answered_while_another_computes_a_new_o
 
 
 @pytest.mark.db
-def test_the_corpus_cache_recomputes_when_the_index_version_changes(otters):
+def test_the_corpus_cache_reads_what_the_build_stored_under_each_index_version(otters):
     cache = CorpusCache()
     restamp(otters, "v1")
+    store_statistics(otters)
     assert cache(otters) == Corpus(5, 2.4)
-    # c4 grows from 1 lexeme to 2 while the key holds, so the cache keeps what it computed.
+    # c4 grows from 1 lexeme to 2 while the key holds, so the cache keeps what it read.
     otters.execute(
         "UPDATE chunks SET text = 'heron heron', tsv = to_tsvector('english', 'heron heron')"
         " WHERE source_doc_id = 'c4'"
     )
     assert cache(otters) == Corpus(5, 2.4)
-    # Under a new index version it computes again: lengths 3, 2, 3, 2 and 3, mean 13/5 = 2.6.
+    # Under a new index version the build stores again: lengths 3, 2, 3, 2 and 3, mean 13/5 = 2.6.
     restamp(otters, "v2")
+    store_statistics(otters)
     assert cache(otters) == Corpus(5, 2.6)
 
 
 @pytest.mark.db
-def test_the_corpus_cache_recomputes_after_a_reingest_that_keeps_the_index_version(otters):
+def test_the_corpus_cache_reads_the_new_corpus_after_a_reingest_that_keeps_the_index_version(
+    otters,
+):
     cache = CorpusCache()
     restamp(otters, "v1")
+    store_statistics(otters)
     assert cache(otters) == Corpus(5, 2.4)
     # A reingest writes new rows with new ids. Its c4 holds 2 lexemes rather than 1, so the mean
     # is (3 + 2 + 3 + 2 + 3) / 5 = 13/5 = 2.6, stamped with the same index version as before.
     otters.execute("TRUNCATE chunks")
     write(otters, [*OTTERS[:3], "heron heron", OTTERS[4]])
     restamp(otters, "v1")
+    # The old corpus's row, under the same version and the old ids, is not taken for this one.
+    with pytest.raises(Unservable, match="no corpus statistics are stored"):
+        cache(otters)
+    store_statistics(otters)
     assert cache(otters) == Corpus(5, 2.6)
+
+
+@pytest.mark.db
+def test_the_real_corpus_reads_back_the_statistics_its_pass_gives():
+    # As the service's own role, which reads the stored statistics and computes none.
+    with db.connect() as conn:
+        assert CorpusCache()(conn) == corpus(conn)
 
 
 @pytest.mark.db

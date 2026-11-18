@@ -800,10 +800,10 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         index = stages.index(conn)
         if index.version is None:
             raise Unservable("the index is not built under one version")
-        # BM25's corpus statistics take a pass over every chunk: made here, before the service
-        # listens, the first search after a start finds them stored.
+        # BM25's corpus statistics, as the index build stored them: read here, before the service
+        # listens, a corpus with none stored refuses the start, and the first search finds them.
         stages.statistics(conn)
-        # Likewise the dense arm's index, which a database that has just resumed reads from storage.
+        # The dense arm's index, which a database that has just resumed reads from storage.
         stages.prewarm(conn)
     reported = schemas.Health(
         status="ok",
