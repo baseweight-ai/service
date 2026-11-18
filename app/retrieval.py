@@ -21,7 +21,7 @@ from psycopg import sql
 from psycopg.rows import tuple_row
 
 from app import telemetry
-from ingest.build_index import HNSW_EF_SEARCH, PROMPT_CHUNKS, RERANK_CANDIDATES, RRF_K
+from ingest.build_index import HNSW_EF_SEARCH, HNSW_INDEX, PROMPT_CHUNKS, RERANK_CANDIDATES, RRF_K
 from ingest.embed import (
     NUMBER_BYTES,
     OPENER,
@@ -67,6 +67,7 @@ DENSE = (
     " WHERE embedding IS NOT NULL ORDER BY embedding <=> %(embedding)s::halfvec LIMIT %(k)s)"
     " AS nearest ORDER BY similarity DESC, id"
 )
+PREWARM = "SELECT pg_prewarm(%(index)s::regclass)"
 CORPUS = f"SELECT count(*), coalesce(avg(coalesce({LENGTH}, 0)), 0)::float8 FROM chunks"
 CORPUS_KEY = (
     "SELECT (SELECT index_version FROM chunks ORDER BY id LIMIT 1), min(id), max(id) FROM chunks"
@@ -360,6 +361,15 @@ def dense(
             hits = [Scored(*row) for row in _rows(conn, DENSE, {"embedding": embedding, "k": k})]
         span.set_attributes(_found(hits))
     return hits
+
+
+def prewarmed(conn: psycopg.Connection) -> int:
+    """The count of the HNSW index's blocks read into the database's cache, in order.
+
+    A dense search reads the index a page at a time, and on a database that has just resumed each
+    page is a trip to storage; read here, the pages a search needs are in the cache.
+    """
+    return conn.execute(PREWARM, {"index": HNSW_INDEX}).fetchone()[0]
 
 
 def bm25(

@@ -47,6 +47,8 @@ ROWS = {
     # What the app reads of its index as it is built: one page and its two chunks.
     db.SNAPSHOT: [("1:1:",)],
     db.INDEX: [(INDEX_VERSION, 1, 2)],
+    # And the count of the dense index's blocks it prewarms, which nothing reads.
+    retrieval.PREWARM: [(1,)],
 }
 # The question needs one search, so the rewrite adds none, and the reranker keeps 11 before 12.
 REWRITTEN = reply({"sub_queries": []}, GENERATOR, {"prompt_tokens": 450, "completion_tokens": 83})

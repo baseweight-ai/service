@@ -55,6 +55,7 @@ from app.retrieval import (
     hybrid,
     lexical,
     opened,
+    prewarmed,
     prompt_chunks,
     retrieve,
 )
@@ -187,6 +188,7 @@ class Stages:
     Health and meta name each model by the object a turn runs, so what they report is what runs.
     `retrieve` hands its last argument the candidates before it reranks them.
     `statistics` is the cache the searches read BM25's corpus statistics from.
+    `prewarm` reads the dense arm's index into the database's cache.
     """
 
     connect: Callable[[], psycopg.Connection]
@@ -198,6 +200,7 @@ class Stages:
     fused: Callable[[str, Embeds], Retrieval]
     index: Callable[[psycopg.Connection], Index]
     statistics: Callable[[psycopg.Connection], Corpus]
+    prewarm: Callable[[psycopg.Connection], int]
     generate: Callable[[str, Sequence[Hit], Provider], Generation]
     closed_book: Callable[[str, Provider], Generation]
     verify: Callable[[Generation, Provider], Verification]
@@ -281,6 +284,7 @@ def live(load: Callable[[], Embeds]) -> Stages:
         ),
         index=db.IndexCache(),
         statistics=statistics,
+        prewarm=prewarmed,
         generate=generate,
         closed_book=lambda question, provider: generate(question, [], provider, CLOSED_BOOK),
         verify=verify,
@@ -799,6 +803,8 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         # BM25's corpus statistics take a pass over every chunk: made here, before the service
         # listens, the first search after a start finds them stored.
         stages.statistics(conn)
+        # Likewise the dense arm's index, which a database that has just resumed reads from storage.
+        stages.prewarm(conn)
     reported = schemas.Health(
         status="ok",
         git_sha=settings.git_sha,

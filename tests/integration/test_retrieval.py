@@ -34,7 +34,7 @@ from app.retrieval import (
 from corpora.kilt import page_id
 from corpora.kilt.parse import parse
 from corpora.kilt.pipeline import embedder
-from ingest.build_index import HNSW, RERANK_CANDIDATES, RESTAMP, build_index
+from ingest.build_index import HNSW, HNSW_INDEX, RERANK_CANDIDATES, RESTAMP, build_index
 from ingest.run_ingest import INSERT_CHUNK, INSERT_DOCUMENT, connect, run_ingest
 from tests.integration.test_index import INDEX_VERSION, MODEL, PROVIDER, Fake, plan, temporary, unit
 from tests.integration.test_ingest import SOURCE
@@ -671,6 +671,18 @@ def test_the_bm25_query_finds_its_candidates_through_the_gin_index():
 def test_the_dense_arm_returns_its_full_depth_from_the_real_index():
     with db.connect() as conn:
         assert len(dense(conn, Fake().query("any question at all").tolist())) == RERANK_CANDIDATES
+
+
+@pytest.mark.db
+def test_the_service_role_prewarms_every_block_of_the_real_hnsw_index():
+    # db.connect() connects as the service's own role, which owns no table.
+    with db.connect() as conn:
+        size, block = conn.execute(
+            "SELECT pg_relation_size(%s::regclass), current_setting('block_size')::int",
+            (HNSW_INDEX,),
+        ).fetchone()
+        # pg_prewarm counts the blocks it read; the whole main fork is its size over a block's.
+        assert retrieval.prewarmed(conn) == size // block
 
 
 @pytest.mark.network

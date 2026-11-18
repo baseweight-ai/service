@@ -18,6 +18,7 @@ from app import api, db
 from app.api import Settings, configured, create_app, live, opened, revision
 from app.db import Index
 from app.retrieval import RERANKER_MODEL
+from ingest.build_index import HNSW_INDEX
 from ingest.embed import EmbeddingFailed
 from ingest.run_ingest import INSERT_DOCUMENT
 from tests.contract.fakes import QUESTION, SETTINGS, Connection, Service, client
@@ -83,10 +84,14 @@ class Answers(Connection):
 
     def __init__(self, snapshot, index):
         super().__init__(True, tuple_row)
-        self.snapshot, self.index, self.statements = snapshot, index, []
+        self.snapshot, self.index, self.statements, self.prewarmed = snapshot, index, [], []
 
-    def execute(self, statement):
+    def execute(self, statement, params=None):
         self.statements.append(statement)
+        if "pg_prewarm" in statement:
+            # What it was asked to read, and a count of blocks read, which the build ignores.
+            self.prewarmed.append(params)
+            return SimpleNamespace(fetchone=lambda: (1,))
         row = (self.snapshot,) if statement == db.SNAPSHOT else self.index
         return SimpleNamespace(fetchone=lambda: row)
 
@@ -290,6 +295,31 @@ def test_an_index_under_no_one_version_is_refused_before_its_statistics_are_read
     with pytest.raises(api.Unservable, match="not built under one version"):
         client(service)
     assert service.statistics_read == []
+
+
+def test_the_live_build_prewarms_the_hnsw_index_on_the_connection_it_reads_the_index_on(
+    environment,
+):
+    computed_by(environment, lambda conn: None)
+    conn = Answers("1:1:", ("v1", 1, 1))
+    environment.setattr(db, "connect", lambda: conn)
+    create_app(settings(), live(Fake))
+    # Once, by the name the index build gives the index every dense search plans.
+    assert conn.prewarmed == [{"index": HNSW_INDEX}]
+
+
+def test_the_build_prewarms_the_dense_index_once_on_its_one_connection_while_it_is_open():
+    service = Service()
+    client(service)
+    [built] = service.connections
+    assert service.prewarmed == [(built, True)]
+
+
+def test_an_index_under_no_one_version_is_refused_before_it_is_prewarmed():
+    service = Service(index=Index(None, 2, 10))
+    with pytest.raises(api.Unservable, match="not built under one version"):
+        client(service)
+    assert service.prewarmed == []
 
 
 def test_health_reads_the_index_again_only_once_the_snapshot_has_moved(environment):
