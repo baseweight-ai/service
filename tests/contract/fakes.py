@@ -95,7 +95,7 @@ class Service:
         self.statistics_read = []
         # Likewise for each connection the corpus was prewarmed on.
         self.prewarmed = []
-        # How many requests through Fly's proxy were reported as a possible wake.
+        # How many requests through the proxy were reported as a possible wake.
         self.wakes = 0
         # A comparison's rungs run their stages at once, so the clock moves under a lock.
         self.now, self._ticking = 1.0, threading.Lock()

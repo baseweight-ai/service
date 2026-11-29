@@ -1,0 +1,8 @@
+# HTTPS for the deployed API, with a certificate Caddy obtains and renews itself, in front of the
+# service, which listens on the host's loopback alone. Caddy replaces any X-Real-IP a client sends
+# with the address the connection came from, since the per-client limits trust that header.
+api.baseweight.co {
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Real-IP {remote_host}
+	}
+}

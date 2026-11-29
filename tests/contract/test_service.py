@@ -421,10 +421,10 @@ def test_a_failed_warm_up_is_logged_by_type_and_frames_and_a_later_wake_tries_ag
     assert waking.prewarmed == ["c1", "c2"]
 
 
-def test_a_request_through_flys_proxy_is_a_possible_wake_and_flys_own_check_is_not():
+def test_a_request_through_the_proxy_is_a_possible_wake_and_one_sent_direct_is_not():
     service = Service()
     app = client(service)
-    # Fly's health check comes from its own host, and only its proxy names a client.
+    # A check sent straight to the service names no client: only the proxy names one.
     app.get("/v1/health")
     assert service.wakes == 0
     for path in ("/v1/health", "/v1/meta"):

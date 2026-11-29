@@ -77,9 +77,9 @@ def test_a_client_past_its_hourly_chats_is_refused_429_with_retry_after_and_noth
     assert logged(caplog) == []
 
 
-def test_clients_are_told_apart_by_the_address_flys_proxy_names_or_else_by_their_own():
+def test_clients_are_told_apart_by_the_address_the_proxy_names_or_else_by_their_own():
     _, client = guarded(Service(), per_hour=1)
-    first, second = ({"Fly-Client-IP": address} for address in ("203.0.113.1", "203.0.113.2"))
+    first, second = ({"X-Real-IP": address} for address in ("203.0.113.1", "203.0.113.2"))
     statuses = [
         client.post("/v1/chat", json=QUESTION, headers=headers).status_code
         for headers in (first, second, first, {}, {})
@@ -92,7 +92,7 @@ def test_an_ipv6_client_is_its_whole_64_and_an_ipv4_client_its_own_address():
     _, client = guarded(Service(), per_hour=2)
 
     def chat(address):
-        headers = {"Fly-Client-IP": address}
+        headers = {"X-Real-IP": address}
         return client.post("/v1/chat", json=QUESTION, headers=headers).status_code
 
     # Three addresses inside 2001:db8:1:2::/64 share its two chats, and the next /64 has its own.

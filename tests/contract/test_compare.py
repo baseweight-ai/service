@@ -198,12 +198,12 @@ def test_a_client_past_its_comparisons_an_hour_is_refused_429_and_its_chats_are_
     assert api.post("/v1/chat", json=QUESTION).status_code == 200
 
 
-def test_a_clients_comparisons_are_counted_by_the_address_flys_proxy_names():
+def test_a_clients_comparisons_are_counted_by_the_address_the_proxy_names():
     hour = Limiter(1, 3600.0, Clock(0.0))
     api = client(
         Service(), limits=Limits(MOST, DailyCap(DAILY_CAP_USD, Clock(NOON)), comparisons=hour)
     )
-    first, second = ({"Fly-Client-IP": address} for address in ("203.0.113.1", "203.0.113.2"))
+    first, second = ({"X-Real-IP": address} for address in ("203.0.113.1", "203.0.113.2"))
     statuses = [
         api.post("/v1/compare", json=QUESTION, headers=headers).status_code
         for headers in (first, second, first)

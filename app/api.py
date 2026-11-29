@@ -69,7 +69,7 @@ from ingest.embed import floor
 PIPELINE = "full"
 ROUTE = "/v1/chat"
 COMPARE = "/v1/compare"
-CLIENT_HEADER = "Fly-Client-IP"
+CLIENT_HEADER = "X-Real-IP"
 CLIENT_PREFIX = 64
 MAX_STEPS = 1
 # The longest request either route accepts, compact with every character escaped, is 25,574
@@ -207,7 +207,7 @@ class Stages:
     statistics: Callable[[psycopg.Connection], Corpus]
     # Reads every relation a search reads into the database's cache.
     prewarm: Callable[[psycopg.Connection], Any]
-    # Hears of each request Fly's proxy forwards, any of which may be the first after a wake.
+    # Hears of each request the proxy forwards, any of which may be the first after a wake.
     woken: Callable[[], None]
     generate: Callable[[str, Sequence[Hit], Provider], Generation]
     closed_book: Callable[[str, Provider], Generation]
@@ -275,7 +275,7 @@ class Warmer:
     """Reads the corpus into the database's cache again when a wake may have emptied it.
 
     A resumed process reruns nothing and a running one hears nothing when Neon scales its compute
-    to zero, so a request through Fly's proxy after IDLE_S without the database starts a warm-up
+    to zero, so a request through the proxy after IDLE_S without the database starts a warm-up
     beside it, by the wall clock, which reads the cache again only on a compute that restarted.
     """
 
@@ -323,7 +323,7 @@ class Warmer:
 
 
 class Proxied:
-    """Tells `woken` of each request Fly's proxy forwards, which alone carries Fly-Client-IP."""
+    """Tells `woken` of each request the proxy forwards, which alone carries X-Real-IP."""
 
     def __init__(self, app: ASGIApp, woken: Callable[[], None]):
         self.app, self.woken = app, woken
@@ -559,10 +559,11 @@ def elapsed(stages: Stages, started: float) -> int:
 
 
 def client(request: Request) -> str:
-    """Who a request came from, by the address Fly's proxy names in Fly-Client-IP, else the peer's.
+    """Who a request came from, by the address the proxy names in X-Real-IP, else the peer's.
 
-    An IPv6 address keys by its /64, since a host can take any address inside it; an IPv4-mapped
-    address keys by its IPv4 address, as every mapped address shares one /64.
+    The proxy replaces any X-Real-IP a client sends, so no client chooses its own key. An IPv6
+    address keys by its /64, since a host can take any address inside it; an IPv4-mapped address
+    keys by its IPv4 address, as every mapped address shares one /64.
     """
     peer = request.client.host if request.client else ""
     address = request.headers.get(CLIENT_HEADER) or peer
