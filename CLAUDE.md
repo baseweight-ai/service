@@ -64,6 +64,8 @@ Subject line only. No body, no lists, no trailers, no `Co-Authored-By`.
 
 Any decision `docs/DESIGN.md` does not cover that constrains later tasks gets an ADR. Format rules in `docs/adr/README.md`.
 
+Record a deploy in an ADR or `HANDOFF.md` only when something about deploying changes. A routine redeploy needs no record: health reports the commit, and git has the history.
+
 ## Dependencies
 
 A new runtime dependency needs an ADR.
