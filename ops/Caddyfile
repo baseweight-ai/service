@@ -4,5 +4,13 @@
 api.baseweight.co {
 	reverse_proxy 127.0.0.1:8080 {
 		header_up X-Real-IP {remote_host}
+		# While a redeploy restarts the service, a request waits for it rather than failing, for up
+		# to lb_try_duration, set above the longest restart measured with margin. Docker's port proxy
+		# accepts a connection before the app listens, and Caddy retries a request it then drops only
+		# if it is a GET, so nothing is sent on until the health check finds the app answering. That
+		# check carries no X-Real-IP, so it starts no warm-up of the database, as a visitor's can.
+		lb_try_duration 20s
+		health_uri /v1/health
+		health_interval 2s
 	}
 }

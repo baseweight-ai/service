@@ -20,6 +20,12 @@ On a Linux instance:
 - **Client address header.** The header could stay `Fly-Client-IP`, set by Caddy, which changes no code but names a host the service no longer runs on. It could be `X-Forwarded-For`, a list whose handling of a value the client sent rests on Caddy's defaults. Or it could be `X-Real-IP`, one address that Caddy sets itself.
 - **Building the image.** It could be built on the laptop and copied over SSH, about 923 MB a deploy (ADR 0064). Or it could be built by the host's own Docker over SSH, so that only the build context leaves the laptop.
 
+On a restart, which left the service unable to answer for seconds while Caddy answered each request `502`:
+
+- **Retries alone.** `lb_try_duration` has Caddy try again a request whose connection failed, whatever its method, but one whose connection was accepted and then dropped only if it is a GET. Docker's port proxy accepts a connection before the app listens and then drops it, so a POST would still fail through most of a restart.
+- **Retries with a health check.** Caddy holds every request while `/v1/health` fails. A POST that arrives after the old container stops and before the next check finds it gone, or that is running when it stops, is not covered.
+- **A second container.** Starting the new container on another port before stopping the old, with Caddy sending to whichever answers, would leave no gap, at the cost of two containers' memory on a 1 GB host and a deploy that alternates ports.
+
 ## Decision
 
 **The host.** Lightsail, on the $7 Linux plan with a static IP, as the owner chose on 2026-11-28.
@@ -45,7 +51,9 @@ On a Linux instance:
 
 Ubuntu's own security updates were already set to install unattended.
 
-**Deploys.** `ops/deploy.sh user@host` builds the image with the host's Docker over SSH, with `GIT_SHA` read as before. It replaces the container, which runs with `--restart unless-stopped`, asks health on loopback until it answers, and prunes the unused images. The old container keeps answering while the build runs; the replacement is a restart, as a deploy to Fly's single Machine was. `fly.toml` is deleted, and its three settings, with its note on `CORS_ORIGINS`, move into the script.
+**Deploys.** `ops/deploy.sh user@host` builds the image with the host's Docker over SSH, with `GIT_SHA` read as before. It replaces the container, which runs with `--restart unless-stopped`, asks health on loopback until it answers, and prunes the unused images. The old container keeps answering while the build runs; the replacement is a restart, as a deploy to Fly's single Machine was, and Caddy holds the requests that arrive during it. `fly.toml` is deleted, and its three settings, with its note on `CORS_ORIGINS`, move into the script.
+
+**Restarts held at the proxy.** Retries with a health check, as the owner set on 2026-11-29: `lb_try_duration 20s`, `health_uri /v1/health` and `health_interval 2s`, with `header_up` unchanged. The check sends only `Accept-Encoding`, `Host` and `User-Agent`, as Caddy 2.11.9 sent them to a stand-in server, so it starts no warm-up, and health answers it from memory (ADR 0047), so it reaches no database. A request arriving as the old container is killed waits for the new start and the next check after it: at most 0.54 s from the kill to the new container's start, as measured below, 11.4 s for the slowest start recorded, the first deploy's, 2 s to the next check and 0.25 s to Caddy's next try, 14.2 s in all. 20 s leaves 5.8 s beyond that.
 
 **The secrets.**
 
@@ -61,6 +69,7 @@ Ubuntu's own security updates were already set to install unattended.
 - `caddy validate` from Caddy 2.11.9 accepted the Caddyfile, and `caddy fmt` changed nothing in it.
 - ShellCheck 0.11.0 found nothing in the three scripts or in the parts of them that run on the host, once two notes were set aside with their reasons. Both are on the secrets script's command, which is spliced on purpose.
 - Against a fake env file, the secrets script built `DATABASE_URL` as `app` with the password percent-encoded. It refused a pooled endpoint and a missing key, naming only the variable.
+- For the hold, `caddy validate` and `caddy fmt` from the same release accepted the Caddyfile. Against a stand-in server on the laptop, that release held a POST while the server was down and sent it on, with its body, once a check found the server back, and answered one it had held 20 s `503`, with no body and no CORS header. No test was added, since no code changed.
 
 **Deployed.** On 2026-11-29, from commit `2f0b02e` with this ADR's changes uncommitted, so that health reports `2f0b02e0d25fd1d5823d110cc6a59595dc10042d-dirty`.
 
@@ -73,10 +82,13 @@ Ubuntu's own security updates were already set to install unattended.
 - **Memory.** After them the container's memory had peaked at 338 MiB. The host had 426 MiB available, with 50 MiB of its swap in use.
 - **Logs and traces.** The Collector logged no error. The chat's trace, which the base rate keeps, reached Langfuse Cloud with its 11 observations, though a first read returned none.
 - **Clean release.** Redeployed the same day from commit `53cdcc0` with no uncommitted change. `ops/deploy.sh` took 25 s, reusing the host's build cache, and the service listened 7.4 s after its container started; health reported `53cdcc090c82a31ef727aa55906601c18df970ed`.
+- **A restart, before the hold.** On 2026-11-29 at 20:40 PST, redeployed from `e144f0d` with no uncommitted change, with health asked on loopback every 0.1 s: the old container's last answer and the new one's first were 4.27 s apart. For under 0.5 s of that nothing listened; for the rest Docker's port proxy accepted each connection and dropped it. The new container started 0.36 s after the old was killed, and its process listened 3.75 s after that. Of 50 requests sent through Caddy once a second, 4 were answered `502`, and Caddy logged each as `EOF` or `connection reset by peer`, none as refused.
+- **A restart, held.** At 20:48 PST, from `e144f0d` with this change uncommitted, health reporting `e144f0d11673118c701d8a1a9bf847a872c167f0-dirty`, with Neon's compute suspended until the start woke it, 3.4 s after the container started: 8.44 s apart. The new container started 0.54 s after the old was killed, and its process listened 7.84 s after that. Caddy's check failed from 1.41 s after the kill and passed 9.41 s after it. All 34 requests sent through Caddy once a second from the old container's stop were answered `200`, the first nine in 1.30 to 9.30 s and the rest in a median of 0.29 s, and one `POST /v1/chat` with an empty query, sent 4.2 s after the new container started, was answered `400` by the new process in 4.88 s. Caddy logged no error.
+- **The access log.** Caddy's checks add a line to the container's log every 2 s: 4,013 bytes in 60 s, about 5.8 MB a day, in Docker's json-file log, which nothing rotates and each deploy starts afresh.
 
-**What was read.** ADRs 0036, 0049, 0064 and 0071 in full; §1, §4, §6, §8.6, §8.7 and §9; and on 2026-11-29 Docker's and Caddy's install guides. The other ADRs were searched for "Fly". Beyond those four, only ADR 0065 put a setting, `CORS_ORIGINS`, in `fly.toml`, and it now lives in the script; the rest record costs and measurements taken on Fly.
+**What was read.** ADRs 0036, 0049, 0064 and 0071 in full; §1, §4, §6, §8.6, §8.7 and §9; and on 2026-11-29 Docker's and Caddy's install guides. The other ADRs were searched for "Fly". Beyond those four, only ADR 0065 put a setting, `CORS_ORIGINS`, in `fly.toml`, and it now lives in the script; the rest record costs and measurements taken on Fly. For the hold, on 2026-11-29: ADRs 0042, 0047 and 0071 in full, with 0018's decision on health; the others searched for "health", "proxy", "restart" and "redeploy", none of them bearing on the proxy; and Caddy's `reverse_proxy` documentation, which does not say whether a check sends `header_up`'s headers or what a request held past `lb_try_duration` is answered, so both were seen against the stand-in.
 
-**Size.** The first part came to 185 changed lines, under CLAUDE.md's limit of about 400: 15 in `app/api.py`, 14 in tests, 50 in `ops/Caddyfile` and `ops/deploy.sh`, 29 removed with `fly.toml`, and 77 in this ADR. The second came to 201: 133 in `ops/setup_host.sh` and `ops/push_secrets.sh`, 2 in `docs/DESIGN.md`, 2 in `tests/contract/fakes.py` and 64 in this ADR. The owner's amendments to §4 and §8.7 then came to 12: 6 in `docs/DESIGN.md` and 6 in this ADR. The last part, the clean release's record and `HANDOFF.md` read again, came to 205: 195 in `HANDOFF.md` and 10 in this ADR.
+**Size.** The first part came to 185 changed lines, under CLAUDE.md's limit of about 400: 15 in `app/api.py`, 14 in tests, 50 in `ops/Caddyfile` and `ops/deploy.sh`, 29 removed with `fly.toml`, and 77 in this ADR. The second came to 201: 133 in `ops/setup_host.sh` and `ops/push_secrets.sh`, 2 in `docs/DESIGN.md`, 2 in `tests/contract/fakes.py` and 64 in this ADR. The owner's amendments to §4 and §8.7 then came to 12: 6 in `docs/DESIGN.md` and 6 in this ADR. The last part, the clean release's record and `HANDOFF.md` read again, came to 205: 195 in `HANDOFF.md` and 10 in this ADR. The hold came to 37: 8 in `ops/Caddyfile`, 5 in `HANDOFF.md` and 24 in this ADR.
 
 ## Consequences
 
@@ -99,3 +111,9 @@ Ubuntu's own security updates were already set to install unattended.
 - §8.6's p95 of whole turns can be measured on a host that stays running.
 - §8.7's measured run now runs in us-east-2, as the owner set on 2026-11-29, so its turns pay the cross-Region hop a deployed turn pays. Its machine must have two dedicated vCPUs, as many as this host has.
 - Neon still scales to zero after five idle minutes, and ADR 0071's warm-up still answers the first request through Caddy after one.
+
+**What holding restarts changes.**
+
+- `/v1/health` gates every request: while it fails Caddy holds them all, and after 20 s answers `503` with no body and no CORS header, which a page's script cannot read. It must keep answering whenever the process runs, never reporting its providers' or the database's liveness (ADR 0018), and from memory, since Caddy asks it 43,200 times a day. Its check must never send `X-Real-IP`, or each quiet spell would end in a warm-up, which ADR 0071 prices at the month's 100 CU-hours in about 17 days.
+- A start slower than about 17 s needs `lb_try_duration` raised with it.
+- A POST running when a deploy kills the old container, or arriving before Caddy's next check, up to 2 s later, is still answered `502`. Closing that needs the deploy changed: a stop that lets running requests finish, or the second container under Options.
