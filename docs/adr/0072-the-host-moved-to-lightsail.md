@@ -72,19 +72,21 @@ Ubuntu's own security updates were already set to install unattended.
 - **Forged addresses.** 19 chats past the term cap, each naming a different `X-Real-IP`, were answered `400` `invalid_request`. A 21st, naming another, was answered `429` `rate_limited` with `Retry-After: 3579`. The laptop's own address, which Caddy put in the header, keyed all 20.
 - **Memory.** After them the container's memory had peaked at 338 MiB. The host had 426 MiB available, with 50 MiB of its swap in use.
 - **Logs and traces.** The Collector logged no error. The chat's trace, which the base rate keeps, reached Langfuse Cloud with its 11 observations, though a first read returned none.
+- **Clean release.** Redeployed the same day from commit `53cdcc0` with no uncommitted change. `ops/deploy.sh` took 25 s, reusing the host's build cache, and the service listened 7.4 s after its container started; health reported `53cdcc090c82a31ef727aa55906601c18df970ed`.
 
 **What was read.** ADRs 0036, 0049, 0064 and 0071 in full; §1, §4, §6, §8.6, §8.7 and §9; and on 2026-11-29 Docker's and Caddy's install guides. The other ADRs were searched for "Fly". Beyond those four, only ADR 0065 put a setting, `CORS_ORIGINS`, in `fly.toml`, and it now lives in the script; the rest record costs and measurements taken on Fly.
 
-**Size.** The first part came to 185 changed lines, under CLAUDE.md's limit of about 400: 15 in `app/api.py`, 14 in tests, 50 in `ops/Caddyfile` and `ops/deploy.sh`, 29 removed with `fly.toml`, and 77 in this ADR. The second came to 201: 133 in `ops/setup_host.sh` and `ops/push_secrets.sh`, 2 in `docs/DESIGN.md`, 2 in `tests/contract/fakes.py` and 64 in this ADR. The owner's amendments to §4 and §8.7 then came to 12: 6 in `docs/DESIGN.md` and 6 in this ADR.
+**Size.** The first part came to 185 changed lines, under CLAUDE.md's limit of about 400: 15 in `app/api.py`, 14 in tests, 50 in `ops/Caddyfile` and `ops/deploy.sh`, 29 removed with `fly.toml`, and 77 in this ADR. The second came to 201: 133 in `ops/setup_host.sh` and `ops/push_secrets.sh`, 2 in `docs/DESIGN.md`, 2 in `tests/contract/fakes.py` and 64 in this ADR. The owner's amendments to §4 and §8.7 then came to 12: 6 in `docs/DESIGN.md` and 6 in this ADR. The last part, the clean release's record and `HANDOFF.md` read again, came to 205: 195 in `HANDOFF.md` and 10 in this ADR.
 
 ## Consequences
 
 **The design document.** The owner amended §6 to name `X-Real-IP` and the proxy in front. On 2026-11-29 the owner also amended §4's host and database rows, with the round trips measured here, and §8.7, whose measured run now runs in the host's region, cross-Region hop included, rather than beside the database.
 
-**Still to do.**
+**The site and the handoff.**
 
-- `HANDOFF.md` takes the new base URL once its record of requests and answers is read again on this host.
-- The site, in its own repository, calls `https://api.baseweight.co` and names it in its CSP's `connect-src`. Until it does, its visitors reach Fly, which may stop at any time.
+- On 2026-11-29 the site, in its own repository, was changed to call `https://api.baseweight.co`, with both CSP rules naming it: in `connect-src`, and on `/retrieval` in `img-src` too. The owner allowed that edit from this repository's session, once.
+- Its end-to-end suite passed, 228 tests, and it was deployed to production from its working tree. From the live `/retrieval` page in Firefox, a comparison answered `200` and the page showed the deployed commit. The change awaits the owner's commit there.
+- `HANDOFF.md` was read again on this host from `53cdcc0`. The site's `docs/INTEGRATION-BRIEF.md`, which is filled from it, still holds Fly's values.
 
 **Running costs and upkeep.**
 
