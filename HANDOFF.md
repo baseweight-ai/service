@@ -465,5 +465,6 @@ ABSENT. No measured evaluation run has finished, so no `results/latest.json` exi
 - No `500`, `502` or `413` was drawn, and no rung failed, so a failed rung's `error` object, its `null` `answer` and its `stages` were not seen.
 - The deployed code keeps the daily cap's and the hourly limits' counts in the process's memory, so each start, at a deploy or a restart, begins them at zero. Not exercised here.
 - By the deployed code, a start that the service's own startup checks refuse exits before the service listens, so no request is served until the cause is fixed and the service redeployed. Not exercised.
+- During a deploy, a `POST` running when the old container is stopped, or arriving in the up to 2 s before Caddy's next check finds it gone, is answered `502` by Caddy, as Uptime sets out. The project owner has accepted this for now: `ops/deploy.sh` does not wait for running requests before it stops the container. Not drawn.
 - Of the two traces above, the 50% sampling keeps the chat's and drops the comparison's, by its rule computed on their ids, and Langfuse Cloud held 11 observations for the chat's and none for the comparison's.
 - The latencies above are single requests, not a distribution.

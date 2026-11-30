@@ -545,6 +545,36 @@ def test_probes_sent_at_once_are_all_answered_while_the_database_has_stopped_ans
     assert in_time == [200] * 21
 
 
+def test_health_answers_without_touching_the_database_or_any_provider():
+    refused = []
+
+    def unreachable(name):
+        def refuse(*args, **kwargs):
+            refused.append(name)
+            raise OSError(f"{name} is unreachable")
+
+        return refuse
+
+    built = []
+
+    def connect():
+        # The build's connection reads the index; any after it finds the database gone.
+        if built:
+            return unreachable("database")()
+        built.append(Connection(True, tuple_row))
+        return built[-1]
+
+    # Every stage that calls a provider, and the hook through which a wake reads the database.
+    stages = ("rewrite", "retrieve", "lexical", "fused", "generate", "closed_book", "verify")
+    cut_off = {name: unreachable(name) for name in (*stages, "woken")}
+    app = create_app(SETTINGS, replace(Service().stages(), connect=connect, **cut_off))
+    # The proxy in front asks health every 2 s, naming no client, so each probe must cost nothing.
+    with TestClient(app) as client:
+        probes = [client.get("/v1/health") for _ in range(20)]
+    assert [probe.status_code for probe in probes] == [200] * 20
+    assert refused == []
+
+
 @pytest.mark.db
 def test_a_request_connection_is_autocommit_with_tuple_rows_as_the_api_requires():
     with opened(db.connect) as conn:

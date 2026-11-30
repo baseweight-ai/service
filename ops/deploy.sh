@@ -23,8 +23,11 @@ docker --host "ssh://$target" build --build-arg GIT_SHA="$sha" --tag "$image" .
 ssh "$target" sudo sh -s "$image" <<'EOF'
 set -eu
 docker rm --force baseweight-service >/dev/null 2>&1 || true
+# Docker rotates no container's log unless told to, and Caddy's health check adds a line to this
+# one every 2 s, so it is kept to three files of 10 MB.
 docker run --detach --name baseweight-service --restart unless-stopped \
     --publish 127.0.0.1:8080:8080 --env-file /etc/baseweight/service.env \
+    --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
     --env CORS_ORIGINS=https://www.baseweight.co,http://127.0.0.1:8080 \
     --env LLM_MODEL=openai/gpt-oss-120b --env JUDGE_MODEL=qwen/qwen3.8-27b \
     "$1" >/dev/null
