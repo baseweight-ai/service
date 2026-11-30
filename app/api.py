@@ -69,6 +69,7 @@ from ingest.embed import floor
 PIPELINE = "full"
 ROUTE = "/v1/chat"
 COMPARE = "/v1/compare"
+HEALTH = "/v1/health"
 CLIENT_HEADER = "X-Real-IP"
 CLIENT_PREFIX = 64
 MAX_STEPS = 1
@@ -333,6 +334,21 @@ class Proxied:
         if scope["type"] == "http" and any(name == self._header for name, _ in scope["headers"]):
             self.woken()
         await self.app(scope, receive, send)
+
+
+class AnsweredProbes(logging.Filter):
+    """Drops the access line of each health request that succeeded, so probes do not fill the log.
+
+    The proxy asks health every 2 s. A failed probe and every other request keep their lines. The
+    arguments are uvicorn's for each access line: client, method, path and query, version, status.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and len(record.args) == 5:
+            path, status = record.args[2], record.args[4]
+            if isinstance(path, str) and isinstance(status, int):
+                return not (path.partition("?")[0] == HEALTH and 200 <= status < 300)
+        return True
 
 
 def live(load: Callable[[], Embeds]) -> Stages:
@@ -874,6 +890,10 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         refused=lambda: failed(HTTPException(403, "this origin may not call the API", CLOSE)),
     )
     app.add_exception_handler(HTTPException, unrouted)
+    # uvicorn writes every request's access line through this logger, which outlives any one app.
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(kept, AnsweredProbes) for kept in access.filters):
+        access.addFilter(AnsweredProbes())
 
     # The index is read once, here, so that a probe opens no connection and waits for nothing:
     # whoever sends one cannot drive the database, keep it from suspending or delay another probe.
@@ -898,7 +918,7 @@ def create_app(settings: Settings, stages: Stages, limits: budget.Limits | None 
         chunk_count=index.chunks,
     )
 
-    @app.get("/v1/health", responses=documented(500))
+    @app.get(HEALTH, responses=documented(500))
     async def health() -> schemas.Health:
         return reported
 

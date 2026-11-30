@@ -1,8 +1,12 @@
+import logging
 import math
 import os
+import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -10,6 +14,7 @@ from types import SimpleNamespace
 import anyio
 import numpy as np
 import pytest
+import uvicorn
 from fastapi import FastAPI
 from psycopg.rows import tuple_row
 from starlette.testclient import TestClient
@@ -573,6 +578,44 @@ def test_health_answers_without_touching_the_database_or_any_provider():
         probes = [client.get("/v1/health") for _ in range(20)]
     assert [probe.status_code for probe in probes] == [200] * 20
     assert refused == []
+
+
+def test_the_access_log_drops_answered_health_probes_and_keeps_every_other_request(caplog):
+    caplog.set_level(logging.INFO, logger="uvicorn.access")
+    listening = socket.create_server(("127.0.0.1", 0))
+    base = f"http://127.0.0.1:{listening.getsockname()[1]}"
+    # Served by uvicorn itself, which writes the access lines, with logging left to pytest.
+    app = create_app(SETTINGS, Service().stages())
+    server = uvicorn.Server(uvicorn.Config(app, log_config=None))
+    serving = threading.Thread(target=server.run, kwargs={"sockets": [listening]})
+    serving.start()
+    try:
+        deadline = time.monotonic() + HELD_S
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        sent = [
+            ("GET", "/v1/health"),
+            ("GET", "/v1/health?from=proxy"),
+            ("POST", "/v1/health"),
+            ("GET", "/v1/meta"),
+            ("GET", "/v1/nowhere"),
+        ]
+        for method, path in sent:
+            request = urllib.request.Request(base + path, method=method)
+            try:
+                urllib.request.urlopen(request, timeout=HELD_S).read()
+            except urllib.error.HTTPError:
+                pass
+    finally:
+        server.should_exit = True
+        serving.join(HELD_S)
+    lines = [record.getMessage() for record in caplog.records if record.name == "uvicorn.access"]
+    # The two answered probes leave no line; the refused one and every other request keep theirs.
+    assert [line.split('"')[1] for line in lines] == [
+        "POST /v1/health HTTP/1.1",
+        "GET /v1/meta HTTP/1.1",
+        "GET /v1/nowhere HTTP/1.1",
+    ]
 
 
 @pytest.mark.db
